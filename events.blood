@@ -9,8 +9,9 @@ const EDGE: u64 = 0x80000000
 const ONESHOT: u64 = 0x40000000
 
 /// One file number an epoll set is watching. `seen` is the object's `gen` when it was last reported.
+/// The number means something only in the process (`task`) that added it.
 @derive(Copy)
-struct Watch { fd: u64, events: u64, data: u64, seen: u64, off: bool }
+struct Watch { fd: u64, task: u64, events: u64, data: u64, seen: u64, off: bool }
 
 /// What every file number referring to the same pipe, socket end, eventfd, timer or epoll set shares.
 /// `gen` goes up whenever it may have become readable or writable; edge-triggered epoll reports on that.
@@ -90,7 +91,7 @@ fn close_fd(mut p: Proc, fd: u64) needs { Hw, std.Unsafe } {
     for i in 0..p.objs.len() {
         if !p.objs[i].used || p.objs[i].watch.is_empty() { continue }
         let keep: Vec<Watch> = []
-        for w in p.objs[i].watch { if w.fd != fd { keep.push(w) } }
+        for w in p.objs[i].watch { if w.fd != fd || w.task != p.task { keep.push(w) } }
         if keep.len() != p.objs[i].watch.len() { p.objs[i].watch = keep }
     }
     match kind { .Net => sock_close(mut p.net, o), _ => {} }
@@ -290,16 +291,16 @@ fn epoll_ctl(mut p: Proc, ep: u64, op: u64, fd: u64, at: u64) -> u64 needs { Hw,
     match p.fds[fd].kind { .File | .Dir | .Text | .Sink | .Epoll => return fault_code(EPERM), _ => {} }
     let o = p.fds[ep].node
     let at_k = NONE
-    for k in 0..p.objs[o].watch.len() { if p.objs[o].watch[k].fd == fd { at_k = k } }
+    for k in 0..p.objs[o].watch.len() { if p.objs[o].watch[k].fd == fd && p.objs[o].watch[k].task == p.task { at_k = k } }
     if op == 2 {
         if at_k == NONE { return fault_code(ENOENT) }
         let keep: Vec<Watch> = []
-        for w in p.objs[o].watch { if w.fd != fd { keep.push(w) } }
+        for w in p.objs[o].watch { if w.fd != fd || w.task != p.task { keep.push(w) } }
         p.objs[o].watch = keep
         return 0
     }
     if !ready(mut p, at, 12, false) { return fault_code(EFAULT) }
-    let w = Watch { fd, events: peek32(at), data: peek64(at + 4), seen: NONE, off: false }
+    let w = Watch { fd, task: p.task, events: peek32(at), data: peek64(at + 4), seen: NONE, off: false }
     if op == 1 {
         if at_k != NONE { return fault_code(17) }
         p.objs[o].watch.push(w)
@@ -321,6 +322,7 @@ fn epoll_wait(mut p: Proc, ep: u64, at: u64, max: u64, ms: u64) -> u64 needs { H
     let found = 0u64
     for k in 0..p.objs[o].watch.len() {
         let w = p.objs[o].watch[k]
+        if w.task != p.task { continue }
         if w.off { continue }
         let have = events_of(mut p, w.fd) & (w.events | 0x18)
         if have == 0 { continue }

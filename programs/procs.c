@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
+#include <sys/epoll.h>
 #include <sys/utsname.h>
 #include <sys/syscall.h>
 
@@ -130,6 +131,13 @@ int main(int argc, char **argv) {
     int f = open(posname, O_CREAT | O_RDWR | O_TRUNC, 0644); write(f, "abcdef", 6); lseek(f, 0, SEEK_SET);
     c = fork(); if (c == 0) { char two[2]; read(f, two, 2); _exit(0); }
     waitpid(c, &st, 0); char one = 0; read(f, &one, 1); check("shared file position", one == 'c'); close(f); unlink(posname);
+
+    // A child closing its copy of a watched file must not stop the parent's epoll from watching it.
+    int ep = epoll_create1(EPOLL_CLOEXEC); pipe(p); struct epoll_event ev = {.events = EPOLLIN, .data.u32 = 77}, out;
+    epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev); c = fork(); if (c == 0) { close(p[0]); close(ep); _exit(0); }
+    waitpid(c, &st, 0); write(p[1], "x", 1);
+    check("epoll still watches after a child closed its copy", epoll_wait(ep, &out, 1, 1000) == 1 && out.data.u32 == 77);
+    close(ep); close(p[0]); close(p[1]);
 
     // Many short-lived children, to catch leaks: 300 by vfork and exec.
     int okc = 0;
