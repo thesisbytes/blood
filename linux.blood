@@ -36,8 +36,21 @@ enum Kind { Closed, Console, File, Dir, Text, Sink, Event, Epoll, PipeR, PipeW, 
 struct Fd { kind: Kind, node: u64, pos: u64, flags: u64, text: str }
 
 /// One thread of a program. `state`: 0 can run, 1 waiting on a futex, 2 asleep, 3 finished,
-/// 4 parked inside a system call that gets tried again.
-struct Thread { ctx: u64, tid: u64, state: u64, addr: u64, until: u64, clear_tid: u64 }
+/// 4 parked inside a system call that gets tried again, 5 waiting for a signal handler to run.
+/// `mask` is the signals it blocks, `pending` the ones waiting for it.
+struct Thread {
+    ctx: u64
+    tid: u64
+    state: u64
+    addr: u64
+    until: u64
+    clear_tid: u64
+    mask: u64
+    pending: u64
+    saved_mask: u64
+    alt_sp: u64
+    alt_size: u64
+}
 
 struct Proc {
     ctx: u64
@@ -52,6 +65,8 @@ struct Proc {
     disk: Disk
     net: Net
     objs: Vec<Obj>
+    acts: Vec<SigAct>
+    breaks: Vec<u64>
     tty_gen: u64
     warned: Vec<u64>
     exe: str
@@ -580,14 +595,19 @@ fn feed_key(mut p: Proc, mut con: Con, k: u64) needs { Hw, std.Unsafe } {
         if p.raw { p.typed.push_bytes(if k == KEY_UP { "\x1b[A" } else { "\x1b[B" }) }
         return
     }
+    if k == 3 && ctrl_c(mut p, mut con) { return }
     if p.raw {
         p.typed.push(if k == 10 { 13 } else if k == 8 { 127 } else { k.to_u8() })
         return
     }
     if k == 3 {
         print(mut con, "^C\n")
-        p.alive = false
-        p.code = 130
+        if p.acts[2].handler == 0 {
+            p.alive = false
+            p.code = 130
+        } else {
+            let _ = send_signal(mut p, 0, 2)
+        }
     } else if k == 8 {
         if !p.line.is_empty() {
             let _ = p.line.pop() ?? 0
@@ -620,7 +640,9 @@ fn poll_keys(mut p: Proc, mut con: Con, mut keys: Keys) needs { Hw, std.Unsafe }
         // used to eat the end-of-paste marker when a paste arrived fast, which left the program waiting.
         for _ in 0..4096 {
             if Hw.inb(0x3FD) & 1 == 0 { break }
-            p.typed.push(Hw.inb(0x3F8))
+            let b = Hw.inb(0x3F8)
+            if b == 3 && ctrl_c(mut p, mut con) { return }
+            p.typed.push(b)
         }
         feed_key(mut p, mut con, board_key(mut keys))
     } else {
@@ -999,7 +1021,10 @@ fn spawn_thread(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u
     p.next_tid += 1
     if how & 0x100000 != 0 { let _ = store32(mut p, parent_tid, tid) }
     if how & 0x1000000 != 0 { let _ = store32(mut p, child_tid, tid) }
-    let t = Thread { ctx, tid, state: 0, addr: 0, until: 0, clear_tid: if how & 0x200000 != 0 { child_tid } else { 0 } }
+    let t = Thread {
+        ctx, tid, state: 0, addr: 0, until: 0, clear_tid: if how & 0x200000 != 0 { child_tid } else { 0 },
+        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, alt_sp: 0, alt_size: 0,
+    }
     for i in 0..p.threads.len() {
         if p.threads[i].state == 3 {
             p.threads[i] = t
@@ -1199,8 +1224,15 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             }
             p.brk
         },
-        13 => { if c != 0 && !zero(mut p, c, 32) { fault_code(EFAULT) } else { 0 } },
-        14 => { if c != 0 && !zero(mut p, c, 8) { fault_code(EFAULT) } else { 0 } },
+        13 => sig_action(mut p, a, b, c),
+        14 => sig_mask(mut p, a, b, c),
+        34 => sig_suspend(mut p, 0),
+        130 => sig_suspend(mut p, a),
+        131 => sig_altstack(mut p, a, b),
+        127 => if store(mut p, a, p.threads[p.cur].pending & p.threads[p.cur].mask) { 0 } else { fault_code(EFAULT) },
+        62 => send_signal(mut p, 0, b),
+        200 => send_signal(mut p, a, b),
+        234 => send_signal(mut p, b, c),
         16 => terminal_ioctl(mut p, con, a, b & 0xFFFFFFFF, c),
         17 => read_fd(mut p, a, b, c, d),
         19 | 20 | 295 | 296 | 327 | 328 => {
@@ -1306,7 +1338,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 _ => 0,
             }
         },
-        131 | 157 | 273 | 95 | 74 | 75 | 162 | 280 => 0,
+        157 | 273 | 95 | 74 | 75 | 162 | 280 => 0,
         76 => {
             let path = load_text(mut p, a)
             let full = resolve(p, path, true)
@@ -1413,7 +1445,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             poke32(a + 104, 1)
             0
         },
-        102 | 104 | 107 | 108 | 109 | 112 | 62 | 200 | 234 => 0,
+        102 | 104 | 107 | 108 | 109 | 112 => 0,
         111 | 121 | 124 => 100,
         158 => {
             if a != 0x1002 { return fault_code(EINVAL) }
@@ -1623,7 +1655,7 @@ fn path_of(mut p: Proc, n: u64, a: u64, b: u64) -> str needs { Hw, std.Unsafe } 
 /// `trace`: 0 quiet, 1 every system call, 2 only the ones that failed.
 fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: Vec<str>, args: Vec<str>, trace: u64, only: Vec<u64>) -> u64 needs { Hw, std.Unsafe } {
     let p = Proc {
-        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), net: std.mem.replace(mut net, empty_net()), objs: [], tty_gen: 0, warned: [], exe: "", cwd: "/root",
+        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), net: std.mem.replace(mut net, empty_net()), objs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root",
         brk_base: 0, brk: 0, top: 0x500000000000, alive: true, code: 0, trace: trace == 1, errors: trace == 2, only: only.clone(), raw: false, escape: 0, typed: [],
         calls: 0, faults: 0, boot_time: 0,
     }
@@ -1638,7 +1670,8 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: 
         p.alive = false
         p.code = 127
     }
-    p.threads.push(Thread { ctx: p.ctx, tid: 100, state: 0, addr: 0, until: 0, clear_tid: 0 })
+    p.threads.push(Thread { ctx: p.ctx, tid: 100, state: 0, addr: 0, until: 0, clear_tid: 0, mask: 0, pending: 0, saved_mask: 0, alt_sp: 0, alt_size: 0 })
+    for _ in 0..65 { p.acts.push(SigAct { handler: 0, flags: 0, restorer: 0, mask: 0 }) }
     let start = 0u64
     let stuck = 0u64
     let polled = 0u64
@@ -1650,6 +1683,7 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: 
         let i = NONE
         for k in 0..count {
             let j = (start + k) % count
+            if p.threads[j].state != 3 && p.threads[j].pending & (NONE - p.threads[j].mask) != 0 { take_signals(mut p, mut con, j) }
             let s = p.threads[j].state
             let due = p.threads[j].until != NONE && now >= p.threads[j].until
             if (s == 1 || s == 2) && due {
@@ -1683,6 +1717,11 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: 
             poll_input(mut p, mut con, mut keys)
             start = i + 1
             stuck = 0
+            continue
+        }
+        if why == 256 && !again && peek64(p.ctx) == 15 {
+            // rt_sigreturn replaces every register, so it has no result to store.
+            sig_return(mut p, mut con, i)
             continue
         }
         if why == 256 {
@@ -1724,11 +1763,21 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: 
             p.faults += 1
             if touch(mut p, addr, err & 2 != 0, err & 16 != 0) { continue }
         }
+        // A program may catch its own faults.
+        let sig = fault_signal(why)
+        if p.acts[sig].handler > 1 && p.threads[i].mask & sig_bit(sig) == 0 {
+            if deliver(mut p, mut con, i, sig, addr, why, err) { continue }
+            break
+        }
         paint(mut con, RED, "\n[linux] ${p.exe} crashed: fault $why at ${hex(addr)}, code ${hex(peek64(p.ctx + 128))}, error $err\n")
         p.code = 139
         break
     }
     if p.trace { paint(mut con, DIM, "[linux] exit ${p.code}, ${p.calls} system calls, ${p.faults} page faults\n") }
+    if p.raw {
+        // Mouse and focus reporting, bracketed paste and key protocols off; cursor and colors back.
+        serial_text("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[<u\x1b[>4m\x1b[?25h\x1b[0m\r\n")
+    }
     reset_programs()
     p.fds = []
     p.vmas = []

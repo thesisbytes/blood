@@ -9,6 +9,7 @@ Linux programs, including the real Claude Code binary, up to its sign-in screen.
 | `linux.blood` | Runs Linux programs: loader, memory, threads, system calls |
 | `fs.blood` | Files, all in memory |
 | `events.blood` | Pipes, socket pairs, eventfd, timers, epoll, and the socket calls |
+| `signals.blood` | Signal handlers, masks, delivery and return |
 | `net.blood` | Network: virtio-net driver, ARP, IPv4, UDP, TCP |
 | `clot.c` | Tiny libc for Blood's runtime, plus hardware hooks |
 | `boot.S`, `linker.ld` | From the bootloader to 64-bit mode, and in and out of programs |
@@ -36,11 +37,15 @@ call a program makes. Undo the tmux setup with `./remote/setup.sh --undo`.
 
 Works: static and dynamically linked programs, threads, the keyboard, files and folders (create, write,
 truncate, rename, delete, symbolic links), pipes, socket pairs, eventfd, timerfd, epoll and poll, outgoing
-TCP and UDP sockets, name lookups, clocks and sleeping, Ctrl-C. `NAME=value PROGRAM` sets a variable.
+TCP and UDP sockets, name lookups, signals (handlers with full context, masks, alternate stacks, pausing
+another thread), clocks and sleeping. `NAME=value PROGRAM` sets a variable.
 A program that crashes is stopped and the shell carries on.
 
-Not yet: starting other programs (fork and exec), signals, listening sockets, IPv6. `sh` can only run its
-built-in commands. `errors PROGRAM` shows the system calls that failed, and every socket call.
+Ctrl-C stops a program, or reaches it as SIGINT or as a key if it asks for that. Ctrl-C three times within
+a second always stops it, whatever it does with the key.
+
+Not yet: starting other programs (fork and exec), timers that send signals (alarm), listening sockets,
+IPv6. `sh` can only run its built-in commands. `errors PROGRAM` shows the system calls that failed, and every socket call.
 `trace:41,42 PROGRAM` shows only those call numbers. A missing system call prints once as
 `[linux] ... call N(...) = -38`.
 
@@ -66,9 +71,10 @@ Pick a text style, pick a login method, open the link it shows in a browser on a
 the code back. Use the terminal QEMU runs in (the tmux tab): BloodOS's own screen does not understand
 terminal escape codes yet, so full-screen programs are unreadable there.
 
-Checked so far, against a stand-in server: name lookup, TLS, Claude's requests, the welcome screen, the
-text-style and login-method screens taking keys, and the sign-in link with its "Paste code here" prompt.
-Not checked: Anthropic's real servers, and exchanging the pasted code.
+Checked against a stand-in server: name lookup, TLS, the sign-in screens, pasting a code, "Login
+successful", and on to the "Trust this folder?" question, with Claude's garbage collector pausing its main
+thread by signal along the way. Checked against Anthropic's real servers, on one laptop with KVM: the
+network and the sign-in screen. Not yet checked there: a whole sign-in.
 The login is saved in files, which are in memory: it is gone when BloodOS restarts.
 
 ## Files

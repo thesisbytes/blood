@@ -1,0 +1,265 @@
+/// Signals: handlers, masks, and delivery. A handler runs on the thread's own stack (or its alternate one),
+/// on top of a frame holding the interrupted registers and floating-point state, laid out as Linux does so
+/// the handler can read it. `rt_sigreturn` loads that frame back. Nothing in a frame is trusted on the way
+/// back: addresses are checked before the thread runs again, flags are masked, FP state is cleaned.
+namespace bloodos
+
+const EINTR: u64 = 4
+const ESRCH: u64 = 3
+const SA_RESTORER: u64 = 0x04000000
+const SA_ONSTACK: u64 = 0x08000000
+const SA_RESTART: u64 = 0x10000000
+const SA_NODEFER: u64 = 0x40000000
+const SA_RESETHAND: u64 = 0x80000000
+/// SIGKILL and SIGSTOP cannot be caught, blocked or ignored.
+const UNMASKABLE: u64 = 0x40100
+/// Bytes of saved floating-point state: the legacy area, the XSAVE header, and AVX.
+const FP_SIZE: u64 = 832
+
+@derive(Copy)
+struct SigAct { handler: u64, flags: u64, restorer: u64, mask: u64 }
+
+fn sig_bit(sig: u64) -> u64 { 1 << (sig - 1) }
+
+fn sig_kill(mut p: Proc, mut con: Con, sig: u64, why: str) needs { Hw, std.Unsafe } {
+    paint(mut con, RED, "\n[linux] ${p.exe} stopped by signal $sig$why\n")
+    p.alive = false
+    p.code = 128 + sig
+}
+
+/// Whether a system call is started again after a handler that asked for that, rather than failing with EINTR.
+fn restartable(call: u64) -> bool {
+    match call { 0 | 1 | 17 | 18 | 19 | 20 | 44 | 45 | 46 | 47 | 202 => true, _ => false }
+}
+
+/// Makes thread `j` run its handler for `sig` next. `addr`, `trap` and `err` describe a fault, or are 0.
+/// False if the frame could not be built and the program was stopped instead.
+fn deliver(mut p: Proc, mut con: Con, j: u64, sig: u64, addr: u64, trap: u64, err: u64) -> bool needs { Hw, std.Unsafe } {
+    let act = p.acts[sig]
+    let ctx = p.threads[j].ctx
+    let state = p.threads[j].state
+    let before = if state == 5 { p.threads[j].saved_mask } else { p.threads[j].mask }
+    if state == 1 || state == 2 || state == 4 || state == 5 {
+        // It was waiting inside a system call. That call ends now with EINTR, or runs again after the handler.
+        let again = act.flags & SA_RESTART != 0 && restartable(peek64(ctx)) && (state == 4 || (state == 1 && p.threads[j].until == NONE))
+        if again { poke64(ctx + 128, peek64(ctx + 128) - 2) } else { poke64(ctx, fault_code(EINTR)) }
+        p.threads[j].state = 0
+    }
+    let sp = peek64(ctx + 56)
+    let alt_sp = p.threads[j].alt_sp
+    let alt_size = p.threads[j].alt_size
+    let on_alt = alt_size > 0 && sp > alt_sp && sp - alt_sp <= alt_size
+    let switch = alt_size > 0 && act.flags & SA_ONSTACK != 0 && !on_alt
+    let top = if switch { alt_sp + alt_size } else { sp }
+    if top < 0x10000 || top >= KBASE || act.restorer == 0 || act.restorer >= KBASE || act.flags & SA_RESTORER == 0 {
+        sig_kill(mut p, mut con, sig, ": it has no usable stack or return path for its handler")
+        return false
+    }
+    // Below the interrupted stack (past its red zone): FP state, then siginfo, the context, the return address.
+    let fp = (top - 128 - FP_SIZE) / 64 * 64
+    let frame = (fp - 440) / 16 * 16 - 8
+    let uc = frame + 8
+    let info = uc + 304
+    if !ready(mut p, frame, fp + FP_SIZE - frame, true) {
+        sig_kill(mut p, mut con, sig, ": its handler's stack is not writable")
+        return false
+    }
+    Hw.zero(frame, fp - frame)
+    Hw.copy(fp, ctx + 1024, FP_SIZE)
+    poke64(frame, act.restorer)
+    poke64(uc + 16, alt_sp)
+    poke32(uc + 24, if alt_size == 0 { 2 } else if on_alt { 1 } else { 0 })
+    poke64(uc + 32, alt_size)
+    let g = uc + 40
+    for k in 0..8 { poke64(g + k * 8, peek64(ctx + 64 + k * 8)) }
+    poke64(g + 64, peek64(ctx + 40))
+    poke64(g + 72, peek64(ctx + 32))
+    poke64(g + 80, peek64(ctx + 48))
+    poke64(g + 88, peek64(ctx + 8))
+    poke64(g + 96, peek64(ctx + 24))
+    poke64(g + 104, peek64(ctx))
+    poke64(g + 112, peek64(ctx + 16))
+    poke64(g + 120, sp)
+    poke64(g + 128, peek64(ctx + 128))
+    poke64(g + 136, peek64(ctx + 136))
+    poke64(g + 144, 0x002B000000000033)
+    poke64(g + 152, err)
+    poke64(g + 160, trap)
+    poke64(g + 168, before)
+    poke64(g + 176, addr)
+    poke64(g + 184, fp)
+    poke64(uc + 296, before)
+    poke32(info, sig.to_u32())
+    if trap != 0 {
+        poke32(info + 8, if err & 1 != 0 { 2 } else { 1 })
+        poke64(info + 16, addr)
+    } else {
+        poke32(info + 8, 0xFFFFFFFA)
+        poke32(info + 16, 100)
+    }
+    poke64(ctx + 128, act.handler)
+    poke64(ctx + 56, frame)
+    poke64(ctx + 40, sig)
+    poke64(ctx + 32, info)
+    poke64(ctx + 24, uc)
+    poke64(ctx, 0)
+    poke64(ctx + 136, peek64(ctx + 136) & (NONE - 0x500))
+    let also = if act.flags & SA_NODEFER != 0 { 0 } else { sig_bit(sig) }
+    p.threads[j].mask = (p.threads[j].mask | act.mask | also) & (NONE - UNMASKABLE)
+    if act.flags & SA_RESETHAND != 0 { p.acts[sig].handler = 0 }
+    true
+}
+
+/// Handles every signal thread `j` has waiting and is not blocking. Called by the scheduler before it runs
+/// or skips the thread, so a thread asleep in a system call is woken for its handler too.
+fn take_signals(mut p: Proc, mut con: Con, j: u64) needs { Hw, std.Unsafe } {
+    for _ in 0..64 {
+        let waiting = p.threads[j].pending & (NONE - p.threads[j].mask)
+        if waiting == 0 || !p.alive { return }
+        let sig = 1u64
+        while waiting & sig_bit(sig) == 0 { sig += 1 }
+        p.threads[j].pending -= sig_bit(sig)
+        let handler = p.acts[sig].handler
+        if handler == 1 { continue }
+        if handler == 0 {
+            // No handler: these few are ignored, anything else ends the program.
+            let ignored = match sig { 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28 => true, _ => false }
+            if ignored { continue }
+            return sig_kill(mut p, mut con, sig, "")
+        }
+        if !deliver(mut p, mut con, j, sig, 0, 0, 0) { return }
+    }
+}
+
+/// The signal a CPU fault becomes.
+fn fault_signal(why: u64) -> u64 {
+    match why { 6 => 4, 0 | 16 | 19 => 8, 1 | 3 => 5, 17 => 7, _ => 11 }
+}
+
+/// Marks `sig` as waiting for the thread with this id. 0 for the whole program picks a thread that will take it.
+fn send_signal(mut p: Proc, tid: u64, sig: u64) -> u64 {
+    if sig > 64 { return fault_code(EINVAL) }
+    let to = NONE
+    for i in 0..p.threads.len() {
+        if p.threads[i].state == 3 { continue }
+        if tid == 0 && (to == NONE || p.threads[to].mask & sig_bit(if sig == 0 { 1 } else { sig }) != 0) { to = i }
+        if tid != 0 && p.threads[i].tid == tid { to = i }
+    }
+    if to == NONE { return fault_code(ESRCH) }
+    if sig != 0 {
+        p.threads[to].pending = p.threads[to].pending | sig_bit(sig)
+        // Let the scheduler look at the other threads before this one carries on.
+        p.yielded = true
+    }
+    0
+}
+
+/// rt_sigreturn: loads back the context a handler was given. The stack pointer is just past the return address.
+fn sig_return(mut p: Proc, mut con: Con, j: u64) needs { Hw, std.Unsafe } {
+    let ctx = p.threads[j].ctx
+    let uc = peek64(ctx + 56)
+    if !ready(mut p, uc, 304, false) { return sig_kill(mut p, mut con, 11, ": it returned from a handler with a broken stack") }
+    let g = uc + 40
+    for k in 0..8 { poke64(ctx + 64 + k * 8, peek64(g + k * 8)) }
+    poke64(ctx + 40, peek64(g + 64))
+    poke64(ctx + 32, peek64(g + 72))
+    poke64(ctx + 48, peek64(g + 80))
+    poke64(ctx + 8, peek64(g + 88))
+    poke64(ctx + 24, peek64(g + 96))
+    poke64(ctx, peek64(g + 104))
+    poke64(ctx + 16, peek64(g + 112))
+    poke64(ctx + 56, peek64(g + 120))
+    poke64(ctx + 128, peek64(g + 128))
+    // Flags are masked again on every entry to the program, and addresses checked: see `sane` and boot.S.
+    poke64(ctx + 136, peek64(g + 136))
+    p.threads[j].mask = peek64(uc + 296) & (NONE - UNMASKABLE)
+    let fp = peek64(g + 184)
+    if fp != 0 && ready(mut p, fp, FP_SIZE, false) {
+        Hw.copy(ctx + 1024, fp, FP_SIZE)
+        // The CPU faults in kernel mode on a bad FP image, so make it a legal one: no reserved MXCSR bits,
+        // only state this kernel turned on, and a clean header.
+        poke32(ctx + 1024 + 24, (peek32(ctx + 1024 + 24) & 0xFFFF).to_u32())
+        poke64(ctx + 1024 + 512, peek64(ctx + 1024 + 512) & Hw.info(21))
+        Hw.zero(ctx + 1024 + 520, 56)
+    }
+}
+
+fn sig_action(mut p: Proc, sig: u64, new: u64, old: u64) -> u64 needs { Hw, std.Unsafe } {
+    if sig == 0 || sig > 64 { return fault_code(EINVAL) }
+    let was = p.acts[sig]
+    if new != 0 {
+        if sig == 9 || sig == 19 { return fault_code(EINVAL) }
+        if !ready(mut p, new, 32, false) { return fault_code(EFAULT) }
+        p.acts[sig] = SigAct { handler: peek64(new), flags: peek64(new + 8), restorer: peek64(new + 16), mask: peek64(new + 24) }
+    }
+    if old != 0 {
+        if !ready(mut p, old, 32, true) { return fault_code(EFAULT) }
+        poke64(old, was.handler)
+        poke64(old + 8, was.flags)
+        poke64(old + 16, was.restorer)
+        poke64(old + 24, was.mask)
+    }
+    0
+}
+
+fn sig_mask(mut p: Proc, how: u64, new: u64, old: u64) -> u64 needs { Hw, std.Unsafe } {
+    let j = p.cur
+    let was = p.threads[j].mask
+    if new != 0 {
+        if !ready(mut p, new, 8, false) { return fault_code(EFAULT) }
+        let set = peek64(new)
+        let next = match how { 0 => was | set, 1 => was & (NONE - set), 2 => set, _ => return fault_code(EINVAL) }
+        p.threads[j].mask = next & (NONE - UNMASKABLE)
+    }
+    if old != 0 && !store(mut p, old, was) { return fault_code(EFAULT) }
+    0
+}
+
+/// rt_sigsuspend and pause: sleep with a different mask until a handler has run.
+fn sig_suspend(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
+    let j = p.cur
+    let mask = p.threads[j].mask
+    if at != 0 {
+        if !ready(mut p, at, 8, false) { return fault_code(EFAULT) }
+        mask = peek64(at) & (NONE - UNMASKABLE)
+    }
+    p.threads[j].saved_mask = p.threads[j].mask
+    p.threads[j].mask = mask
+    p.threads[j].state = 5
+    BLOCK
+}
+
+fn sig_altstack(mut p: Proc, new: u64, old: u64) -> u64 needs { Hw, std.Unsafe } {
+    let j = p.cur
+    let sp = peek64(p.threads[j].ctx + 56)
+    let on = p.threads[j].alt_size > 0 && sp > p.threads[j].alt_sp && sp - p.threads[j].alt_sp <= p.threads[j].alt_size
+    if old != 0 {
+        if !zero(mut p, old, 24) { return fault_code(EFAULT) }
+        poke64(old, p.threads[j].alt_sp)
+        poke32(old + 8, if p.threads[j].alt_size == 0 { 2 } else if on { 1 } else { 0 })
+        poke64(old + 16, p.threads[j].alt_size)
+    }
+    if new != 0 {
+        if !ready(mut p, new, 24, false) { return fault_code(EFAULT) }
+        if on { return fault_code(EPERM) }
+        let off = peek32(new + 8) & 2 != 0
+        let size = peek64(new + 16)
+        let base = peek64(new)
+        if !off && (size < 2048 || base >= KBASE || size >= KBASE) { return fault_code(ENOMEM) }
+        p.threads[j].alt_sp = if off { 0 } else { base }
+        p.threads[j].alt_size = if off { 0 } else { size }
+    }
+    0
+}
+
+/// Ctrl-C was pressed. Three within a second always stop the program, whatever it does with the key itself.
+fn ctrl_c(mut p: Proc, mut con: Con) -> bool needs { Hw, std.Unsafe } {
+    let now = Hw.info(12)
+    p.breaks.push(now)
+    if p.breaks.len() > 3 { p.breaks = p.breaks.slice(p.breaks.len() - 3, p.breaks.len()) }
+    if p.breaks.len() < 3 || now - p.breaks[0] > 1000 { return false }
+    paint(mut con, RED, "\n[linux] ${p.exe} stopped: Ctrl-C three times\n")
+    p.alive = false
+    p.code = 130
+    true
+}

@@ -57,19 +57,23 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys"):
+for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals"):
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
             specs.append(f"/bin/{prog}=build/t/{prog}"); break
-if len(specs) == 8:
+if len(specs) == 9:
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
-                  ("hostile", b"hostile: 40/40 refused"), ("hostile jump", b"crashed: fault 14"), ("hello", b"hello from a Linux program!"),
+                  ("hostile", b"hostile: 40/40 refused"), ("hostile jump", b"crashed: fault 14"),
+                  ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
+                  ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
+                  ("hostile storm", b"hostile: storm survived"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
                   ("trap", b"clotted, and restarted"), ("df", b"disk: 0 KiB used of"), ("files make", b"files: made"), ("files check", b"files: persisted and removed"),
                   ("rawkeys", b"rawkeys: %d bytes: ^[[200~%s#state^[[201~^[[A" % (len(PASTE) + 21, PASTE), b"\x1b[200~" + PASTE + b"#state\x1b[201~\x1b[A\r", b"rawkeys: ready"),
+                  ("rawkeys", b"stopped: Ctrl-C three times", b"\x03\x03\x03", b"rawkeys: ready"),
                   ("flood", b"yyyy", 1.5), ("sleep-forever", b"not a command"), ("selftest", b"SELFTEST PASS"), ("mem", b"heap: ")])
     # Network: a web server on this machine, reached from BloodOS through QEMU's user network as 10.0.2.2.
     import http.server, threading, functools

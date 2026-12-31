@@ -19,7 +19,7 @@ extern void isr_timer(void), isr_ignore(void), isr_ignore2(void);
 extern void (*__init_start[])(void), (*__init_end[])(void);
 extern void kmain(void);
 extern u64 kernel_fs; extern u64 enter_user(u64*); extern void syscall_entry(void);
-static u64 img,img_len,can_run;
+static u64 img,img_len,can_run,fp_states;   // fp_states: which FP state the CPU saves (x87, SSE, AVX)
 extern const char *kblood_last_trap_msg(void);
 
 _Thread_local _Alignas(64) char tls_pad[64] = {1};   // pins the TLS segment to 64-byte alignment
@@ -174,7 +174,7 @@ u64 hw_info(u32 k){ switch(k){
   case 5: return (u64)font_psf; case 6: return heap_total; case 7: return heap_used; case 8: return restarts;
   case 9: return (u64)klog; case 10: return klog_len; case 11: return (u64)brand; case 12: return now_ns()/1000000;
   case 13: return tsc_hz; case 14: return have_serial; case 15: return fb_rgb; case 16: klog_len=0; return 0;
-  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; }
+  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; }
   return 0; }
 
 static void map_high(u64 a){ a+=KBASE; static u64 pd[512] __attribute__((aligned(4096))), pt3[512] __attribute__((aligned(4096)));
@@ -188,7 +188,7 @@ static void user_init(void){ u32 r[4]; cpuid(1,r); pml4[0]=0;
   __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3":::"rax");
   if(!(r[2]>>26&1)) return;                                   // no XSAVE: shell only
   __asm__ volatile("mov %%cr4,%%rax; or $0x40000,%%rax; mov %%rax,%%cr4":::"rax");
-  u32 m=(r[2]>>28&1)?7:3; __asm__ volatile("xsetbv"::"c"(0),"a"(m),"d"(0));
+  u32 m=(r[2]>>28&1)?7:3; __asm__ volatile("xsetbv"::"c"(0),"a"(m),"d"(0)); fp_states=m;
   wrmsr(0xC0000081,(u64)8<<32); wrmsr(0xC0000082,(u64)syscall_entry); wrmsr(0xC0000084,0x44700); can_run=1; }
 u64 hw_enter(u64 ctx){ return enter_user((u64*)ctx); }
 u64 hw_pages(u64 n){ void*p=mmap(0,n*4096,3,0x22,-1,0); return p==(void*)-1?0:(u64)p; }

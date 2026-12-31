@@ -13,6 +13,10 @@ while :; do
   echo "Booting $K   (Ctrl-A then X powers off)"
   N=(-nic user,model=virtio-net-pci); [ "${BLOODOS_NET:-}" = none ] && N=(-nic none)
   qemu-system-x86_64 "${A[@]}" "${M[@]}" "${N[@]}" -kernel "$K" -display none -serial mon:stdio
+  # A full-screen program may have left the terminal reporting focus, mouse and pastes. Turn that off,
+  # and throw away whatever the terminal already sent, so it is not read as the answer below.
   stty sane 2>/dev/null
+  printf '\033[?1000l\033[?1002l\033[?1003l\033[?1004l\033[?1006l\033[?2004l\033[<u\033[>4m\033[?25h\033[0m'
+  sleep 0.2; while read -r -s -t 0.1 -n 1000 _; do :; done
   printf '\nBloodOS is off. Enter boots the newest build, q quits: '; read -r a || exit; [ "$a" = q ] && exit
 done

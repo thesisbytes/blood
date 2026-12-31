@@ -7,6 +7,9 @@
 #include <errno.h>
 #include <time.h>
 #include <dirent.h>
+#include <signal.h>
+#include <pthread.h>
+#include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -22,7 +25,7 @@ static void wipe(const char *path) {
     if (d) {
         for (struct dirent *e; (e = readdir(d));) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || strlen(path) + strlen(e->d_name) + 2 > sizeof sub) continue;
-            snprintf(sub, sizeof sub, "%s/%s", path, e->d_name); wipe(sub);
+            strcpy(sub, path); strcat(sub, "/"); strcat(sub, e->d_name); wipe(sub);
         }
         closedir(d); rmdir(path);
     } else unlink(path);
@@ -34,7 +37,67 @@ static void check(const char *what, int refused) {
     if (!refused) printf("hostile: NOT refused: %s\n", what);
 }
 
+// ---- Signals: `hostile badhandler`, `badstack`, `forged`, `forged-kernel`, `storm` ----
+
+static void harmless(int sig) { (void)sig; }
+
+static void landed(void) {
+    // Reached through a forged rt_sigreturn frame that asked for every CPU flag and a junk FP image.
+    // The direction flag is the program's own business, and the frame asked for it: clear it before using libc.
+    unsigned long flags; __asm__ volatile("pushfq; pop %0; cld; fninit" : "=r"(flags));
+    int clean = !(flags & 0x3000) && !(flags & 0x4000) && !(flags & 0x100) && !(flags & 0x10000) && (flags & 0x200);
+    printf("hostile: forged frame %s, flags %lx\n", clean ? "survived with clean flags" : "LEAKED FLAGS", flags);
+    _exit(!clean);
+}
+
+static volatile long storm_seen;
+static void storm_handler(int sig) { (void)sig; storm_seen++; }
+static pthread_t storm_peers[3];
+static void *storm_thread(void *arg) {
+    for (int i = 0; i < 20000; i++) pthread_kill(storm_peers[((long)arg + 1 + i % 2) % 3], i % 2 ? SIGUSR1 : SIGUSR2);
+    return 0;
+}
+
+static int signal_modes(const char *mode) {
+    struct sigaction sa = {0}; sigemptyset(&sa.sa_mask);
+    if (!strcmp(mode, "badhandler")) {
+        // A handler at a kernel address. The kernel must refuse to jump there.
+        sa.sa_handler = (void (*)(int))0xffff800000001000ul; sigaction(SIGUSR1, &sa, 0); raise(SIGUSR1);
+        puts("hostile: NOT refused: bad handler address"); return 1;
+    }
+    if (!strcmp(mode, "badstack")) {
+        // An alternate stack in the kernel's half is refused outright; one that is not mapped kills on delivery.
+        stack_t high = {(void *)0xffff800000000000ul, 0, 65536}, low = {(void *)0x10000, 0, 65536};
+        if (sigaltstack(&high, 0) != -1) { puts("hostile: NOT refused: kernel alternate stack"); return 1; }
+        sigaltstack(&low, 0); sa.sa_handler = harmless; sa.sa_flags = SA_ONSTACK; sigaction(SIGUSR1, &sa, 0); raise(SIGUSR1);
+        puts("hostile: NOT refused: unmapped handler stack"); return 1;
+    }
+    if (!strcmp(mode, "forged") || !strcmp(mode, "forged-kernel")) {
+        // rt_sigreturn with a frame no kernel ever made: all flags set, junk FP state, and maybe a kernel address.
+        static unsigned char junk_fp[1024] __attribute__((aligned(64))); static char stack[65536]; static ucontext_t uc;
+        memset(junk_fp, 0xff, sizeof junk_fp); memset(&uc, 0xff, sizeof uc);
+        uc.uc_mcontext.gregs[REG_RIP] = mode[6] ? 0xffff800000001000ul : (unsigned long)landed;
+        uc.uc_mcontext.gregs[REG_RSP] = (((unsigned long)stack + sizeof stack) & ~15ul) - 8;
+        uc.uc_mcontext.gregs[REG_EFL] = ~0ul;
+        uc.uc_mcontext.fpregs = (void *)junk_fp;
+        __asm__ volatile("mov %0, %%rsp; mov $15, %%eax; syscall" : : "r"(&uc));
+        puts("hostile: NOT refused: forged frame returned"); return 1;
+    }
+    if (!strcmp(mode, "storm")) {
+        // Three threads fire 60000 signals at each other. Every one is either handled or merged, none lost to a crash.
+        sa.sa_handler = storm_handler; sigaction(SIGUSR1, &sa, 0); sigaction(SIGUSR2, &sa, 0);
+        storm_peers[0] = pthread_self();
+        sigset_t both; sigemptyset(&both); sigaddset(&both, SIGUSR1); sigaddset(&both, SIGUSR2); pthread_sigmask(SIG_BLOCK, &both, 0);
+        pthread_create(&storm_peers[1], 0, storm_thread, (void *)1); pthread_create(&storm_peers[2], 0, storm_thread, (void *)2);
+        pthread_sigmask(SIG_UNBLOCK, &both, 0);
+        storm_thread((void *)0); pthread_join(storm_peers[1], 0); pthread_join(storm_peers[2], 0);
+        printf("hostile: storm survived, %ld handlers ran\n", storm_seen); return storm_seen < 100;
+    }
+    return -1;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1) { int r = signal_modes(argv[1]); if (r >= 0) return r; }
     // `hostile jump`: run code from a page that isn't executable. Linux kills the program; it must not fault forever.
     if (argc > 1 && !strcmp(argv[1], "jump")) {
         unsigned char *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
