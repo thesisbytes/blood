@@ -1,0 +1,211 @@
+/// Files, all in memory. What came on the boot image stays where the bootloader put it and is never changed:
+/// the first write to such a file copies it. Written data lives in pages of its own, up to a fixed share of
+/// memory. Files outlive the program that wrote them, and are gone after a reboot or a kernel trap.
+namespace bloodos
+
+const EEXIST: u64 = 17
+const EISDIR: u64 = 21
+const EFBIG: u64 = 27
+const ENOSPC: u64 = 28
+const ENAMETOOLONG: u64 = 36
+const ENOTEMPTY: u64 = 39
+const MAX_FILES: u64 = 16384
+const MAX_PATH: u64 = 1024
+/// Sizes and offsets past this are refused as too big (EFBIG). Below it, not fitting means the disk is full (ENOSPC).
+const MAX_SIZE: u64 = 0x10000000000
+
+/// `ram`: the bytes are in pages this node owns (`cap` bytes of them), not on the boot image.
+/// `made`: created after boot, so it counts toward the file limit. `gone`: deleted but still open or mapped.
+struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, ram: bool, made: bool, gone: bool, mtime: u64 }
+
+/// `used` is every byte charged against `limit`: each written file's pages, plus one page per created node.
+struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64 }
+
+fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0 } }
+
+fn is_dir(d: Disk, n: u64) -> bool { d.nodes[n].mode & 0xF000 == 0x4000 }
+
+fn new_disk() -> Disk needs { Hw, std.Unsafe } {
+    let d = empty_disk()
+    d.boot = wall_clock() - Hw.info(12) / 1000
+    d.limit = least(Hw.info(6) / 4, 268435456)
+    d.nodes = read_image()
+    for i in 0..d.nodes.len() {
+        d.nodes[i].mtime = d.boot
+        d.index.insert(d.nodes[i].path.clone(), i)
+    }
+    for dir in ["/", "/root", "/tmp"] {
+        if d.index.contains(dir) { continue }
+        d.index.insert(dir.clone(), d.nodes.len())
+        d.nodes.push(Node { path: dir.clone(), data: 0, size: 0, cap: 0, mode: 0x41ED, link: "", ram: true, made: false, gone: false, mtime: d.boot })
+    }
+    d
+}
+
+fn parent_of(path: str) -> str {
+    let cut = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = i } }
+    if cut == 0 { "/" } else { path[0..cut].clone() }
+}
+
+fn now_secs(d: Disk) -> u64 needs { Hw } { d.boot + Hw.info(12) / 1000 }
+
+/// Makes an empty file, a folder or a link. Returns its node, or an error code.
+fn disk_create(mut d: Disk, path: str, mode: u64, link: str) -> u64 needs { Hw } {
+    if path.len() > MAX_PATH || link.len() > MAX_PATH { return fault_code(ENAMETOOLONG) }
+    if d.index.contains(path) { return fault_code(EEXIST) }
+    let .Some(up) = d.index.lookup(parent_of(path)) else { return fault_code(ENOENT) }
+    if !is_dir(d, up) { return fault_code(ENOTDIR) }
+    if d.made >= MAX_FILES || d.used + PAGE > d.limit { return fault_code(ENOSPC) }
+    let node = Node { path: path.clone(), data: 0, size: 0, cap: 0, mode, link: link.clone(), ram: true, made: true, gone: false, mtime: now_secs(d) }
+    let n = d.free.pop() ?? NONE
+    if n == NONE {
+        n = d.nodes.len()
+        d.nodes.push(move node)
+    } else {
+        d.nodes[n] = move node
+    }
+    d.index.insert(path.clone(), n)
+    d.made += 1
+    d.used += PAGE
+    n
+}
+
+/// Makes sure a file owns room for `need` bytes, which must cover its current size. Bytes past the size are zero.
+fn disk_reserve(mut d: Disk, n: u64, need: u64) -> u64 needs { Hw, std.Unsafe } {
+    let cap = d.nodes[n].cap
+    if d.nodes[n].ram && need <= cap { return 0 }
+    // Double while there is room; near the cap, take all that is left, so a filling file is moved only once more.
+    let room = page_down(d.limit - (d.used - cap))
+    if page_up(need) > room { return fault_code(ENOSPC) }
+    let want = least(page_up(if need > cap * 2 { need } else { cap * 2 }), room)
+    let fresh = 0u64
+    if want > 0 {
+        fresh = Hw.file_pages(want / PAGE)
+        if fresh == 0 { return fault_code(ENOSPC) }
+        let keep = least(d.nodes[n].size, want)
+        if keep > 0 { Hw.copy(fresh, d.nodes[n].data, keep) }
+    }
+    if d.nodes[n].ram && cap > 0 { Hw.free(d.nodes[n].data, cap / PAGE) }
+    d.used = d.used - cap + want
+    d.nodes[n].data = fresh
+    d.nodes[n].cap = want
+    d.nodes[n].ram = true
+    0
+}
+
+fn disk_resize(mut d: Disk, n: u64, size: u64) -> u64 needs { Hw, std.Unsafe } {
+    if size > MAX_SIZE { return fault_code(EFBIG) }
+    let old = d.nodes[n].size
+    if size < old && d.nodes[n].ram {
+        if size == 0 {
+            // Emptied: give the pages back at once, so a full disk can be recovered from.
+            Hw.free(d.nodes[n].data, d.nodes[n].cap / PAGE)
+            d.used -= d.nodes[n].cap
+            d.nodes[n].data = 0
+            d.nodes[n].cap = 0
+        } else {
+            Hw.zero(d.nodes[n].data + size, old - size)
+        }
+        d.nodes[n].size = size
+    } else if size < old {
+        d.nodes[n].size = size
+        let r = disk_reserve(mut d, n, size)
+        if r != 0 {
+            d.nodes[n].size = old
+            return r
+        }
+    } else if size > old {
+        let r = disk_reserve(mut d, n, size)
+        if r != 0 { return r }
+        d.nodes[n].size = size
+    }
+    d.nodes[n].mtime = now_secs(d)
+    0
+}
+
+/// Copies `len` bytes from memory at `from` into a file at `pos`. Returns `len`, or an error code.
+fn disk_write(mut d: Disk, n: u64, pos: u64, from: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    if len == 0 { return 0 }
+    if pos > MAX_SIZE || len > MAX_SIZE { return fault_code(EFBIG) }
+    let end = pos + len
+    let size = d.nodes[n].size
+    let r = disk_reserve(mut d, n, if end > size { end } else { size })
+    if r != 0 { return r }
+    Hw.copy(d.nodes[n].data + pos, from, len)
+    if end > size { d.nodes[n].size = end }
+    d.nodes[n].mtime = now_secs(d)
+    len
+}
+
+/// Replaces a file's contents with `text`.
+fn disk_put(mut d: Disk, n: u64, text: str) -> u64 needs { Hw, std.Unsafe } {
+    let r = disk_resize(mut d, n, 0)
+    if r != 0 { return r }
+    let r2 = disk_resize(mut d, n, text.len())
+    if r2 != 0 { return r2 }
+    for i in 0..text.len() { poke8(d.nodes[n].data + i, text.byte(i)) }
+    0
+}
+
+/// Takes a name out of the tree. Its bytes stay until nothing has it open or mapped; then `disk_reap`.
+fn disk_drop(mut d: Disk, n: u64) {
+    let _ = d.index.remove(d.nodes[n].path.clone())
+    d.nodes[n].path = ""
+    d.nodes[n].gone = true
+    d.gone += 1
+}
+
+fn disk_reap(mut d: Disk, n: u64) needs { Hw } {
+    if d.nodes[n].ram && d.nodes[n].cap > 0 {
+        Hw.free(d.nodes[n].data, d.nodes[n].cap / PAGE)
+        d.used -= d.nodes[n].cap
+    }
+    if d.nodes[n].made {
+        d.used -= PAGE
+        d.made -= 1
+    }
+    d.nodes[n] = Node { path: "", data: 0, size: 0, cap: 0, mode: 0, link: "", ram: true, made: false, gone: false, mtime: 0 }
+    d.gone -= 1
+    d.free.push(n)
+}
+
+fn disk_empty(d: Disk, dir: str) -> bool {
+    let under = if dir == "/" { "/" } else { "$dir/" }
+    for i in 0..d.nodes.len() { if d.nodes[i].path.len() > under.len() && d.nodes[i].path.starts_with(under) { return false } }
+    true
+}
+
+/// Renames a file or a whole folder. Anything it replaces is dropped and reported in `victim`.
+fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 {
+    victim = NONE
+    let .Some(n) = d.index.lookup(old) else { return fault_code(ENOENT) }
+    if old == new { return 0 }
+    if old == "/" || new.starts_with("$old/") { return fault_code(EINVAL) }
+    if new.len() > MAX_PATH { return fault_code(ENAMETOOLONG) }
+    let .Some(up) = d.index.lookup(parent_of(new)) else { return fault_code(ENOENT) }
+    if !is_dir(d, up) { return fault_code(ENOTDIR) }
+    let folder = is_dir(d, n)
+    if d.index.lookup(new) is .Some(t) {
+        if folder && !is_dir(d, t) { return fault_code(ENOTDIR) }
+        if !folder && is_dir(d, t) { return fault_code(EISDIR) }
+        if folder && !disk_empty(d, new) { return fault_code(ENOTEMPTY) }
+        disk_drop(mut d, t)
+        victim = t
+    }
+    if folder {
+        let under = "$old/"
+        for i in 0..d.nodes.len() {
+            let path = d.nodes[i].path.clone()
+            if !path.starts_with(under) { continue }
+            let moved = "$new/${path[under.len()..path.len()]}"
+            let _ = d.index.remove(path)
+            d.index.insert(moved.clone(), i)
+            d.nodes[i].path = moved
+        }
+    }
+    let _ = d.index.remove(old)
+    d.index.insert(new.clone(), n)
+    d.nodes[n].path = new.clone()
+    0
+}

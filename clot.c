@@ -88,11 +88,14 @@ void *realloc(void*p,size_t n){ if(!p) return malloc(n); blk*b=(blk*)p-1; if(b->
 // Pages: Blood's slab allocator maps big spans and trims the ends, so munmap must honor partial ranges.
 static u64 pg_base,pg_n,pg_hint; static u8 *pg_map;
 static void pages_init(u64 a,u64 e){ pg_map=(u8*)((a+4095)&~4095ull); u64 n=(e-(u64)pg_map)/4097; pg_base=((u64)pg_map+n+4095)&~4095ull; pg_n=(e-pg_base)/4096; memset(pg_map,0,pg_n); }
-void *mmap(void*a,size_t n,int p,int f,int d,long o){ (void)p;(void)o; u64 k=(n+4095)/4096;
-  if(!(f&0x20)||d>=0||(f&0x10)||!k||k>pg_n){ (void)a; errno_=12; return (void*)-1; }
+// tag 1: the kernel's own pages and program memory. tag 2: file data, all freed at once after a kernel trap.
+static void *pages(u64 k,u8 tag){ if(!k||k>pg_n) return 0;
   for(int pass=0;pass<2;pass++) for(u64 i=pass?0:pg_hint,run=0;i<pg_n;i++){ run=pg_map[i]?0:run+1;
-    if(run==k){ u64 s=i+1-k; memset(pg_map+s,1,k); pg_hint=i+1; heap_used+=k*4096; void*q=(void*)(pg_base+s*4096); memset(q,0,k*4096); return q; } }
-  errno_=12; return (void*)-1; }
+    if(run==k){ u64 s=i+1-k; memset(pg_map+s,tag,k); pg_hint=i+1; heap_used+=k*4096; void*q=(void*)(pg_base+s*4096); memset(q,0,k*4096); return q; } }
+  return 0; }
+void *mmap(void*a,size_t n,int p,int f,int d,long o){ (void)a;(void)p;(void)o; void*q=0;
+  if((f&0x20)&&d<0&&!(f&0x10)) q=pages((n+4095)/4096,1);
+  if(!q){ errno_=12; return (void*)-1; } return q; }
 int munmap(void*p,size_t n){ u64 a=(u64)p; if(a<pg_base) return 0; for(u64 i=(a-pg_base)/4096,k=(n+4095)/4096;k--&&i<pg_n;i++) if(pg_map[i]){ pg_map[i]=0; heap_used-=4096; if(i<pg_hint) pg_hint=i; } return 0; }
 int mprotect(void*p,size_t n,int f){ (void)p;(void)n;(void)f; return 0; }
 int madvise(void*p,size_t n,int f){ if(f==4) memset(p,0,n); return 0; }
@@ -186,6 +189,8 @@ static void user_init(void){ u32 r[4]; cpuid(1,r); pml4[0]=0;
 u64 hw_enter(u64 ctx){ return enter_user((u64*)ctx); }
 u64 hw_pages(u64 n){ void*p=mmap(0,n*4096,3,0x22,-1,0); return p==(void*)-1?0:(u64)p; }
 void hw_free(u64 p,u64 n){ munmap((void*)p,n*4096); }
+u64 hw_file_pages(u64 n){ return (u64)pages(n,2); }
+void hw_reset_files(void){ for(u64 i=0;i<pg_n;i++) if(pg_map[i]==2){ pg_map[i]=0; heap_used-=4096; } pg_hint=0; }
 void hw_copy(u64 d,u64 s,u64 n){ memmove((void*)d,(void*)s,n); }
 void hw_zero(u64 d,u64 n){ memset((void*)d,0,n); }
 void hw_flush(u64 a){ if(a) __asm__ volatile("invlpg (%0)"::"r"(a)); else __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3":::"rax"); }

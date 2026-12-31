@@ -27,9 +27,6 @@ const ETIMEDOUT: u64 = 110
 /// What a system call hands back when the thread has to wait. Not a real error number.
 const BLOCK: u64 = 0xFFFFFFFFFFFFF000
 
-/// One file in the disk image. Its bytes stay where the bootloader put them.
-struct Node { path: str, data: u64, size: u64, mode: u64, link: str }
-
 @derive(Copy)
 struct Vma { start: u64, end: u64, prot: u64, node: u64, off: u64 }
 
@@ -52,8 +49,7 @@ struct Proc {
     eof: bool
     vmas: Vec<Vma>
     fds: Vec<Fd>
-    nodes: Vec<Node>
-    index: Map<str, u64>
+    disk: Disk
     exe: str
     cwd: str
     brk_base: u64
@@ -111,6 +107,7 @@ fn read_image() -> Vec<Node> needs { Hw, std.Unsafe } {
         nodes.push(Node {
             path: text_at(img + peek64(e), peek64(e + 8)), data: img + peek64(e + 16), size: peek64(e + 24),
             mode: peek64(e + 32), link: text_at(img + peek64(e + 40), peek64(e + 48)),
+            cap: 0, ram: false, made: false, gone: false, mtime: 0,
         })
     }
     nodes
@@ -135,7 +132,7 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
             let last = i + 1 == parts.len()
             let next = "$out/$part"
             let link = if next == "/proc/self/exe" { p.exe.clone() } else {
-                match p.index.lookup(next) { .Some(n) => p.nodes[n].link.clone(), .None => "" }
+                match p.disk.index.lookup(next) { .Some(n) => p.disk.nodes[n].link.clone(), .None => "" }
             }
             if !link.is_empty() && (follow || !last) {
                 let rest = ""
@@ -275,10 +272,10 @@ fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.U
         return true
     }
     let pos = v.off + (base - v.start)
-    let size = if v.node == NONE { 0 } else { p.nodes[v.node].size }
-    if v.node != NONE && !write && pos + PAGE <= size {
-        // Borrow image pages in place, a few ahead, so a 300 MB program costs almost no memory.
-        let data = p.nodes[v.node].data
+    let size = if v.node == NONE { 0 } else { p.disk.nodes[v.node].size }
+    if v.node != NONE && !write && pos + PAGE <= size && !p.disk.nodes[v.node].ram {
+        // Borrow boot-image pages in place (they never change or move), a few ahead, so a 300 MB program costs almost no memory.
+        let data = p.disk.nodes[v.node].data
         for k in 0..16 {
             let there = base + k * PAGE
             if there >= v.end || pos + (k + 1) * PAGE > size { break }
@@ -290,7 +287,7 @@ fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.U
     }
     let fresh = Hw.pages(1)
     if fresh == 0 { return false }
-    if v.node != NONE && pos < size { Hw.copy(fresh, p.nodes[v.node].data + pos, least(PAGE, size - pos)) }
+    if v.node != NONE && pos < size { Hw.copy(fresh, p.disk.nodes[v.node].data + pos, least(PAGE, size - pos)) }
     poke64(at, (fresh - KBASE) | flags(v.prot, true))
     Hw.flush(base)
     true
@@ -311,6 +308,24 @@ fn ready(mut p: Proc, at: u64, len: u64, write: bool) -> bool needs { Hw, std.Un
     true
 }
 
+/// Whether an open file or a mapping still refers to this node.
+fn in_use(p: Proc, n: u64) -> bool {
+    for v in p.vmas { if v.node == n { return true } }
+    for i in 0..p.fds.len() {
+        let open = match p.fds[i].kind { .File | .Dir => true, _ => false }
+        if open && p.fds[i].node == n { return true }
+    }
+    false
+}
+
+/// Frees deleted files that nothing refers to any more.
+fn reap_gone(mut p: Proc) needs { Hw, std.Unsafe } {
+    if p.disk.gone == 0 { return }
+    for n in 0..p.disk.nodes.len() {
+        if p.disk.nodes[n].gone && !in_use(p, n) { disk_reap(mut p.disk, n) }
+    }
+}
+
 fn unmap(mut p: Proc, from: u64, to: u64) needs { Hw, std.Unsafe } {
     let keep: Vec<Vma> = []
     for v in p.vmas {
@@ -323,6 +338,7 @@ fn unmap(mut p: Proc, from: u64, to: u64) needs { Hw, std.Unsafe } {
     }
     p.vmas = keep
     sweep(from, to, NONE)
+    reap_gone(mut p)
 }
 
 fn protect(mut p: Proc, from: u64, to: u64, prot: u64) needs { Hw, std.Unsafe } {
@@ -416,9 +432,9 @@ fn load_text(mut p: Proc, at: u64) -> str needs { Hw, std.Unsafe } {
 struct Loaded { ok: bool, entry: u64, headers: u64, count: u64, end: u64, interp: str }
 
 fn load_elf(mut p: Proc, node: u64, shift: u64) -> Loaded needs { Hw, std.Unsafe } {
-    let f = p.nodes[node].data
+    let f = p.disk.nodes[node].data
     let out = Loaded { ok: false, entry: 0, headers: 0, count: 0, end: 0, interp: "" }
-    if p.nodes[node].size < 64 || peek32(f) != 0x464C457F { return out }
+    if p.disk.nodes[node].size < 64 || peek32(f) != 0x464C457F { return out }
     let bias = if peek16(f + 16) == 3 { shift } else { 0 }
     let ph = peek64(f + 32)
     out.count = peek16(f + 56)
@@ -452,14 +468,14 @@ fn load_elf(mut p: Proc, node: u64, shift: u64) -> Loaded needs { Hw, std.Unsafe
 /// Loads a program and lays out its stack the way Linux does. Returns what went wrong, or "".
 fn exec(mut p: Proc, path: str, args: Vec<str>, env: Vec<str>) -> str needs { Hw, std.Unsafe } {
     let full = resolve(p, path, true)
-    let .Some(node) = p.index.lookup(full) else { return "no such program: $path" }
+    let .Some(node) = p.disk.index.lookup(full) else { return "no such program: $path" }
     p.exe = full
     let prog = load_elf(mut p, node, 0x400000000000)
     if !prog.ok { return "$path is not a Linux x86-64 program" }
     let entry = prog.entry
     let base = 0u64
     if !prog.interp.is_empty() {
-        let .Some(ld) = p.index.lookup(resolve(p, prog.interp, true)) else { return "the disk is missing its loader, ${prog.interp}" }
+        let .Some(ld) = p.disk.index.lookup(resolve(p, prog.interp, true)) else { return "the disk is missing its loader, ${prog.interp}" }
         base = 0x480000000000
         let l = load_elf(mut p, ld, base)
         if !l.ok { return "bad loader ${prog.interp}" }
@@ -618,7 +634,7 @@ fn copy_fd(p: Proc, fd: u64) -> Fd {
     Fd { kind: p.fds[fd].kind, node: p.fds[fd].node, pos: p.fds[fd].pos, flags: p.fds[fd].flags, text: p.fds[fd].text.clone() }
 }
 
-fn open(mut p: Proc, raw: str, how: u64) -> u64 needs { Hw } {
+fn open(mut p: Proc, raw: str, how: u64) -> u64 needs { Hw, std.Unsafe } {
     let path = resolve(p, raw, true)
     if path == "/dev/tty" || path == "/dev/stdin" || path == "/dev/stdout" {
         return new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: how, text: "" })
@@ -628,13 +644,26 @@ fn open(mut p: Proc, raw: str, how: u64) -> u64 needs { Hw } {
         let kind: Kind = if how & 3 == 0 { .Text } else { .Sink }
         return new_fd(mut p, 0, Fd { kind, node: 0, pos: 0, flags: how, text })
     }
-    match p.index.lookup(path) {
+    let writes = how & 3 != 0
+    match p.disk.index.lookup(path) {
         .Some(n) => {
-            if how & 3 != 0 { return fault_code(EROFS) }
-            let kind: Kind = if p.nodes[n].mode & 0xF000 == 0x4000 { .Dir } else { .File }
+            if how & 0xC0 == 0xC0 { return fault_code(EEXIST) }
+            let folder = is_dir(p.disk, n)
+            if folder && writes { return fault_code(EISDIR) }
+            if !folder && how & 0x10000 != 0 { return fault_code(ENOTDIR) }
+            if !folder && writes && how & 0x200 != 0 {
+                let r = disk_resize(mut p.disk, n, 0)
+                if r != 0 { return r }
+            }
+            let kind: Kind = if folder { .Dir } else { .File }
             new_fd(mut p, 0, Fd { kind, node: n, pos: 0, flags: how, text: "" })
         },
-        .None => fault_code(if how & 0x40 != 0 { EROFS } else { ENOENT }),
+        .None => {
+            if how & 0x40 == 0 { return fault_code(ENOENT) }
+            let n = disk_create(mut p.disk, path, 0x81A4, "")
+            if n >> 63 == 1 { return n }
+            new_fd(mut p, 0, Fd { kind: .File, node: n, pos: 0, flags: how, text: "" })
+        },
     }
 }
 
@@ -645,10 +674,10 @@ fn read_fd(mut p: Proc, fd: u64, at: u64, len: u64, from: u64) -> u64 needs { Hw
     match p.fds[fd].kind {
         .File => {
             let n = p.fds[fd].node
-            let size = p.nodes[n].size
+            let size = p.disk.nodes[n].size
             got = if pos < size { least(len, size - pos) } else { 0 }
             if !ready(mut p, at, got, true) { return fault_code(EFAULT) }
-            Hw.copy(at, p.nodes[n].data + pos, got)
+            Hw.copy(at, p.disk.nodes[n].data + pos, got)
         },
         .Text => {
             let size = p.fds[fd].text.len()
@@ -678,7 +707,7 @@ fn read_fd(mut p: Proc, fd: u64, at: u64, len: u64, from: u64) -> u64 needs { Hw
     got
 }
 
-fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, from: u64) -> u64 needs { Hw, std.Unsafe } {
     if !fd_ok(p, fd) { return fault_code(EBADF) }
     match p.fds[fd].kind {
         .Console => {
@@ -686,13 +715,23 @@ fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64) -> u64 needs 
             for i in 0..len { emit(mut p, mut con, peek8(at + i).to_u8()) }
             len
         },
+        .File => {
+            if p.fds[fd].flags & 3 == 0 { return fault_code(EBADF) }
+            if !ready(mut p, at, len, false) { return fault_code(EFAULT) }
+            let n = p.fds[fd].node
+            let pos = if from != NONE { from } else if p.fds[fd].flags & 0x400 != 0 { p.disk.nodes[n].size } else { p.fds[fd].pos }
+            if pos >> 63 == 1 { return fault_code(EINVAL) }
+            let r = disk_write(mut p.disk, n, pos, at, len)
+            if r >> 63 == 0 && from == NONE { p.fds[fd].pos = pos + r }
+            r
+        },
         .Sink | .Event => len,
         _ => fault_code(EBADF),
     }
 }
 
 /// Fills in `struct stat`, or `struct statx` when `wide`.
-fn put_stat(mut p: Proc, at: u64, mode: u64, size: u64, ino: u64, wide: bool) -> u64 needs { Hw, std.Unsafe } {
+fn put_stat(mut p: Proc, at: u64, mode: u64, size: u64, ino: u64, time: u64, wide: bool) -> u64 needs { Hw, std.Unsafe } {
     if !zero(mut p, at, if wide { 256 } else { 144 }) { return fault_code(EFAULT) }
     if wide {
         poke32(at, 0x7FF)
@@ -702,7 +741,7 @@ fn put_stat(mut p: Proc, at: u64, mode: u64, size: u64, ino: u64, wide: bool) ->
         poke64(at + 32, ino)
         poke64(at + 40, size)
         poke64(at + 48, (size + 511) / 512)
-        for i in 0..4 { poke64(at + 64 + i * 16, p.boot_time) }
+        for i in 0..4 { poke64(at + 64 + i * 16, time) }
         poke32(at + 140, 1)
     } else {
         poke64(at, 1)
@@ -712,16 +751,16 @@ fn put_stat(mut p: Proc, at: u64, mode: u64, size: u64, ino: u64, wide: bool) ->
         poke64(at + 48, size)
         poke64(at + 56, 4096)
         poke64(at + 64, (size + 511) / 512)
-        for i in 0..3 { poke64(at + 72 + i * 16, p.boot_time) }
+        for i in 0..3 { poke64(at + 72 + i * 16, time) }
     }
     0
 }
 
 fn stat_path(mut p: Proc, raw: str, at: u64, follow: bool, wide: bool) -> u64 needs { Hw, std.Unsafe } {
     let path = resolve(p, raw, follow)
-    if p.index.lookup(path) is .Some(n) { return put_stat(mut p, at, p.nodes[n].mode, p.nodes[n].size, n + 2, wide) }
-    if made_up(p, path) is .Some(_) { return put_stat(mut p, at, 0x8124, 0, 9000, wide) }
-    if path == "/dev/null" || path == "/dev/tty" { return put_stat(mut p, at, 0x21B6, 0, 9001, wide) }
+    if p.disk.index.lookup(path) is .Some(n) { return put_stat(mut p, at, p.disk.nodes[n].mode, p.disk.nodes[n].size, n + 2, p.disk.nodes[n].mtime, wide) }
+    if made_up(p, path) is .Some(_) { return put_stat(mut p, at, 0x8124, 0, 9000, p.boot_time, wide) }
+    if path == "/dev/null" || path == "/dev/tty" { return put_stat(mut p, at, 0x21B6, 0, 9001, p.boot_time, wide) }
     fault_code(ENOENT)
 }
 
@@ -730,21 +769,22 @@ fn stat_fd(mut p: Proc, fd: u64, at: u64, wide: bool) -> u64 needs { Hw, std.Uns
     match p.fds[fd].kind {
         .File | .Dir => {
             let n = p.fds[fd].node
-            put_stat(mut p, at, p.nodes[n].mode, p.nodes[n].size, n + 2, wide)
+            put_stat(mut p, at, p.disk.nodes[n].mode, p.disk.nodes[n].size, n + 2, p.disk.nodes[n].mtime, wide)
         },
-        .Console | .Sink => put_stat(mut p, at, 0x21B6, 0, 9001, wide),
-        _ => put_stat(mut p, at, 0x8124, 0, 9000, wide),
+        .Console | .Sink => put_stat(mut p, at, 0x21B6, 0, 9001, p.boot_time, wide),
+        _ => put_stat(mut p, at, 0x8124, 0, 9000, p.boot_time, wide),
     }
 }
 
 fn list_dir(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
     if !fd_ok(p, fd) { return fault_code(EBADF) }
-    let dir = p.nodes[p.fds[fd].node].path.clone()
+    let dir = p.disk.nodes[p.fds[fd].node].path.clone()
+    if dir.is_empty() { return 0 }
     let under = if dir == "/" { "/" } else { "$dir/" }
     let used = 0u64
-    while p.fds[fd].pos < p.nodes.len() {
+    while p.fds[fd].pos < p.disk.nodes.len() {
         let i = p.fds[fd].pos
-        let path = p.nodes[i].path.clone()
+        let path = p.disk.nodes[i].path.clone()
         let name = if path.len() > under.len() && path.starts_with(under) { path[under.len()..path.len()].clone() } else { "" }
         if !name.is_empty() && !name.contains("/") {
             let size = (19 + name.len() + 1 + 7) / 8 * 8
@@ -753,7 +793,7 @@ fn list_dir(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsa
             poke64(at + used, i + 2)
             poke64(at + used + 8, i + 1)
             poke16(at + used + 16, size.to_u16())
-            poke8(at + used + 18, (p.nodes[i].mode >> 12).to_u8())
+            poke8(at + used + 18, (p.disk.nodes[i].mode >> 12).to_u8())
             let _ = store_text(mut p, at + used + 19, name)
             used += size
         }
@@ -804,7 +844,8 @@ fn at_path(mut p: Proc, dir: u64, at: u64) -> str needs { Hw, std.Unsafe } {
     let path = load_text(mut p, at)
     let fd = dir & 0xFFFFFFFF
     if path.starts_with("/") || fd == 0xFFFFFF9C || !fd_ok(p, fd) { return path }
-    "${p.nodes[p.fds[fd].node].path}/$path"
+    if p.disk.nodes[p.fds[fd].node].path.is_empty() { return "/proc/deleted/$path" }
+    "${p.disk.nodes[p.fds[fd].node].path}/$path"
 }
 
 fn put_time(mut p: Proc, at: u64, ns: u64, unit: u64) -> u64 needs { Hw, std.Unsafe } {
@@ -925,22 +966,68 @@ fn end_thread(mut p: Proc, code: u64) needs { Hw, std.Unsafe } {
 fn read_link(mut p: Proc, raw: str, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
     let path = resolve(p, raw, false)
     let link = if path == "/proc/self/exe" { p.exe.clone() } else {
-        match p.index.lookup(path) { .Some(n) => p.nodes[n].link.clone(), .None => return fault_code(ENOENT) }
+        match p.disk.index.lookup(path) { .Some(n) => p.disk.nodes[n].link.clone(), .None => return fault_code(ENOENT) }
     }
     if link.is_empty() { return fault_code(EINVAL) }
     let n = least(len, link.len())
     if store_text(mut p, at, link[0..n]) { n } else { fault_code(EFAULT) }
 }
 
+fn remove(mut p: Proc, raw: str, folder: bool) -> u64 needs { Hw, std.Unsafe } {
+    let path = resolve(p, raw, false)
+    let .Some(n) = p.disk.index.lookup(path) else { return fault_code(ENOENT) }
+    if folder {
+        if !is_dir(p.disk, n) { return fault_code(ENOTDIR) }
+        if path == "/" { return fault_code(16) }
+        if !disk_empty(p.disk, path) { return fault_code(ENOTEMPTY) }
+    } else if is_dir(p.disk, n) {
+        return fault_code(EISDIR)
+    }
+    disk_drop(mut p.disk, n)
+    if !in_use(p, n) { disk_reap(mut p.disk, n) }
+    0
+}
+
+fn rename(mut p: Proc, old_raw: str, new_raw: str) -> u64 needs { Hw, std.Unsafe } {
+    let old = resolve(p, old_raw, false)
+    let new = resolve(p, new_raw, false)
+    let victim = NONE
+    let r = disk_rename(mut p.disk, old, new, mut victim)
+    if victim != NONE && !in_use(p, victim) { disk_reap(mut p.disk, victim) }
+    r
+}
+
+fn create(mut p: Proc, raw: str, mode: u64, link: str) -> u64 needs { Hw } {
+    let path = resolve(p, raw, false)
+    let n = disk_create(mut p.disk, path, mode, link)
+    if n >> 63 == 1 { n } else { 0 }
+}
+
+fn stat_fs(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !zero(mut p, at, 120) { return fault_code(EFAULT) }
+    let free = if p.disk.limit > p.disk.used { (p.disk.limit - p.disk.used) / PAGE } else { 0 }
+    poke64(at, 0x01021994)
+    poke64(at + 8, PAGE)
+    poke64(at + 16, p.disk.limit / PAGE)
+    poke64(at + 24, free)
+    poke64(at + 32, free)
+    poke64(at + 40, MAX_FILES)
+    poke64(at + 48, if MAX_FILES > p.disk.made { MAX_FILES - p.disk.made } else { 0 })
+    poke64(at + 72, 255)
+    poke64(at + 80, PAGE)
+    0
+}
+
 fn exists(p: Proc, raw: str) -> u64 needs { Hw } {
     let path = resolve(p, raw, true)
-    if p.index.contains(path) || path == "/dev/null" || path == "/dev/tty" || made_up(p, path) is .Some(_) { 0 } else { fault_code(ENOENT) }
+    if p.disk.index.contains(path) || path == "/dev/null" || path == "/dev/tty" || made_up(p, path) is .Some(_) { 0 } else { fault_code(ENOENT) }
 }
 
 fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 needs { Hw, std.Unsafe } {
     match n {
         0 => read_fd(mut p, a, b, c, NONE),
-        1 | 18 => write_fd(mut p, mut con, a, b, c),
+        1 => write_fd(mut p, mut con, a, b, c, NONE),
+        18 => write_fd(mut p, mut con, a, b, c, d),
         2 => {
             let path = load_text(mut p, a)
             open(mut p, path, b)
@@ -948,6 +1035,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         3 => {
             if !fd_ok(p, a) { return fault_code(EBADF) }
             p.fds[a] = Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "" }
+            reap_gone(mut p)
             0
         },
         4 | 6 => {
@@ -981,7 +1069,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         8 => {
             if !fd_ok(p, a) { return fault_code(EBADF) }
             let base = match p.fds[a].kind {
-                .File => if c == 0 { 0 } else if c == 1 { p.fds[a].pos } else { p.nodes[p.fds[a].node].size },
+                .File => if c == 0 { 0 } else if c == 1 { p.fds[a].pos } else { p.disk.nodes[p.fds[a].node].size },
                 .Dir | .Text => if c == 1 { p.fds[a].pos } else { 0 },
                 _ => return fault_code(29),
             }
@@ -1036,7 +1124,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 let at = peek64(b + i * 16)
                 let len = peek64(b + i * 16 + 8)
                 if len == 0 { continue }
-                let got = if writing { write_fd(mut p, mut con, a, at, len) } else { read_fd(mut p, a, at, len, pos) }
+                let got = if writing { write_fd(mut p, mut con, a, at, len, pos) } else { read_fd(mut p, a, at, len, pos) }
                 if got >> 63 == 1 { return if total > 0 { total } else { got } }
                 total += got
                 if pos != NONE { pos += got }
@@ -1059,6 +1147,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             }
             if n == 27 {
                 let pages = page_up(b) / PAGE
+                if pages > 262144 { return fault_code(ENOMEM) }
                 if !ready(mut p, c, pages, true) { return fault_code(EFAULT) }
                 for i in 0..pages {
                     let s = slot(page_down(a) + i * PAGE, false)
@@ -1132,7 +1221,80 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 _ => 0,
             }
         },
-        77 | 131 | 157 | 273 | 95 => 0,
+        131 | 157 | 273 | 95 | 74 | 75 | 162 | 280 => 0,
+        76 => {
+            let path = load_text(mut p, a)
+            let full = resolve(p, path, true)
+            let .Some(node) = p.disk.index.lookup(full) else { return fault_code(ENOENT) }
+            if is_dir(p.disk, node) { return fault_code(EISDIR) }
+            if b >> 63 == 1 { return fault_code(EINVAL) }
+            disk_resize(mut p.disk, node, b)
+        },
+        77 | 285 => {
+            if !fd_ok(p, a) { return fault_code(EBADF) }
+            match p.fds[a].kind { .File => {}, _ => return 0 }
+            if p.fds[a].flags & 3 == 0 { return fault_code(EINVAL) }
+            let node = p.fds[a].node
+            if n == 77 {
+                if b >> 63 == 1 { return fault_code(EINVAL) }
+                return disk_resize(mut p.disk, node, b)
+            }
+            // fallocate(fd, mode, offset, length): only plain "make room" is supported.
+            if b != 0 { return fault_code(95) }
+            if c >> 62 != 0 || d >> 62 != 0 { return fault_code(EFBIG) }
+            if c + d > p.disk.nodes[node].size { disk_resize(mut p.disk, node, c + d) } else { 0 }
+        },
+        82 => {
+            let old = load_text(mut p, a)
+            let new = load_text(mut p, b)
+            rename(mut p, old, new)
+        },
+        264 | 316 => {
+            let old = at_path(mut p, a, b)
+            let new = at_path(mut p, c, d)
+            rename(mut p, old, new)
+        },
+        83 => {
+            let path = load_text(mut p, a)
+            create(mut p, path, 0x41ED, "")
+        },
+        258 => {
+            let path = at_path(mut p, a, b)
+            create(mut p, path, 0x41ED, "")
+        },
+        84 | 87 => {
+            let path = load_text(mut p, a)
+            remove(mut p, path, n == 84)
+        },
+        263 => {
+            let path = at_path(mut p, a, b)
+            remove(mut p, path, c & 0x200 != 0)
+        },
+        85 => {
+            let path = load_text(mut p, a)
+            open(mut p, path, 0x241)
+        },
+        86 | 265 => fault_code(EPERM),
+        88 => {
+            let target = load_text(mut p, a)
+            let path = load_text(mut p, b)
+            create(mut p, path, 0xA1FF, target)
+        },
+        266 => {
+            let target = load_text(mut p, a)
+            let path = at_path(mut p, b, c)
+            create(mut p, path, 0xA1FF, target)
+        },
+        90 | 92 | 94 | 132 | 235 => {
+            let path = load_text(mut p, a)
+            exists(p, path)
+        },
+        91 | 93 => if fd_ok(p, a) { 0 } else { fault_code(EBADF) },
+        260 | 268 => {
+            let path = at_path(mut p, a, b)
+            exists(p, path)
+        },
+        137 | 138 => stat_fs(mut p, b),
         79 => {
             let s = "${p.cwd}\x00"
             if b < s.len() { return fault_code(34) }
@@ -1141,8 +1303,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         80 => {
             let path = load_text(mut p, a)
             let to = resolve(p, path, true)
-            let .Some(i) = p.index.lookup(to) else { return fault_code(ENOENT) }
-            if p.nodes[i].mode & 0xF000 != 0x4000 { return fault_code(ENOTDIR) }
+            let .Some(i) = p.disk.index.lookup(to) else { return fault_code(ENOENT) }
+            if p.disk.nodes[i].mode & 0xF000 != 0x4000 { return fault_code(ENOTDIR) }
             p.cwd = to
             0
         },
@@ -1216,13 +1378,15 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if store(mut p, d, cur) && store(mut p, d + 8, if b == 7 { 20000 } else { NONE }) { 0 } else { fault_code(EFAULT) }
         },
         318 => {
-            if !ready(mut p, a, b, true) { return fault_code(EFAULT) }
+            // Like Linux, a huge request gets a short answer.
+            let len = least(b, 1048576)
+            if !ready(mut p, a, len, true) { return fault_code(EFAULT) }
             let r = 0u64
-            for i in 0..b {
+            for i in 0..len {
                 if i % 8 == 0 { r = Hw.random() }
                 poke8(a + i, ((r >> (i % 8 * 8)) & 255).to_u8())
             }
-            b
+            len
         },
         _ => fault_code(ENOSYS),
     }
@@ -1255,16 +1419,13 @@ fn free_tables(table: u64, level: u64) needs { Hw, std.Unsafe } {
 }
 
 /// Runs a Linux program from the disk image and returns its exit code.
-fn run_linux(mut con: Con, mut keys: Keys, args: Vec<str>, trace: bool) -> u64 needs { Hw, std.Unsafe } {
-    let nodes = read_image()
-    let index: Map<str, u64> = Map.new()
-    for i in 0..nodes.len() { index.insert(nodes[i].path.clone(), i) }
+fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, args: Vec<str>, trace: bool) -> u64 needs { Hw, std.Unsafe } {
     let p = Proc {
-        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], nodes: move nodes, index: move index, exe: "", cwd: "/root",
+        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), exe: "", cwd: "/root",
         brk_base: 0, brk: 0, top: 0x500000000000, alive: true, code: 0, trace, raw: false, escape: 0, typed: [],
         calls: 0, faults: 0, boot_time: 0,
     }
-    p.boot_time = wall_clock() - Hw.info(12) / 1000
+    p.boot_time = p.disk.boot
     for _ in 0..3 { let _ = new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: 2, text: "" }) }
     let path = if args[0].contains("/") { args[0].clone() } else { "/bin/${args[0]}" }
     let bad = exec(mut p, path, args, ["HOME=/root", "PATH=/bin", "TERM=xterm-256color", "LANG=C.UTF-8", "TZ=UTC", "USER=root"])
@@ -1351,6 +1512,10 @@ fn run_linux(mut con: Con, mut keys: Keys, args: Vec<str>, trace: bool) -> u64 n
     }
     if p.trace { paint(mut con, DIM, "[linux] exit ${p.code}, ${p.calls} system calls, ${p.faults} page faults\n") }
     reset_programs()
+    p.fds = []
+    p.vmas = []
+    reap_gone(mut p)
+    disk = std.mem.replace(mut p.disk, empty_disk())
     for t in p.threads { if t.ctx != 0 { Hw.free(t.ctx, 1) } }
     if p.threads.is_empty() { Hw.free(p.ctx, 1) }
     p.code

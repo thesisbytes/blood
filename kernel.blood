@@ -17,6 +17,8 @@ extern service Hw {
     fn zero(at: u64, n: u64) = "hw_zero"
     fn flush(at: u64) = "hw_flush"
     fn random() -> u64 = "hw_random"
+    fn file_pages(n: u64) -> u64 = "hw_file_pages"
+    fn reset_files() = "hw_reset_files"
 }
 
 const RED: u64 = 0x0C
@@ -267,14 +269,17 @@ fn pause_ms(ms: u64) needs { Hw } {
 
 // ---- Shell ----
 
-struct Shell { files: std.OrderedMap<str, str>, history: Vec<str> }
+struct Shell { disk: Disk, history: Vec<str> }
+
+/// Where the shell's own file commands look: your home folder, unless the name is a full path.
+fn home_path(name: str) -> str { if name.starts_with("/") { name.clone() } else { "/root/$name" } }
 
 fn help(mut con: Con) needs { Hw, std.Unsafe } {
     let rows = [
-        ("about", "what is this thing"), ("ls", "list files (kept in memory)"),
+        ("about", "what is this thing"), ("ls", "list files in your home folder (kept in memory)"),
         ("write F TEXT", "save TEXT to file F"), ("cat F", "show file F"), ("rm F", "delete file F"),
         ("programs", "list Linux programs you can run"), ("trace PROGRAM", "run one, showing its system calls"),
-        ("echo TEXT", "say it back"), ("mem", "memory use"), ("cpu", "processor"),
+        ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("cpu", "processor"),
         ("primes N", "count primes below N"), ("drip", "blood runs down the screen"),
         ("selftest", "check Blood's runtime on bare metal"), ("trap", "crash on purpose, and recover"),
         ("clear", "wipe the screen"), ("reboot", "restart the machine"), ("halt", "stop the machine"),
@@ -370,12 +375,10 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
     let at = line.find(" ") ?? line.len()
     let cmd = line[0..at].clone()
     let rest = if at < line.len() { line[at + 1..line.len()].trim() } else { "" }
-    let on_disk = false
-    for n in read_image() { if n.path == "/bin/$cmd" { on_disk = true } }
-    if on_disk && !cmd.contains("/") {
+    if !cmd.contains("/") && sh.disk.index.contains("/bin/$cmd") {
         let words = split_words(line)
         if Hw.info(20) == 0 { return print(mut con, "this CPU is too old to run Linux programs\n") }
-        let _ = run_linux(mut con, mut keys, words, false)
+        let _ = run_linux(mut con, mut keys, mut sh.disk, words, false)
         if con.x != 0 { print(mut con, "\n") }
         return
     }
@@ -391,28 +394,46 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             serial_text("\x1b[2J\x1b[H")
         },
         "ls" => {
-            if sh.files.is_empty() { print(mut con, "no files yet. try: write hello.txt hi there\n") }
-            let names = sh.files.keys()
-            for name in names {
-                let size = (sh.files.get_cloned(name) ?? "").len()
-                print(mut con, "  $name  ($size bytes)\n")
+            let shown = 0u64
+            for i in 0..sh.disk.nodes.len() {
+                let path = sh.disk.nodes[i].path.clone()
+                if !path.starts_with("/root/") || path[6..path.len()].contains("/") { continue }
+                print(mut con, "  ${path[6..path.len()]}  (${sh.disk.nodes[i].size} bytes)\n")
+                shown += 1
             }
+            if shown == 0 { print(mut con, "no files yet. try: write hello.txt hi there\n") }
         },
         "write" => {
             let cut = rest.find(" ") ?? rest.len()
             if cut == 0 || cut == rest.len() {
                 print(mut con, "usage: write FILE TEXT\n")
             } else {
-                sh.files.insert(rest[0..cut].clone(), rest[cut + 1..rest.len()].clone())
+                let path = home_path(rest[0..cut].clone())
+                let n = sh.disk.index.lookup(path) ?? NONE
+                if n == NONE { n = disk_create(mut sh.disk, path, 0x81A4, "") }
+                let bad = n >> 63 == 1 || sh.disk.nodes[n].mode & 0xF000 != 0x8000
+                if bad || disk_put(mut sh.disk, n, rest[cut + 1..rest.len()]) != 0 { print(mut con, "can't write $path: no room, no such folder, or not a file\n") }
             }
         },
         "cat" => {
-            match sh.files.get_cloned(rest) {
-                .Some(text) => print(mut con, "$text\n"),
-                .None => print(mut con, "no such file: $rest\n"),
+            let n = sh.disk.index.lookup(home_path(rest)) ?? NONE
+            if n == NONE || sh.disk.nodes[n].mode & 0xF000 != 0x8000 {
+                print(mut con, "no such file: $rest\n")
+            } else {
+                for i in 0..sh.disk.nodes[n].size { put(mut con, peek8(sh.disk.nodes[n].data + i).to_u8()) }
+                print(mut con, "\n")
             }
         },
-        "rm" => { if sh.files.remove(rest) is .None { print(mut con, "no such file: $rest\n") } },
+        "rm" => {
+            let n = sh.disk.index.lookup(home_path(rest)) ?? NONE
+            if n == NONE || sh.disk.nodes[n].mode & 0xF000 != 0x8000 {
+                print(mut con, "no such file: $rest\n")
+            } else {
+                disk_drop(mut sh.disk, n)
+                disk_reap(mut sh.disk, n)
+            }
+        },
+        "df" => print(mut con, "disk: ${sh.disk.used / 1024} KiB used of ${sh.disk.limit / 1048576} MiB, ${sh.disk.made} files made\n"),
         "mem" => print(mut con, "heap: ${Hw.info(7) / 1024} KiB used of ${Hw.info(6) / 1048576} MiB\n"),
         "cpu" => {
             let name = ""
@@ -446,7 +467,10 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             Hw.halt()
         },
         "programs" => {
-            for n in read_image() { if n.path.starts_with("/bin/") { print(mut con, "  ${n.path[5..n.path.len()]}\n") } }
+            for i in 0..sh.disk.nodes.len() {
+                let path = sh.disk.nodes[i].path.clone()
+                if path.starts_with("/bin/") { print(mut con, "  ${path[5..path.len()]}\n") }
+            }
         },
         _ => {
             // Anything else is a Linux program from the disk image. `trace` in front shows its system calls.
@@ -455,14 +479,12 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             if trace { words = words.slice(1, words.len()) }
             let name = words[0].clone()
             let path = if name.contains("/") { name.clone() } else { "/bin/$name" }
-            let known = false
-            for n in read_image() { if n.path == path { known = true } }
-            if !known {
+            if !sh.disk.index.contains(path) {
                 print(mut con, "$name: not a command. Try help.\n")
             } else if Hw.info(20) == 0 {
                 print(mut con, "this CPU is too old to run Linux programs\n")
             } else {
-                let _ = run_linux(mut con, mut keys, words, trace)
+                let _ = run_linux(mut con, mut keys, mut sh.disk, words, trace)
                 if con.x != 0 { print(mut con, "\n") }
             }
         },
@@ -477,8 +499,9 @@ pub fn kmain() {
     provide { std.Unsafe, Hw } {
         let con = open_console()
         reset_programs()
+        Hw.reset_files()
         let keys = Keys { shift: false, caps: false, ctrl: false, extended: false, escape: 0 }
-        let sh = Shell { files: std.OrderedMap.new(), history: [] }
+        let sh = Shell { disk: new_disk(), history: [] }
         clear(mut con)
         if Hw.info(8) == 0 {
             banner(mut con)

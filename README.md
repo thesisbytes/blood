@@ -6,12 +6,13 @@ Linux programs, including the real Claude Code binary (`claude --version` and `c
 | File | What it is |
 | --- | --- |
 | `kernel.blood` | The OS: screen, keyboard, shell |
-| `linux.blood` | Runs Linux programs: loader, memory, files, threads, system calls |
+| `linux.blood` | Runs Linux programs: loader, memory, threads, system calls |
+| `fs.blood` | Files, all in memory |
 | `clot.c` | Tiny libc for Blood's runtime, plus hardware hooks |
 | `boot.S`, `linker.ld` | From the bootloader to 64-bit mode, and in and out of programs |
 | `build.sh` | Builds `build/bloodos.bin` and `build/bloodos.iso` |
 | `mkdisk.sh`, `mkimage.py` | Build `disk.img`, the Linux programs BloodOS can run |
-| `programs/` | Small Linux test programs, one of them deliberately hostile |
+| `programs/` | Small Linux test programs: `hostile` tries to break the kernel, `files` tests the file system |
 | `test.py`, `run.py` | Boot it in QEMU and test it, or type commands at it |
 | `upgrade.sh` | Moves to a newer Blood release, only if the tests pass |
 | `remote/` | tmux tabs over SSH, with BloodOS in one |
@@ -31,12 +32,26 @@ call a program makes. Undo the tmux setup with `./remote/setup.sh --undo`.
 
 ## What Linux programs can do so far
 
-Works: static and dynamically linked programs, threads, the keyboard, reading files from `disk.img`,
-clocks and sleeping, Ctrl-C. A program that crashes is stopped and the shell carries on.
+Works: static and dynamically linked programs, threads, the keyboard, files and folders (create, write,
+truncate, rename, delete, symbolic links), clocks and sleeping, Ctrl-C. A program that crashes is
+stopped and the shell carries on.
 
-Not yet: starting other programs (fork and exec), writing files, pipes, sockets and networking. So the
-interactive Claude Code app doesn't start yet, and `sh` can only run its built-in commands.
+Not yet: starting other programs (fork and exec), pipes, sockets and networking. So the interactive
+Claude Code app doesn't start yet, and `sh` can only run its built-in commands.
 A missing system call prints as `[linux] ... call N(...) = -38`.
+
+## Files
+
+Everything is in memory. BloodOS never writes to a real disk.
+
+- Files outlive the program that wrote them. Every program and the shell's own `write`, `cat`, `ls` and
+  `rm` see the same files. They are gone after a reboot or a kernel trap.
+- Written data is capped at a quarter of memory, 256 MiB at most, and 16384 files. Past that, writes fail
+  with ENOSPC. `df` shows the use.
+- Files from `disk.img` are never changed in place: the first write to one copies it.
+- A deleted file stays readable by whatever still has it open or mapped.
+- Not supported: hard links, and writing to a file through a shared memory mapping (the mapping gets a
+  private copy).
 
 ## Boot it from USB
 

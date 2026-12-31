@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <time.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 
 static int total, good;
@@ -69,6 +70,51 @@ int main(int argc, char **argv) {
     struct timespec t0, t1; char *big = mmap(0, 1ul << 44, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     clock_gettime(CLOCK_MONOTONIC, &t0); if (big != MAP_FAILED) syscall(SYS_msync, big, 1ul << 44, MS_ASYNC);
     clock_gettime(CLOCK_MONOTONIC, &t1); check("msync huge range is quick", t1.tv_sec - t0.tv_sec < 2);
+
+    // mincore shares that loop. A huge range must answer at once too, and a small one must still work.
+    unsigned char vec[16] = {9, 9};
+    clock_gettime(CLOCK_MONOTONIC, &t0); if (big != MAP_FAILED) syscall(SYS_mincore, big, 1ul << 44, vec);
+    clock_gettime(CLOCK_MONOTONIC, &t1); check("mincore huge range is quick", t1.tv_sec - t0.tv_sec < 2);
+    char *two = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); two[0] = 1;
+    check("mincore small range", syscall(SYS_mincore, two, 8192ul, vec) == 0 && vec[0] == 1 && vec[1] == 0);
+
+    // Written files live in memory under a cap. None of this may trap the kernel or run it out of memory.
+    int w = open("/tmp/hostile.dat", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    check("write at a huge offset", w >= 0 && pwrite(w, "x", 1, 0x7ffffffffffff000l) == -1);
+    check("seek far, then write", lseek(w, 1l << 50, SEEK_SET) < 0 || write(w, "x", 1) == -1);
+    check("truncate to a huge size", ftruncate(w, 0x7fffffffffffffffl) == -1 && ftruncate(w, 1l << 40) == -1);
+
+    // A deleted file stays readable through what already has it open or mapped, then goes away.
+    char back[5] = {0}; long put = pwrite(w, "hello", 5, 0);
+    char *held = mmap(0, 4096, PROT_READ, MAP_PRIVATE, w, 0);
+    int gone = unlink("/tmp/hostile.dat");
+    check("delete while open and mapped", put == 5 && gone == 0 && pread(w, back, 5, 0) == 5 && !memcmp(back, "hello", 5)
+          && held != MAP_FAILED && held[0] == 'h' && access("/tmp/hostile.dat", F_OK) == -1);
+    munmap(held, 4096); close(w);
+
+    mkdir("/tmp/hostile.dir", 0755);
+    check("rename a folder into itself", rename("/tmp/hostile.dir", "/tmp/hostile.dir/in") == -1 && errno == EINVAL);
+    rmdir("/tmp/hostile.dir");
+
+    // Fill the disk. It must say ENOSPC, and deleting the file must give the space back.
+    static char chunk[1 << 20]; long wrote = 0, r;
+    int fill = open("/tmp/hostile.fill", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    while ((r = write(fill, chunk, sizeof chunk)) > 0) wrote += r;
+    int full = errno; close(fill); unlink("/tmp/hostile.fill");
+    fill = open("/tmp/hostile.fill", O_CREAT | O_WRONLY, 0644);
+    long after = write(fill, chunk, sizeof chunk); close(fill); unlink("/tmp/hostile.fill");
+    check("full disk says ENOSPC and recovers", wrote > 0 && r == -1 && full == ENOSPC && after == sizeof chunk);
+
+    // Make files until the kernel says stop, then delete them all.
+    char name[64]; int made = 0, last = 0;
+    for (; made < 20000; made++) {
+        sprintf(name, "/tmp/hostile.%d", made);
+        int one = open(name, O_CREAT | O_WRONLY, 0644);
+        if (one < 0) { last = errno; break; }
+        close(one);
+    }
+    for (int i = 0; i < made; i++) { sprintf(name, "/tmp/hostile.%d", i); unlink(name); }
+    check("too many files says ENOSPC", made > 1000 && made < 20000 && last == ENOSPC && access("/tmp/hostile.0", F_OK) == -1);
 
     printf("hostile: %d/%d refused\n", good, total);
     return good != total;
