@@ -615,13 +615,17 @@ fn poll_input(mut p: Proc, mut con: Con, mut keys: Keys) needs { Hw, std.Unsafe 
 
 fn poll_keys(mut p: Proc, mut con: Con, mut keys: Keys) needs { Hw, std.Unsafe } {
     if p.raw && Hw.info(14) == 1 {
-        // A terminal on the serial line already speaks the program's language: pass its bytes through.
-        for _ in 0..64 {
+        // A terminal on the serial line already speaks the program's language: pass every byte through,
+        // untouched. The shell's own key reader must not see this line here. It swallows escape codes, and
+        // used to eat the end-of-paste marker when a paste arrived fast, which left the program waiting.
+        for _ in 0..4096 {
             if Hw.inb(0x3FD) & 1 == 0 { break }
             p.typed.push(Hw.inb(0x3F8))
         }
+        feed_key(mut p, mut con, board_key(mut keys))
+    } else {
+        feed_key(mut p, mut con, poll_key(mut keys))
     }
-    feed_key(mut p, mut con, poll_key(mut keys))
 }
 
 // ---- Clock ----

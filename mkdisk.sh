@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")"
 W=build/disk; mkdir -p $W
 set --
-for p in hello threads hostile files flood events fetch; do
+for p in hello threads hostile files flood events fetch rawkeys; do
   if cc -O2 -static programs/$p.c -o $W/$p -lpthread -lm 2>/dev/null || cc -O2 programs/$p.c -o $W/$p -lpthread -lm; then set -- "$@" /bin/$p=$W/$p; fi
 done
 BB=$(command -v busybox || true)

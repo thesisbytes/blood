@@ -216,6 +216,12 @@ const SHIFTED: str = "??!@#$$%^&*()_+??QWERTYUIOP{}??ASDFGHJKL:\"~?|ZXCVBNM<>??*
 
 /// The next key pressed, or 0. Never waits.
 fn poll_key(mut keys: Keys) -> u64 needs { Hw } {
+    let typed = serial_key(mut keys)
+    if typed != 0 { typed } else { board_key(mut keys) }
+}
+
+/// One byte from the serial line, as a shell key: escape sequences become arrow keys or nothing.
+fn serial_key(mut keys: Keys) -> u64 needs { Hw } {
     if Hw.info(14) == 1 && Hw.inb(0x3FD) & 1 == 1 {
         let b = Hw.inb(0x3F8).to_u64()
         if keys.escape == 1 && b == '[' {
@@ -229,6 +235,11 @@ fn poll_key(mut keys: Keys) -> u64 needs { Hw } {
         keys.escape = if b == 27 { 1 } else { 0 }
         return if b == 13 { 10 } else if b == 127 { 8 } else if b == 27 { 0 } else { b }
     }
+    0
+}
+
+/// One key from the PS/2 keyboard.
+fn board_key(mut keys: Keys) -> u64 needs { Hw } {
     let st = Hw.inb(0x64)
     if st == 0xFF || st & 1 == 0 { return 0 }
     let code = Hw.inb(0x60).to_u64()

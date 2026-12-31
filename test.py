@@ -2,6 +2,8 @@
 """Boots BloodOS in QEMU three ways (BIOS, UEFI, with a disk of Linux programs), types at the shell, checks the answers."""
 import subprocess, sys, time, os, socket, tempfile
 PROMPT = b"blood> \x1b[0m"
+# A sign-in code the length of a real one, pasted with the markers a terminal wraps a paste in.
+PASTE = b"abcDEF0123456789-_" * 12
 # ACCEL=kvm ./test.py runs everything with hardware acceleration instead of plain emulation.
 ACCEL = ["-accel", "kvm", "-cpu", "host"] if os.environ.get("ACCEL") == "kvm" else ["-cpu", "max"]
 
@@ -31,6 +33,9 @@ def boot(name, args, mem, steps, shots=None, keyboard=False):
         if not ok: break
         time.sleep(.2)
         for ch in line.encode() + b"\r": c.sendall(bytes([ch])); time.sleep(.003)
+        if more and isinstance(more[0], bytes):    # wait for it to be ready, then send these bytes in one burst, as a paste does
+            ok = wait(more[1], 60); time.sleep(.3); c.sendall(more[0]); ok = ok and wait(want, 30) and wait(PROMPT, 30)
+            print("  ", "ok  " if ok else "FAIL", line, "(pasted burst)"); continue
         if more:    # let it run, then press Ctrl-C
             ok = wait(want, 120); time.sleep(more[0]); c.sendall(b"\x03"); t0 = time.time()
             ok = ok and wait(b"^C", 10) and wait(PROMPT, 10)
@@ -52,11 +57,11 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch"):
+for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys"):
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
             specs.append(f"/bin/{prog}=build/t/{prog}"); break
-if len(specs) == 7:
+if len(specs) == 8:
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
@@ -64,6 +69,7 @@ if len(specs) == 7:
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
                   ("trap", b"clotted, and restarted"), ("df", b"disk: 0 KiB used of"), ("files make", b"files: made"), ("files check", b"files: persisted and removed"),
+                  ("rawkeys", b"rawkeys: %d bytes: ^[[200~%s#state^[[201~^[[A" % (len(PASTE) + 21, PASTE), b"\x1b[200~" + PASTE + b"#state\x1b[201~\x1b[A\r", b"rawkeys: ready"),
                   ("flood", b"yyyy", 1.5), ("sleep-forever", b"not a command"), ("selftest", b"SELFTEST PASS"), ("mem", b"heap: ")])
     # Network: a web server on this machine, reached from BloodOS through QEMU's user network as 10.0.2.2.
     import http.server, threading, functools
