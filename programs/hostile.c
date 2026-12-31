@@ -8,6 +8,7 @@
 #include <time.h>
 #include <dirent.h>
 #include <signal.h>
+#include <sched.h>
 #include <pthread.h>
 #include <ucontext.h>
 #include <sys/mman.h>
@@ -53,7 +54,9 @@ static void landed(void) {
 static volatile long storm_seen;
 static void storm_handler(int sig) { (void)sig; storm_seen++; }
 static pthread_t storm_peers[3];
+static volatile int storm_go;
 static void *storm_thread(void *arg) {
+    while (!storm_go) sched_yield();    // until every peer's handle is filled in
     for (int i = 0; i < 20000; i++) pthread_kill(storm_peers[((long)arg + 1 + i % 2) % 3], i % 2 ? SIGUSR1 : SIGUSR2);
     return 0;
 }
@@ -90,6 +93,7 @@ static int signal_modes(const char *mode) {
         sigset_t both; sigemptyset(&both); sigaddset(&both, SIGUSR1); sigaddset(&both, SIGUSR2); pthread_sigmask(SIG_BLOCK, &both, 0);
         pthread_create(&storm_peers[1], 0, storm_thread, (void *)1); pthread_create(&storm_peers[2], 0, storm_thread, (void *)2);
         pthread_sigmask(SIG_UNBLOCK, &both, 0);
+        storm_go = 1;
         storm_thread((void *)0); pthread_join(storm_peers[1], 0); pthread_join(storm_peers[2], 0);
         printf("hostile: storm survived, %ld handlers ran\n", storm_seen); return storm_seen < 100;
     }
@@ -218,6 +222,7 @@ int main(int argc, char **argv) {
     long filled = 0, wr; while ((wr = write(pp[1], chunk, 4096)) > 0) filled += wr;
     check("a full pipe says EAGAIN", filled >= 4096 && filled <= (1 << 20) && wr == -1 && errno == EAGAIN);
     close(pp[0]);
+    signal(SIGPIPE, SIG_IGN);   // otherwise the signal, not the error, is the answer
     check("writing to a pipe nobody reads", write(pp[1], "x", 1) == -1 && errno == EPIPE);
     for (int i = 3; i < 4200; i++) close(i);
     int ep = epoll_create1(0), efd = eventfd(0, EFD_NONBLOCK); struct epoll_event one = {EPOLLIN, {0}};

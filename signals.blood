@@ -22,14 +22,14 @@ struct SigAct { handler: u64, flags: u64, restorer: u64, mask: u64 }
 fn sig_bit(sig: u64) -> u64 { 1 << (sig - 1) }
 
 fn sig_kill(mut p: Proc, mut con: Con, sig: u64, why: str) needs { Hw, std.Unsafe } {
-    paint(mut con, RED, "\n[linux] ${p.exe} stopped by signal $sig$why\n")
-    p.alive = false
-    p.code = 128 + sig
+    // A child stopped by SIGPIPE or by its parent is everyday shell business; only say so for the rest.
+    if p.task == 0 || !why.is_empty() || (sig != 13 && sig != 15 && sig != 9 && sig != 2) { paint(mut con, RED, "\n[linux] ${p.exe} stopped by signal $sig$why\n") }
+    task_exit(mut p, mut con, sig & 127)
 }
 
 /// Whether a system call is started again after a handler that asked for that, rather than failing with EINTR.
 fn restartable(call: u64) -> bool {
-    match call { 0 | 1 | 17 | 18 | 19 | 20 | 44 | 45 | 46 | 47 | 202 => true, _ => false }
+    match call { 0 | 1 | 17 | 18 | 19 | 20 | 44 | 45 | 46 | 47 | 61 | 202 => true, _ => false }
 }
 
 /// Makes thread `j` run its handler for `sig` next. `addr`, `trap` and `err` describe a fault, or are 0.
@@ -136,24 +136,6 @@ fn fault_signal(why: u64) -> u64 {
     match why { 6 => 4, 0 | 16 | 19 => 8, 1 | 3 => 5, 17 => 7, _ => 11 }
 }
 
-/// Marks `sig` as waiting for the thread with this id. 0 for the whole program picks a thread that will take it.
-fn send_signal(mut p: Proc, tid: u64, sig: u64) -> u64 {
-    if sig > 64 { return fault_code(EINVAL) }
-    let to = NONE
-    for i in 0..p.threads.len() {
-        if p.threads[i].state == 3 { continue }
-        if tid == 0 && (to == NONE || p.threads[to].mask & sig_bit(if sig == 0 { 1 } else { sig }) != 0) { to = i }
-        if tid != 0 && p.threads[i].tid == tid { to = i }
-    }
-    if to == NONE { return fault_code(ESRCH) }
-    if sig != 0 {
-        p.threads[to].pending = p.threads[to].pending | sig_bit(sig)
-        // Let the scheduler look at the other threads before this one carries on.
-        p.yielded = true
-    }
-    0
-}
-
 /// rt_sigreturn: loads back the context a handler was given. The stack pointer is just past the return address.
 fn sig_return(mut p: Proc, mut con: Con, j: u64) needs { Hw, std.Unsafe } {
     let ctx = p.threads[j].ctx
@@ -258,7 +240,7 @@ fn ctrl_c(mut p: Proc, mut con: Con) -> bool needs { Hw, std.Unsafe } {
     p.breaks.push(now)
     if p.breaks.len() > 3 { p.breaks = p.breaks.slice(p.breaks.len() - 3, p.breaks.len()) }
     if p.breaks.len() < 3 || now - p.breaks[0] > 1000 { return false }
-    paint(mut con, RED, "\n[linux] ${p.exe} stopped: Ctrl-C three times\n")
+    paint(mut con, RED, "\n[linux] stopped: Ctrl-C three times\n")
     p.alive = false
     p.code = 130
     true

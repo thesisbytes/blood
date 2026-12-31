@@ -1,22 +1,28 @@
 #!/bin/sh
 # Builds disk.img, the Linux programs BloodOS can run, from what this machine has:
-# the two test programs in programs/, busybox, and Claude Code (yours if installed, else fetched with npm).
+# the test programs in programs/, busybox, bash, git, and Claude Code (yours if installed, else fetched with npm).
 # CLAUDE_BIN=/path/to/claude picks a specific Claude binary.
 set -eu
 cd "$(dirname "$0")"
 W=build/disk; mkdir -p $W
 set --
-for p in hello threads hostile files flood events fetch rawkeys signals; do
+for p in hello threads hostile files flood events fetch rawkeys signals procs; do
   if cc -O2 -static programs/$p.c -o $W/$p -lpthread -lm 2>/dev/null || cc -O2 programs/$p.c -o $W/$p -lpthread -lm; then set -- "$@" /bin/$p=$W/$p; fi
 done
 BB=$(command -v busybox || true)
 if [ -n "$BB" ]; then
   set -- "$@" /bin/busybox="$BB"
-  for a in sh ls cat uname date sleep head wc grep find env id pwd vi; do set -- "$@" /bin/$a=@busybox; done
+  for a in sh ls cat uname date sleep head tail wc grep find env id pwd vi echo mkdir rm cp mv touch true false sed sort tr which; do set -- "$@" /bin/$a=@busybox; done
 else
   echo "no busybox here (sudo apt install busybox-static), skipping it"
 fi
 is_elf() { [ -f "$1" ] && [ "$(head -c 4 "$1" | tail -c 3)" = ELF ]; }
+# A real shell and git, which Claude's Bash tool needs. Scripts on PATH named bash or git don't count.
+for t in bash git; do
+  for c in /bin/$t /usr/bin/$t "$(command -v $t || true)"; do
+    if [ -n "$c" ] && c=$(readlink -f "$c") && is_elf "$c"; then set -- "$@" /bin/$t="$c"; break; fi
+  done
+done
 CL=${CLAUDE_BIN:-}
 for c in "$(command -v claude || true)" "$HOME/.local/bin/claude"; do
   [ -z "$CL" ] && [ -n "$c" ] && c=$(readlink -f "$c") && is_elf "$c" && CL=$c

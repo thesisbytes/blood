@@ -52,6 +52,12 @@ fn new_obj(mut p: Proc) -> u64 {
     o
 }
 
+/// Marks a just-made file number close-on-exec if asked, and passes it (or the error) on.
+fn cloexec(mut p: Proc, fd: u64, on: bool) -> u64 {
+    if fd >> 63 == 0 && on { p.fds[fd].cloexec = true }
+    fd
+}
+
 fn has_obj(kind: Kind) -> bool {
     match kind { .Event | .Epoll | .PipeR | .PipeW | .Sock | .Timer => true, _ => false }
 }
@@ -59,7 +65,7 @@ fn has_obj(kind: Kind) -> bool {
 /// Makes a file number for an object, or undoes the object if there is no number left.
 fn obj_fd(mut p: Proc, kind: Kind, o: u64, flags: u64) -> u64 {
     if o == NONE { return fault_code(24) }
-    let fd = new_fd(mut p, 0, Fd { kind, node: o, pos: 0, flags, text: "" })
+    let fd = new_fd(mut p, 0, Fd { kind, node: o, pos: 0, flags, text: "", cell: NONE, cloexec: false })
     if fd >> 63 == 1 { p.objs[o] = empty_obj() }
     fd
 }
@@ -70,19 +76,16 @@ fn dup_fd(mut p: Proc, fd: u64, from: u64) -> u64 {
     let kind = copy.kind
     let o = copy.node
     let made = new_fd(mut p, from, move copy)
-    let net = match kind { .Net => true, _ => false }
-    if made >> 63 == 0 && net { p.net.socks[o].refs += 1 }
-    if made >> 63 == 0 && has_obj(kind) {
-        let write_end = match kind { .PipeW => true, _ => false }
-        if write_end { p.objs[o].writers += 1 } else { p.objs[o].readers += 1 }
-    }
+    if made >> 63 == 0 { hold_fd(mut p, Fd { kind, node: o, pos: 0, flags: 0, text: "", cell: p.fds[made].cell, cloexec: false }) }
     made
 }
 
 fn close_fd(mut p: Proc, fd: u64) needs { Hw, std.Unsafe } {
     let kind = p.fds[fd].kind
     let o = p.fds[fd].node
-    p.fds[fd] = Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "" }
+    let cell = p.fds[fd].cell
+    if cell != NONE { p.cell_refs[cell] -= 1 }
+    p.fds[fd] = closed_fd()
     // Epoll sets stop watching a closed file number.
     for i in 0..p.objs.len() {
         if !p.objs[i].used || p.objs[i].watch.is_empty() { continue }
@@ -198,8 +201,10 @@ fn stream_write(mut p: Proc, fd: u64, at: u64, len: u64, wait: bool) -> u64 need
     let o = p.fds[fd].node
     let pipe = match p.fds[fd].kind { .PipeW => true, _ => false }
     let to = if pipe { o } else { p.objs[o].peer }
-    if pipe && p.objs[o].readers == 0 { return fault_code(EPIPE) }
-    if !pipe && (to == NONE || p.objs[to].closed || p.objs[o].closed) { return fault_code(EPIPE) }
+    if (pipe && p.objs[o].readers == 0) || (!pipe && (to == NONE || p.objs[to].closed || p.objs[o].closed)) {
+        p.threads[p.cur].pending = p.threads[p.cur].pending | sig_bit(13)
+        return fault_code(EPIPE)
+    }
     if len == 0 { return 0 }
     let used = waiting(p, to)
     if used >= PIPE_ROOM { return if wait { BLOCK } else { fault_code(EAGAIN) } }
@@ -240,12 +245,14 @@ fn pipe(mut p: Proc, at: u64, flags: u64) -> u64 needs { Hw, std.Unsafe } {
     let r = obj_fd(mut p, .PipeR, o, flags & 0x800)
     if r >> 63 == 1 { return r }
     p.objs[o].writers = 1
-    let w = new_fd(mut p, 0, Fd { kind: .PipeW, node: o, pos: 0, flags: 1 | (flags & 0x800), text: "" })
+    let w = new_fd(mut p, 0, Fd { kind: .PipeW, node: o, pos: 0, flags: 1 | (flags & 0x800), text: "", cell: NONE, cloexec: false })
     if w >> 63 == 1 {
         p.objs[o].writers = 0
         close_fd(mut p, r)
         return w
     }
+    let _ = cloexec(mut p, r, flags & 0x80000 != 0)
+    let _ = cloexec(mut p, w, flags & 0x80000 != 0)
     poke32(at, r.to_u32())
     poke32(at + 4, w.to_u32())
     0
@@ -262,14 +269,16 @@ fn socket_pair(mut p: Proc, kind: u64, at: u64) -> u64 needs { Hw, std.Unsafe } 
     p.objs[a].peer = b
     p.objs[b].peer = a
     let flags = 2 | (kind & 0x800)
-    let x = new_fd(mut p, 0, Fd { kind: .Sock, node: a, pos: 0, flags, text: "" })
-    let y = if x >> 63 == 1 { x } else { new_fd(mut p, 0, Fd { kind: .Sock, node: b, pos: 0, flags, text: "" }) }
+    let x = new_fd(mut p, 0, Fd { kind: .Sock, node: a, pos: 0, flags, text: "", cell: NONE, cloexec: false })
+    let y = if x >> 63 == 1 { x } else { new_fd(mut p, 0, Fd { kind: .Sock, node: b, pos: 0, flags, text: "", cell: NONE, cloexec: false }) }
     if y >> 63 == 1 {
-        if x >> 63 == 0 { p.fds[x] = Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "" } }
+        if x >> 63 == 0 { p.fds[x] = Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "", cell: NONE, cloexec: false } }
         p.objs[a] = empty_obj()
         p.objs[b] = empty_obj()
         return y
     }
+    let _ = cloexec(mut p, x, kind & 0x80000 != 0)
+    let _ = cloexec(mut p, y, kind & 0x80000 != 0)
     poke32(at, x.to_u32())
     poke32(at + 4, y.to_u32())
     0
@@ -407,7 +416,7 @@ fn net_socket(mut p: Proc, family: u64, kind: u64) -> u64 needs { Hw } {
     if family != 2 || (what != 1 && what != 2) { return fault_code(EAFNOSUPPORT) }
     let i = sock_new(mut p.net, what == 1)
     if i == NONE { return fault_code(if p.net.on { 24 } else { EAFNOSUPPORT }) }
-    let fd = new_fd(mut p, 0, Fd { kind: .Net, node: i, pos: 0, flags: 2 | (kind & 0x800), text: "" })
+    let fd = new_fd(mut p, 0, Fd { kind: .Net, node: i, pos: 0, flags: 2 | (kind & 0x800), text: "", cell: NONE, cloexec: false })
     if fd >> 63 == 1 { p.net.socks[i] = empty_sock() }
     fd
 }

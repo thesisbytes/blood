@@ -1,0 +1,476 @@
+/// Processes. BloodOS runs one process at a time on one CPU: the running process's files, working folder and
+/// signal handlers live in `Proc`, and its address space is the one in the CPU's page tables. Every other
+/// process waits in `tasks`, every other address space in `spaces`, and switching moves them in and out.
+namespace bloodos
+
+const ECHILD: u64 = 10
+const E2BIG: u64 = 7
+const ENOEXEC: u64 = 8
+const EACCES: u64 = 13
+const MAX_TASKS: u64 = 128
+
+/// An address space. Threads of a process share one; so does a vfork child until it runs another program.
+struct Space { used: bool, refs: u64, table: u64, vmas: Vec<Vma>, brk_base: u64, brk: u64, top: u64 }
+
+/// A process. `status` is what wait4 reports once it is a zombie. `waker` is the thread waiting in vfork.
+struct Task {
+    used: bool
+    pid: u64
+    ppid: u64
+    pgid: u64
+    sid: u64
+    space: u64
+    fds: Vec<Fd>
+    exe: str
+    cwd: str
+    acts: Vec<SigAct>
+    zombie: bool
+    status: u64
+    waker: u64
+}
+
+fn closed_fd() -> Fd { Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "", cell: NONE, cloexec: false } }
+
+/// A place to keep a file position, shared by every file number that came from the same open().
+fn pos_cell(mut p: Proc) -> u64 {
+    for i in 0..p.cell_refs.len() {
+        if p.cell_refs[i] == 0 {
+            p.cell_refs[i] = 1
+            p.cells[i] = 0
+            return i
+        }
+    }
+    p.cells.push(0)
+    p.cell_refs.push(1)
+    p.cells.len() - 1
+}
+
+/// Counts one more file number referring to whatever `f` refers to.
+fn hold_fd(mut p: Proc, f: Fd) {
+    if f.cell != NONE { p.cell_refs[f.cell] += 1 }
+    match f.kind {
+        .Net => p.net.socks[f.node].refs += 1,
+        .PipeW => p.objs[f.node].writers += 1,
+        .Event | .Epoll | .PipeR | .Sock | .Timer => p.objs[f.node].readers += 1,
+        _ => {},
+    }
+}
+
+fn new_space(mut p: Proc) -> u64 needs { Hw } {
+    let table = Hw.pages(1)
+    if table == 0 { return NONE }
+    let s = Space { used: true, refs: 1, table, vmas: [], brk_base: 0, brk: 0, top: 0x500000000000 }
+    for i in 0..p.spaces.len() {
+        if !p.spaces[i].used {
+            p.spaces[i] = move s
+            return i
+        }
+    }
+    p.spaces.push(move s)
+    p.spaces.len() - 1
+}
+
+/// Makes address space `s` the one the CPU uses.
+fn switch_space(mut p: Proc, s: u64) needs { Hw, std.Unsafe } {
+    if p.space == s { return }
+    if p.space != NONE {
+        let old = p.space
+        p.spaces[old].vmas = std.mem.replace(mut p.vmas, [])
+        p.spaces[old].brk_base = p.brk_base
+        p.spaces[old].brk = p.brk
+        p.spaces[old].top = p.top
+        Hw.copy(p.spaces[old].table, Hw.info(19), 1536)
+    }
+    p.vmas = std.mem.replace(mut p.spaces[s].vmas, [])
+    p.brk_base = p.spaces[s].brk_base
+    p.brk = p.spaces[s].brk
+    p.top = p.spaces[s].top
+    Hw.copy(Hw.info(19), p.spaces[s].table, 1536)
+    Hw.flush(0)
+    p.space = s
+}
+
+/// Makes process `k` the running one.
+fn switch_task(mut p: Proc, k: u64) needs { Hw, std.Unsafe } {
+    if p.task != k {
+        let old = p.task
+        p.tasks[old].fds = std.mem.replace(mut p.fds, [])
+        p.tasks[old].exe = std.mem.replace(mut p.exe, "")
+        p.tasks[old].cwd = std.mem.replace(mut p.cwd, "")
+        p.tasks[old].acts = std.mem.replace(mut p.acts, [])
+        p.fds = std.mem.replace(mut p.tasks[k].fds, [])
+        p.exe = std.mem.replace(mut p.tasks[k].exe, "")
+        p.cwd = std.mem.replace(mut p.tasks[k].cwd, "")
+        p.acts = std.mem.replace(mut p.tasks[k].acts, [])
+        p.task = k
+    }
+    if !p.tasks[k].zombie { switch_space(mut p, p.tasks[k].space) }
+}
+
+/// Frees the running address space's memory and page tables.
+fn wipe_space(mut p: Proc) needs { Hw, std.Unsafe } {
+    reset_programs()
+    p.vmas = []
+    reap_gone(mut p)
+}
+
+/// Copies one level of page tables for fork. Pages the parent owns are copied; pages borrowed from the boot
+/// image or a shared mapping are shared. False if memory ran out.
+fn copy_tables(to: u64, from: u64, level: u64) -> bool needs { Hw, std.Unsafe } {
+    let n: u64 = if level == 0 { 192 } else { 512 }
+    for i in 0..n {
+        let e = peek64(from + i * 8)
+        if e & 1 == 0 { continue }
+        if level == 3 && e & OWNED == 0 {
+            poke64(to + i * 8, e)
+            continue
+        }
+        let fresh = Hw.pages(1)
+        if fresh == 0 { return false }
+        poke64(to + i * 8, (fresh - KBASE) | (e - (e & FRAME)))
+        if level == 3 {
+            Hw.copy(fresh, KBASE + (e & FRAME), PAGE)
+        } else if !copy_tables(fresh, KBASE + (e & FRAME), level + 1) {
+            return false
+        }
+    }
+    true
+}
+
+/// Frees an address space that is not the running one, given its saved top-level table.
+fn drop_tables(table: u64, level: u64) needs { Hw, std.Unsafe } {
+    let n: u64 = if level == 0 { 192 } else { 512 }
+    for i in 0..n {
+        let e = peek64(table + i * 8)
+        if e & 1 == 0 { continue }
+        if level < 3 { drop_tables(KBASE + (e & FRAME), level + 1) }
+        if level < 3 || e & OWNED != 0 { Hw.free(KBASE + (e & FRAME), 1) }
+        poke64(table + i * 8, 0)
+    }
+}
+
+/// The page-table entry for `va` in a saved address space, or 0.
+fn entry_in(table: u64, va: u64) -> u64 needs { std.Unsafe } {
+    let t = table
+    for level in 0..3 {
+        let e = peek64(t + ((va >> (39 - level * 9)) & 511) * 8)
+        if e & 1 == 0 { return 0 }
+        t = KBASE + (e & FRAME)
+    }
+    peek64(t + ((va >> 12) & 511) * 8)
+}
+
+/// fork, vfork and the clone() calls that mean one of them. `share` runs the child in the parent's memory;
+/// `wait` also parks the parent until the child runs another program or exits.
+fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64, share: bool, wait: bool) -> u64 needs { Hw, std.Unsafe } {
+    let live = 0u64
+    for t in p.tasks { if t.used { live += 1 } }
+    if live >= MAX_TASKS { return fault_code(EAGAIN) }
+    if stack >= KBASE || (how & 0x80000 != 0 && tls >= KBASE) { return fault_code(EINVAL) }
+    let ctx = Hw.pages(1)
+    if ctx == 0 { return fault_code(ENOMEM) }
+    let me = p.task
+    let s = p.space
+    if share {
+        p.spaces[s].refs += 1
+    } else {
+        s = new_space(mut p)
+        let ok = s != NONE && copy_tables(p.spaces[s].table, Hw.info(19), 0)
+        if !ok {
+            if s != NONE {
+                drop_tables(p.spaces[s].table, 0)
+                Hw.free(p.spaces[s].table, 1)
+                p.spaces[s].used = false
+            }
+            Hw.free(ctx, 1)
+            return fault_code(ENOMEM)
+        }
+        for v in p.vmas { p.spaces[s].vmas.push(v) }
+        p.spaces[s].brk_base = p.brk_base
+        p.spaces[s].brk = p.brk
+        p.spaces[s].top = p.top
+    }
+    let pid = p.next_tid
+    p.next_tid += 1
+    let fds: Vec<Fd> = []
+    for i in 0..p.fds.len() {
+        let f = Fd { kind: p.fds[i].kind, node: p.fds[i].node, pos: p.fds[i].pos, flags: p.fds[i].flags, text: p.fds[i].text.clone(), cell: p.fds[i].cell, cloexec: p.fds[i].cloexec }
+        hold_fd(mut p, f)
+        fds.push(move f)
+    }
+    let acts: Vec<SigAct> = []
+    for a in p.acts { acts.push(a) }
+    let child = Task {
+        used: true, pid, ppid: p.tasks[me].pid, pgid: p.tasks[me].pgid, sid: p.tasks[me].sid, space: s, fds: move fds,
+        exe: p.exe.clone(), cwd: p.cwd.clone(), acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE },
+    }
+    let k = NONE
+    for i in 0..p.tasks.len() { if !p.tasks[i].used && k == NONE { k = i } }
+    if k == NONE {
+        k = p.tasks.len()
+        p.tasks.push(move child)
+    } else {
+        p.tasks[k] = move child
+    }
+    Hw.copy(ctx, p.ctx, PAGE)
+    poke64(ctx, 0)
+    if stack != 0 { poke64(ctx + 56, stack) }
+    if how & 0x80000 != 0 { poke64(ctx + 144, tls) }
+    let t = Thread {
+        ctx, tid: pid, state: 0, addr: 0, until: 0, clear_tid: if how & 0x200000 != 0 { child_tid } else { 0 },
+        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, alt_sp: 0, alt_size: 0, task: k,
+    }
+    let slot = NONE
+    for i in 0..p.threads.len() { if p.threads[i].state == 3 && slot == NONE { slot = i } }
+    if slot == NONE { p.threads.push(t) } else { p.threads[slot] = t }
+    if how & 0x100000 != 0 { let _ = store32(mut p, parent_tid, pid) }
+    if how & 0x1000000 != 0 {
+        if share {
+            let _ = store32(mut p, child_tid, pid)
+        } else {
+            // The child's own copy of that page, reached through the kernel's view of memory.
+            let e = entry_in(p.spaces[s].table, child_tid)
+            if e & 1 != 0 && e & OWNED != 0 && child_tid % PAGE <= PAGE - 4 { poke32(KBASE + (e & FRAME) + child_tid % PAGE, pid.to_u32()) }
+        }
+    }
+    if wait { p.threads[p.cur].state = 6 }
+    p.yielded = true
+    pid
+}
+
+/// The running process ends. It stays as a zombie until its parent asks about it.
+fn task_exit(mut p: Proc, mut con: Con, status: u64) needs { Hw, std.Unsafe } {
+    let k = p.task
+    if p.tasks[k].zombie { return }
+    for i in 0..p.threads.len() {
+        if p.threads[i].task != k || p.threads[i].state == 3 { continue }
+        if p.threads[i].ctx != 0 { Hw.free(p.threads[i].ctx, 1) }
+        p.threads[i].ctx = 0
+        p.threads[i].state = 3
+        p.threads[i].pending = 0
+    }
+    for fd in 0..p.fds.len() { if fd_ok(p, fd) { close_fd(mut p, fd) } }
+    p.fds = []
+    let s = p.tasks[k].space
+    p.spaces[s].refs -= 1
+    if p.spaces[s].refs == 0 {
+        wipe_space(mut p)
+        Hw.free(p.spaces[s].table, 1)
+        p.spaces[s].used = false
+        p.space = NONE
+    }
+    p.tasks[k].zombie = true
+    p.tasks[k].status = status
+    let waker = p.tasks[k].waker
+    if waker != NONE && p.threads[waker].state == 6 { p.threads[waker].state = 0 }
+    p.tasks[k].waker = NONE
+    // Its children are nobody's now: the finished ones vanish, the rest will when they finish.
+    let pid = p.tasks[k].pid
+    let parent = NONE
+    for i in 0..p.tasks.len() {
+        if !p.tasks[i].used { continue }
+        if p.tasks[i].ppid == pid {
+            p.tasks[i].ppid = 1
+            if p.tasks[i].zombie { p.tasks[i].used = false }
+        }
+        if p.tasks[i].pid == p.tasks[k].ppid && !p.tasks[i].zombie { parent = i }
+    }
+    if k == 0 {
+        // The program the shell started. Everything it left running goes with it.
+        p.alive = false
+        p.code = if status & 127 != 0 { 128 + (status & 127) } else { (status >> 8) & 255 }
+    } else if parent == NONE {
+        p.tasks[k].used = false
+    } else {
+        for i in 0..p.threads.len() {
+            if p.threads[i].task == parent && p.threads[i].state != 3 {
+                p.threads[i].pending = p.threads[i].pending | sig_bit(17)
+                break
+            }
+        }
+    }
+    p.yielded = true
+}
+
+fn wait4(mut p: Proc, which: u64, status_at: u64, options: u64) -> u64 needs { Hw, std.Unsafe } {
+    let me = p.tasks[p.task].pid
+    let group = p.tasks[p.task].pgid
+    let any = false
+    for i in 0..p.tasks.len() {
+        if !p.tasks[i].used || p.tasks[i].ppid != me { continue }
+        let wanted = which == NONE || p.tasks[i].pid == which || (which == 0 && p.tasks[i].pgid == group) || (which >> 63 == 1 && p.tasks[i].pgid == fault_code(which))
+        if !wanted { continue }
+        any = true
+        if !p.tasks[i].zombie { continue }
+        if status_at != 0 && !store32(mut p, status_at, p.tasks[i].status) { return fault_code(EFAULT) }
+        p.tasks[i].used = false
+        return p.tasks[i].pid
+    }
+    if !any { return fault_code(ECHILD) }
+    if options & 1 != 0 { 0 } else { BLOCK }
+}
+
+/// Reads a NULL-ended array of string pointers, as execve gets for arguments and environment.
+fn load_strings(mut p: Proc, at: u64, mut out: Vec<str>) -> u64 needs { Hw, std.Unsafe } {
+    if at == 0 { return 0 }
+    let total = 0u64
+    for i in 0..4096 {
+        if !ready(mut p, at + i * 8, 8, false) { return fault_code(EFAULT) }
+        let ptr = peek64(at + i * 8)
+        if ptr == 0 { return 0 }
+        let s = load_text(mut p, ptr)
+        total += s.len() + 9
+        if total > 2097152 { break }
+        out.push(s)
+    }
+    fault_code(E2BIG)
+}
+
+/// The interpreter a program asks for, "" if none, or "?" if this is not a program for this machine.
+fn elf_needs(p: Proc, node: u64) -> str needs { std.Unsafe } {
+    let f = p.disk.nodes[node].data
+    let size = p.disk.nodes[node].size
+    if size < 64 || peek32(f) != 0x464C457F || peek8(f + 4) != 2 || peek16(f + 18) != 62 { return "?" }
+    let ph = peek64(f + 32)
+    let count = peek16(f + 56)
+    if ph > size || count * 56 > size - ph { return "?" }
+    for i in 0..count {
+        let h = f + ph + i * 56
+        let off = peek64(h + 8)
+        let len = peek64(h + 32)
+        if peek32(h) == 3 {
+            if len < 2 || len > 256 || off > size || len > size - off { return "?" }
+            return text_at(f + off, len - 1)
+        }
+    }
+    ""
+}
+
+/// execve: the running process becomes another program. Nothing is lost if the program cannot be started.
+fn execve(mut p: Proc, mut con: Con, path_at: u64, argv_at: u64, envp_at: u64) -> u64 needs { Hw, std.Unsafe } {
+    let path = load_text(mut p, path_at)
+    if path.is_empty() { return fault_code(ENOENT) }
+    let args: Vec<str> = []
+    let env: Vec<str> = []
+    let r1 = load_strings(mut p, argv_at, mut args)
+    if r1 != 0 { return r1 }
+    let r2 = load_strings(mut p, envp_at, mut env)
+    if r2 != 0 { return r2 }
+    let full = resolve(p, path, true)
+    for hop in 0..5 {
+        if hop == 4 { return fault_code(40) }
+        let .Some(node) = p.disk.index.lookup(full) else { return fault_code(ENOENT) }
+        let mode = p.disk.nodes[node].mode
+        if mode & 0xF000 != 0x8000 || mode & 0x49 == 0 { return fault_code(EACCES) }
+        let data = p.disk.nodes[node].data
+        let size = p.disk.nodes[node].size
+        if size >= 2 && peek8(data) == '#' && peek8(data + 1) == '!' {
+            // A script: run the interpreter its first line names, with the script as its argument.
+            let line = ""
+            for i in 2..least(size, 256) {
+                let b = peek8(data + i)
+                if b == '\n' { break }
+                line.push_byte(b.to_u8())
+            }
+            let words = line.trim()
+            let cut = words.find(" ") ?? words.len()
+            let next: Vec<str> = [words[0..cut].clone()]
+            if cut < words.len() { next.push(words[cut..words.len()].trim()) }
+            next.push(full.clone())
+            for i in 1..args.len() { next.push(args[i].clone()) }
+            if next[0].is_empty() { return fault_code(ENOEXEC) }
+            full = resolve(p, next[0], true)
+            args = next
+            continue
+        }
+        let wants = elf_needs(p, node)
+        if wants == "?" { return fault_code(ENOEXEC) }
+        if !wants.is_empty() && !p.disk.index.contains(resolve(p, wants, true)) { return fault_code(ENOENT) }
+        break
+    }
+    if args.is_empty() { args.push(full.clone()) }
+    // From here there is no way back to the old program.
+    let k = p.task
+    for i in 0..p.threads.len() {
+        if p.threads[i].task != k || i == p.cur || p.threads[i].state == 3 { continue }
+        if p.threads[i].ctx != 0 { Hw.free(p.threads[i].ctx, 1) }
+        p.threads[i].ctx = 0
+        p.threads[i].state = 3
+    }
+    let s = p.tasks[k].space
+    if p.spaces[s].refs > 1 {
+        // It was running in its parent's memory (vfork). It gets its own now, and the parent carries on.
+        let fresh = new_space(mut p)
+        if fresh == NONE { return fault_code(ENOMEM) }
+        p.spaces[s].refs -= 1
+        p.tasks[k].space = fresh
+        switch_space(mut p, fresh)
+    } else {
+        wipe_space(mut p)
+        p.top = 0x500000000000
+    }
+    for sig in 1..65 { if p.acts[sig].handler > 1 { p.acts[sig] = SigAct { handler: 0, flags: 0, restorer: 0, mask: 0 } } }
+    for fd in 0..p.fds.len() { if fd_ok(p, fd) && p.fds[fd].cloexec { close_fd(mut p, fd) } }
+    p.threads[p.cur].alt_sp = 0
+    p.threads[p.cur].alt_size = 0
+    p.threads[p.cur].clear_tid = 0
+    let waker = p.tasks[k].waker
+    if waker != NONE && p.threads[waker].state == 6 { p.threads[waker].state = 0 }
+    p.tasks[k].waker = NONE
+    let bad = exec(mut p, full, args, env)
+    if !bad.is_empty() {
+        paint(mut con, RED, "\n[linux] $bad\n")
+        task_exit(mut p, mut con, 11)
+        return BLOCK
+    }
+    0
+}
+
+/// kill, tkill and tgkill. `pid` and `tid` are 0 when the call does not name one.
+fn signal_to(mut p: Proc, pid: u64, tid: u64, sig: u64, whole: bool) -> u64 {
+    if sig > 64 { return fault_code(EINVAL) }
+    let found = false
+    if !whole {
+        if tid == 0 || tid >> 63 == 1 { return fault_code(EINVAL) }
+        for i in 0..p.threads.len() {
+            if p.threads[i].state == 3 || p.threads[i].tid != tid { continue }
+            if pid != 0 && p.tasks[p.threads[i].task].pid != pid { continue }
+            found = true
+            if sig != 0 { p.threads[i].pending = p.threads[i].pending | sig_bit(sig) }
+        }
+    } else {
+        // 0 is the caller's group, -1 everyone, -N group N, N one process.
+        let group = if pid == 0 { p.tasks[p.task].pgid } else if pid >> 63 == 1 && pid != NONE { fault_code(pid) } else { 0 }
+        for k in 0..p.tasks.len() {
+            if !p.tasks[k].used { continue }
+            let hit = if pid == NONE { k != p.task } else if group != 0 { p.tasks[k].pgid == group } else { p.tasks[k].pid == pid }
+            if !hit { continue }
+            found = true
+            if sig == 0 || p.tasks[k].zombie { continue }
+            // Any thread of the process may take it: prefer one that is not blocking it.
+            let to = NONE
+            for i in 0..p.threads.len() {
+                if p.threads[i].task != k || p.threads[i].state == 3 { continue }
+                if to == NONE || p.threads[to].mask & sig_bit(sig) != 0 { to = i }
+            }
+            if to != NONE { p.threads[to].pending = p.threads[to].pending | sig_bit(sig) }
+        }
+    }
+    if !found { return fault_code(ESRCH) }
+    if sig != 0 { p.yielded = true }
+    0
+}
+
+/// What /proc/self/stat says: mostly zeros, with the ids programs actually look for.
+fn stat_line(p: Proc) -> str needs { Hw } {
+    let t = p.task
+    let name = p.exe.clone()
+    let cut = 0u64
+    for i in 0..name.len() { if name.byte(i) == '/' { cut = i + 1 } }
+    let s = "${p.tasks[t].pid} (${name[cut..name.len()]}) R ${p.tasks[t].ppid} ${p.tasks[t].pgid} ${p.tasks[t].sid} 0 ${p.fg} 0"
+    for _ in 0..10 { s.push(" 0") }
+    s.push(" 20 0 1 0 ${Hw.info(12) / 10} ${Hw.info(7)} ${Hw.info(7) / PAGE}")
+    for _ in 0..28 { s.push(" 0") }
+    s.push("\n")
+    s
+}

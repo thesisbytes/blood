@@ -10,6 +10,7 @@ Linux programs, including the real Claude Code binary, up to its sign-in screen.
 | `fs.blood` | Files, all in memory |
 | `events.blood` | Pipes, socket pairs, eventfd, timers, epoll, and the socket calls |
 | `signals.blood` | Signal handlers, masks, delivery and return |
+| `procs.blood` | Processes: fork, exec, wait, address spaces, process groups |
 | `net.blood` | Network: virtio-net driver, ARP, IPv4, UDP, TCP |
 | `clot.c` | Tiny libc for Blood's runtime, plus hardware hooks |
 | `boot.S`, `linker.ld` | From the bootloader to 64-bit mode, and in and out of programs |
@@ -41,11 +42,19 @@ TCP and UDP sockets, name lookups, signals (handlers with full context, masks, a
 another thread), clocks and sleeping. `NAME=value PROGRAM` sets a variable.
 A program that crashes is stopped and the shell carries on.
 
+Programs can start other programs: fork, vfork, clone and posix_spawn, execve (also `#!` scripts), wait4,
+pipes between them, SIGCHLD and SIGPIPE, kill by process or group, process groups and sessions,
+close-on-exec, shared anonymous memory (up to 64 MiB per mapping), select. So `bash` pipelines and
+`git init/add/commit/log` work, when `mkdisk.sh` finds bash and git on your machine.
+Each process has its own memory; fork copies it at once rather than on first write, so forking a large
+program is slow. Everything a program started is ended when it returns to the `blood>` prompt.
+Stopping and resuming jobs (Ctrl-Z, `bg`, `fg`) is not there, and `link` (hard links) is refused.
+
 Ctrl-C stops a program, or reaches it as SIGINT or as a key if it asks for that. Ctrl-C three times within
 a second always stops it, whatever it does with the key.
 
-Not yet: starting other programs (fork and exec), timers that send signals (alarm), listening sockets,
-IPv6. `sh` can only run its built-in commands. `errors PROGRAM` shows the system calls that failed, and every socket call.
+Not yet: timers that send signals (alarm), listening sockets, IPv6. The `blood>` prompt takes lines only
+as long as the screen is wide. `errors PROGRAM` shows the system calls that failed, and every socket call.
 `trace:41,42 PROGRAM` shows only those call numbers. A missing system call prints once as
 `[linux] ... call N(...) = -38`.
 
@@ -120,6 +129,6 @@ If a new Blood needs a libc function that `clot.c` lacks, the link step names it
 
 ## Limits
 
-One CPU, no USB driver, no storage driver, no driver for a real network card. One Linux program at a time.
+One CPU, no USB driver, no storage driver, no driver for a real network card. One Linux program at the `blood>` prompt at a time (it may start others).
 Keyboards must be PS/2 (most laptops' built-in ones) or emulated as PS/2 by the firmware.
 Tested in QEMU only, without hardware acceleration. The font is Terminus (SIL Open Font License).

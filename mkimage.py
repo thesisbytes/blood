@@ -10,7 +10,9 @@ for spec in sys.argv[2:]:
     if open(src, "rb").read(4) == b"\x7fELF":
         r = subprocess.run(["ldd", src], capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
         for m in re.finditer(r"^\s+(?:(\S+) => )?(/\S+) \(0x", r.stdout, re.M):
-            if "/usr/local/" not in m[2]: files.setdefault(m[2], os.path.realpath(m[2]))
+            # A library from somewhere only this machine's loader cache knows goes where every loader looks.
+            std = m[2].startswith(("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/")) or not m[1]
+            files.setdefault(m[2] if std else "/lib/x86_64-linux-gnu/" + m[1], os.path.realpath(m[2]))
 for d in list(files) + list(links):
     while d != "/": d = os.path.dirname(d); dirs.add(d)
 ents = [(d, None, 0o40755, "") for d in sorted(dirs)] + [(p, None, 0o120777, t) for p, t in links.items()] + [(p, s, 0o100755, "") for p, s in sorted(files.items())]

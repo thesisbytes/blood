@@ -1,0 +1,144 @@
+// Processes: fork, vfork, exec, wait, pipes between them, signals between them, groups, shared memory.
+// `procs` runs the checks; `procs echo ...` is what its children exec.
+// Every signal here goes to a child this program made itself, never to another process.
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <signal.h>
+#include <spawn.h>
+#include <pthread.h>
+#include <sys/wait.h>
+#include <sys/mman.h>
+#include <sys/utsname.h>
+#include <sys/syscall.h>
+
+extern char **environ;
+static int total, bad;
+static void check(const char *what, int ok) { total++; if (!ok) { bad++; printf("procs: FAILED: %s (errno %d)\n", what, errno); } }
+static volatile int chld;
+static void on_chld(int s) { (void)s; chld++; }
+static void *spin(void *a) { for (;;) usleep(1000); return a; }
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "echo")) {      // child: report what exec handed over
+        printf("%s|%s|%s|%d\n", argc > 2 ? argv[2] : "", getenv("PROCS_VAR") ? getenv("PROCS_VAR") : "", fcntl(9, F_GETFD) == -1 ? "closed" : "open",
+               signal(SIGUSR1, SIG_DFL) == SIG_DFL);
+        return 7;
+    }
+    if (argc > 1 && !strcmp(argv[1], "after9")) {    // nothing may run after a fatal signal
+        kill(getpid(), SIGKILL); puts("procs: STILL RUNNING after signal 9"); return 1;
+    }
+    if (argc > 1 && !strcmp(argv[1], "strangers")) { // signals to processes that are not ours; only safe inside BloodOS
+        struct utsname u; uname(&u);
+        if (!strstr(u.release, "blood")) { puts("procs: strangers runs only inside BloodOS"); return 2; }
+        int r1 = kill(1, SIGTERM), e1 = errno, r2 = syscall(SYS_tkill, 0, SIGTERM), e2 = errno, r3 = kill(54321, SIGTERM), e3 = errno;
+        printf("procs: strangers %s\n", r1 == -1 && (e1 == ESRCH || e1 == EPERM) && r2 == -1 && e2 == EINVAL && r3 == -1 && e3 == ESRCH ? "refused" : "WRONG");
+        return 0;
+    }
+    if (argc > 1) return 0;
+    int st, p[2], q[2]; pid_t c; char buf[256]; static char big[1 << 20], back[1 << 20];
+    char junkname[64], posname[64];
+    snprintf(junkname, sizeof junkname, "/tmp/procs.junk.%d", (int)getpid());
+    snprintf(posname, sizeof posname, "/tmp/procs.pos.%d", (int)getpid());
+
+    // fork: the child has its own copy of memory, and its exit code comes back.
+    volatile int mine = 1; c = fork();
+    if (c == 0) { mine = 2; _exit(mine + 40); }
+    check("fork returns a child", c > 0);
+    check("waitpid returns it", waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 42);
+    check("fork copies memory", mine == 1);
+    check("no children left", waitpid(-1, &st, 0) == -1 && errno == ECHILD);
+
+    // exec: arguments, environment, close-on-exec, handlers reset.
+    check("pipe", pipe(p) == 0);
+    signal(SIGUSR1, on_chld); dup2(1, 9); fcntl(9, F_SETFD, FD_CLOEXEC); setenv("PROCS_VAR", "kept", 1);
+    c = fork();
+    if (c == 0) { dup2(p[1], 1); char *av[] = {argv[0], "echo", "arg one", 0}; execve("/proc/self/exe", av, environ); _exit(99); }
+    close(p[1]); long n = read(p[0], buf, sizeof buf - 1); buf[n > 0 ? n : 0] = 0; close(p[0]); waitpid(c, &st, 0);
+    check("exec passes arguments, environment, closes marked files, resets handlers", !strcmp(buf, "arg one|kept|closed|1\n") && WEXITSTATUS(st) == 7);
+    close(9); signal(SIGUSR1, SIG_DFL);
+    c = fork(); if (c == 0) { execl("/no/such/program", "x", (char *)0); _exit(errno == ENOENT ? 3 : 4); }
+    waitpid(c, &st, 0); check("exec of a missing program fails and the child carries on", WEXITSTATUS(st) == 3);
+    int junk = open(junkname, O_CREAT | O_WRONLY | O_TRUNC, 0755); write(junk, "not a program", 13); close(junk);
+    c = fork(); if (c == 0) { char *av[] = {"junk", 0}; execve(junkname, av, environ); _exit(errno == ENOEXEC ? 5 : 6); }
+    waitpid(c, &st, 0); check("exec of a non-program says ENOEXEC", WEXITSTATUS(st) == 5); unlink(junkname);
+
+    // posix_spawn (clone with shared memory and its own stack).
+    char *sv[] = {argv[0], "echo", "spawned", 0}; pid_t sp = 0;
+    int devnull = open("/dev/null", O_WRONLY); posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa); posix_spawn_file_actions_adddup2(&fa, devnull, 1);
+    check("posix_spawn", posix_spawn(&sp, "/proc/self/exe", &fa, 0, sv, environ) == 0 && waitpid(sp, &st, 0) == sp && WEXITSTATUS(st) == 7);
+    close(devnull);
+
+    // A megabyte down one pipe and back up another, through a child.
+    for (int i = 0; i < 1 << 20; i++) big[i] = (char)(i * 7 + i / 255);
+    pipe(p); pipe(q); c = fork();
+    if (c == 0) { close(p[1]); close(q[0]); char t[4096]; long k; while ((k = read(p[0], t, sizeof t)) > 0) { long o = 0; while (o < k) o += write(q[1], t + o, k - o); } _exit(0); }
+    close(p[0]); close(q[1]); fcntl(p[1], F_SETFL, O_NONBLOCK); fcntl(q[0], F_SETFL, O_NONBLOCK);
+    long sent = 0, got = 0;
+    while (got < 1 << 20) {
+        long w = sent < 1 << 20 ? write(p[1], big + sent, (1 << 20) - sent) : 0; if (w > 0) sent += w;
+        if (sent == 1 << 20 && p[1] >= 0) { close(p[1]); p[1] = -1; }
+        long r = read(q[0], back + got, (1 << 20) - got); if (r > 0) got += r; else if (r == 0) break; else usleep(200);
+    }
+    waitpid(c, &st, 0); check("a megabyte through two pipes and a child", got == 1 << 20 && !memcmp(big, back, 1 << 20)); close(q[0]);
+
+    // Writing to a pipe whose reader is gone.
+    signal(SIGPIPE, SIG_IGN); pipe(p); close(p[0]);
+    check("EPIPE when the reader is gone", write(p[1], "x", 1) == -1 && errno == EPIPE); close(p[1]);
+    signal(SIGPIPE, SIG_DFL); c = fork();
+    if (c == 0) { pipe(p); close(p[0]); write(p[1], "x", 1); _exit(0); }
+    waitpid(c, &st, 0); check("SIGPIPE ends a program that does not handle it", WIFSIGNALED(st) && WTERMSIG(st) == SIGPIPE);
+
+    // waitpid without waiting, a signal to our own child, SIGCHLD.
+    struct sigaction sa = {0}; sa.sa_handler = on_chld; sigaction(SIGCHLD, &sa, 0); chld = 0;
+    c = fork(); if (c == 0) { for (;;) pause(); }
+    check("WNOHANG while the child runs", waitpid(c, &st, WNOHANG) == 0);
+    check("kill reaches the child", c > 0 && kill(c, SIGTERM) == 0 && waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
+    check("SIGCHLD arrived", chld >= 1);
+    // Signal 0 only asks "is it there?" and sends nothing.
+    check("a reaped child is no longer there", c > 0 && kill(c, 0) == -1 && errno == ESRCH);
+    signal(SIGCHLD, SIG_DFL);
+
+    // Process groups: a signal to the children's own group reaches both and not us.
+    pid_t a = fork(); if (a == 0) { setpgid(0, 0); for (;;) pause(); }
+    pid_t b = -1; int grouped = 0;
+    if (a > 0) {
+        setpgid(a, a); b = fork(); if (b == 0) { setpgid(0, a); for (;;) pause(); }
+        if (b > 0) setpgid(b, a);
+        grouped = b > 0 && getpgid(a) == a && getpgid(b) == a && getpgrp() != a;
+        if (grouped) grouped = kill(-a, SIGKILL) == 0;          // only ever our own two children
+        else { kill(a, SIGKILL); if (b > 0) kill(b, SIGKILL); }
+        grouped = grouped && waitpid(a, &st, 0) == a && WTERMSIG(st) == SIGKILL && waitpid(b, &st, 0) == b && WTERMSIG(st) == SIGKILL;
+    }
+    check("process groups", grouped);
+
+    // fork from a program with other threads: the child has only the thread that forked.
+    pthread_t th; pthread_create(&th, 0, spin, 0); c = fork();
+    if (c == 0) { usleep(20000); _exit(11); }
+    check("fork with threads running", waitpid(c, &st, 0) == c && WEXITSTATUS(st) == 11);
+
+    // Shared anonymous memory is the same memory in the child; private memory is not.
+    int *shared = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0), *priv = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    shared[0] = 1; priv[0] = 1; c = fork(); if (c == 0) { shared[0] = 5; shared[1500] = 6; priv[0] = 5; _exit(0); }
+    waitpid(c, &st, 0); check("shared anonymous memory", shared[0] == 5 && shared[1500] == 6 && priv[0] == 1);
+
+    // A file position is shared with the child, as shells rely on.
+    int f = open(posname, O_CREAT | O_RDWR | O_TRUNC, 0644); write(f, "abcdef", 6); lseek(f, 0, SEEK_SET);
+    c = fork(); if (c == 0) { char two[2]; read(f, two, 2); _exit(0); }
+    waitpid(c, &st, 0); char one = 0; read(f, &one, 1); check("shared file position", one == 'c'); close(f); unlink(posname);
+
+    // Many short-lived children, to catch leaks: 300 by vfork and exec.
+    int okc = 0;
+    for (int i = 0; i < 300; i++) {
+        c = vfork(); if (c == 0) { execl("/proc/self/exe", argv[0], "nothing-to-do", (char *)0); _exit(1); }
+        if (c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0) okc++;
+    }
+    check("300 vfork children", okc == 300);
+
+    printf("procs: %d/%d passed\n", total - bad, total);
+    return bad != 0;
+}
