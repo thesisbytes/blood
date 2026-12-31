@@ -519,10 +519,39 @@ fn load_text(mut p: Proc, at: u64) -> str needs { Hw, std.Unsafe } {
 
 struct Loaded { ok: bool, entry: u64, headers: u64, count: u64, end: u64, interp: str }
 
+/// Whether a file is an x86-64 program whose headers stay inside the file and inside sane addresses.
+/// Checked before anything is added up or mapped: a file can claim any number in any field.
+fn elf_sane(p: Proc, node: u64) -> bool needs { std.Unsafe } {
+    let f = p.disk.nodes[node].data
+    let size = p.disk.nodes[node].size
+    let far = 0x10000000000u64
+    if size < 64 || peek32(f) != 0x464C457F || peek8(f + 4) != 2 || peek16(f + 18) != 62 { return false }
+    let kind = peek16(f + 16)
+    if kind != 2 && kind != 3 { return false }
+    let ph = peek64(f + 32)
+    let count = peek16(f + 56)
+    if peek64(f + 24) >= far || ph > size || count * 56 > size - ph { return false }
+    for i in 0..count {
+        let h = f + ph + i * 56
+        let what = peek32(h)
+        let off = peek64(h + 8)
+        let at = peek64(h + 16)
+        let file_len = peek64(h + 32)
+        let mem_len = peek64(h + 40)
+        if what == 3 && (file_len < 2 || file_len > 256 || off > size || file_len > size - off) { return false }
+        if what != 1 { continue }
+        if off > size || file_len > size - off || mem_len < file_len { return false }
+        if at >= far || mem_len >= far || at % PAGE != off % PAGE { return false }
+        // A fixed-address program must also stay clear of page zero.
+        if kind == 2 && at < 0x10000 { return false }
+    }
+    true
+}
+
 fn load_elf(mut p: Proc, node: u64, shift: u64) -> Loaded needs { Hw, std.Unsafe } {
     let f = p.disk.nodes[node].data
     let out = Loaded { ok: false, entry: 0, headers: 0, count: 0, end: 0, interp: "" }
-    if p.disk.nodes[node].size < 64 || peek32(f) != 0x464C457F { return out }
+    if !elf_sane(p, node) { return out }
     let bias = if peek16(f + 16) == 3 { shift } else { 0 }
     let ph = peek64(f + 32)
     out.count = peek16(f + 56)

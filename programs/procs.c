@@ -40,6 +40,32 @@ int main(int argc, char **argv) {
         printf("procs: strangers %s\n", r1 == -1 && (e1 == ESRCH || e1 == EPERM) && r2 == -1 && e2 == EINVAL && r3 == -1 && e3 == ESRCH ? "refused" : "WRONG");
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "junk")) {      // files that claim to be programs; each exec must fail, nothing may crash
+        struct { const char *what; unsigned long vaddr, filesz, memsz, off; int script; } cases[] = {
+            {"script line that is not text", 0, 0, 0, 0, 1}, {"memory size of all ones", 0x400000, 64, ~0ul, 0, 0},
+            {"address at the very top", -4096ul, 64, 64, 0, 0}, {"file size past the end", 0x400000, 1 << 20, 1 << 20, 0, 0},
+            {"offset past the end", 0x400000, 16, 16, 1ul << 40, 0}, {"offset and address out of step", 0x400123, 16, 16, 0, 0},
+        };
+        int refused = 0, n = sizeof cases / sizeof *cases;
+        for (int i = 0; i < n; i++) {
+            char name[64]; snprintf(name, sizeof name, "/tmp/procs.junk.%d.%d", (int)getpid(), i);
+            int f = open(name, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+            if (cases[i].script) write(f, "#!/\x80\n", 5);
+            else {
+                unsigned char h[120] = {0x7f, 'E', 'L', 'F', 2, 1, 1}; unsigned long *q = (unsigned long *)h;
+                h[16] = 2; h[18] = 62; h[20] = 1; q[3] = 0x400078; q[4] = 64; h[52] = 64; h[54] = 56; h[56] = 1;
+                unsigned int *ph = (unsigned int *)(h + 64); ph[0] = 1; ph[1] = 5;
+                q[9] = cases[i].off; q[10] = q[11] = cases[i].vaddr; q[12] = cases[i].filesz; q[13] = cases[i].memsz; q[14] = 4096;
+                write(f, h, sizeof h);
+            }
+            close(f);
+            pid_t k = fork(); if (k == 0) { char *av[] = {name, 0}; execve(name, av, environ); _exit(errno == ENOEXEC || errno == ENOENT || errno == ENOMEM || errno == EINVAL ? 0 : 1); }
+            int s = -1; waitpid(k, &s, 0); unlink(name);
+            // Linux lets a few of these start and then kills them; either way nothing but the child may be hurt.
+            if ((WIFEXITED(s) && WEXITSTATUS(s) == 0) || WIFSIGNALED(s)) refused++; else printf("procs: junk WRONG: %s\n", cases[i].what);
+        }
+        printf("procs: junk %d/%d refused\n", refused, n); return refused != n;
+    }
     if (argc > 1) return 0;
     int st, p[2], q[2]; pid_t c; char buf[256]; static char big[1 << 20], back[1 << 20];
     char junkname[64], posname[64];

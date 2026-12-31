@@ -330,10 +330,9 @@ fn load_strings(mut p: Proc, at: u64, mut out: Vec<str>) -> u64 needs { Hw, std.
 fn elf_needs(p: Proc, node: u64) -> str needs { std.Unsafe } {
     let f = p.disk.nodes[node].data
     let size = p.disk.nodes[node].size
-    if size < 64 || peek32(f) != 0x464C457F || peek8(f + 4) != 2 || peek16(f + 18) != 62 { return "?" }
+    if !elf_sane(p, node) { return "?" }
     let ph = peek64(f + 32)
     let count = peek16(f + 56)
-    if ph > size || count * 56 > size - ph { return "?" }
     for i in 0..count {
         let h = f + ph + i * 56
         let off = peek64(h + 8)
@@ -366,12 +365,14 @@ fn execve(mut p: Proc, mut con: Con, path_at: u64, argv_at: u64, envp_at: u64) -
         let size = p.disk.nodes[node].size
         if size >= 2 && peek8(data) == '#' && peek8(data + 1) == '!' {
             // A script: run the interpreter its first line names, with the script as its argument.
-            let line = ""
+            // The line is whatever bytes the file holds, not necessarily text.
+            let raw: Vec<u8> = []
             for i in 2..least(size, 256) {
                 let b = peek8(data + i)
                 if b == '\n' { break }
-                line.push_byte(b.to_u8())
+                raw.push(b.to_u8())
             }
+            let line = raw.into_str_lossy()
             let words = line.trim()
             let cut = words.find(" ") ?? words.len()
             let next: Vec<str> = [words[0..cut].clone()]
@@ -385,7 +386,11 @@ fn execve(mut p: Proc, mut con: Con, path_at: u64, argv_at: u64, envp_at: u64) -
         }
         let wants = elf_needs(p, node)
         if wants == "?" { return fault_code(ENOEXEC) }
-        if !wants.is_empty() && !p.disk.index.contains(resolve(p, wants, true)) { return fault_code(ENOENT) }
+        if !wants.is_empty() {
+            // The loader it asks for must be there and be a sane program too, since it is mapped the same way.
+            let .Some(ld) = p.disk.index.lookup(resolve(p, wants, true)) else { return fault_code(ENOENT) }
+            if !elf_sane(p, ld) { return fault_code(ENOEXEC) }
+        }
         break
     }
     if args.is_empty() { args.push(full.clone()) }
