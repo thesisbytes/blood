@@ -230,8 +230,17 @@ fn depth_of(path: str) -> u64 {
 
 /// Checksum of a file's bytes as they are stored: whole pages, zero past the end.
 fn data_sum(d: Disk, n: u64) -> u64 needs { Hw } {
-    if d.nodes[n].size == 0 { return 0 }
-    Hw.sum(d.nodes[n].data, page_up(d.nodes[n].size), 0)
+    // In the same pieces as `copy_read` checks it: each call to `sum` ends with a step of its own, so the
+    // sum of a whole file is not the sum of its pieces.
+    let len = page_up(d.nodes[n].size)
+    let h = 0u64
+    let done = 0u64
+    while done < len && d.nodes[n].size > 0 {
+        let step = least(len - done, KEEP_CHUNK)
+        h = Hw.sum(d.nodes[n].data + done, step, h)
+        done += step
+    }
+    h
 }
 
 /// Saves every kept file to the copy not in use. Returns 0, or ENOSPC, EIO or ENOMEM; then nothing changed
@@ -331,7 +340,9 @@ fn keep_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
 fn copy_seq(mut k: Keep, which: u64) -> u64 needs { Hw, std.Unsafe } {
     if !keep_rw(mut k, 0, copy_start(k, which), k.buf, 512) { return 0 }
     if peek64(k.buf) != SNAP_MAGIC || Hw.sum(k.buf, 48, 0) != peek64(k.buf + 48) { return 0 }
-    peek64(k.buf + 8)
+    // A number no drive reaches by saving would overflow at the next save.
+    let seq = peek64(k.buf + 8)
+    if seq >> 62 != 0 { 0 } else { seq }
 }
 
 /// Reads one copy. With `into` false it only checks every checksum; with true it puts the files in memory.
@@ -366,8 +377,12 @@ fn copy_read(mut k: Keep, mut d: Disk, which: u64, into: bool) -> u64 needs { Hw
         let sum = peek64(at + 24)
         let path_len = peek16(at + 32)
         let link_len = peek16(at + 34)
+        if size > data_len {
+            result = 0
+            break
+        }
         let len = page_up(size)
-        if at + 36 + path_len + link_len > meta + meta_len || size > data_len || seen + len > data_len || path_len == 0 || path_len > MAX_PATH || link_len > MAX_PATH {
+        if at + 36 + path_len + link_len > meta + meta_len || seen + len > data_len || path_len == 0 || path_len > MAX_PATH || link_len > MAX_PATH {
             result = 0
             break
         }

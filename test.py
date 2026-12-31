@@ -186,7 +186,7 @@ if len(specs) == 12:
     with open(kimg, "wb") as f: f.write(os.urandom(8 << 20))
     out = keep_run(["keep", "write x.txt y", "keep"])
     step("a drive full of noise is refused, and not written to", out.count(b"not a BloodOS keep drive") >= 2 and b"trap:" not in out and open(kimg, "rb").read(512) != bytes(512))
-    blank(2)
+    blank(3)
     out = keep_run(["keeps fill 3", "keep", "keeps write 2", "keeps check"]); out2 = keep_run(["keeps check"])
     step("a full drive says ENOSPC at fsync, and takes files again once they fit", b"fsync says -1 (errno 28)" in out and b"trap:" not in out and version(out2) == 2)
     with open(kimg, "wb") as f: f.truncate(20000)

@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/mman.h>
 
 static int fail(const char *what) { printf("files: FAILED at %s\n", what); return 1; }
@@ -30,6 +31,13 @@ int main(int argc, char **argv) {
         if (open("/tmp/t/a.txt", O_CREAT | O_EXCL | O_WRONLY, 0644) != -1) return fail("O_EXCL on an existing file");
         if (rename("/tmp/t/a.txt", "/tmp/t/b.txt")) return fail("rename");
         if (symlink("b.txt", "/tmp/t/link")) return fail("symlink");
+        umask(077); if (umask(077) != 077) return fail("umask says what it was");
+        if (fork() == 0) { umask(0); _exit(0); }
+        wait(0); if (umask(077) != 077) return fail("umask of a child is its own");
+        struct stat pm; close(open("/tmp/t/p.txt", O_CREAT | O_WRONLY, 0666)); mkdir("/tmp/t/pd", 0777);
+        if (stat("/tmp/t/p.txt", &pm) || (pm.st_mode & 0777) != 0600) return fail("umask on a file");
+        if (stat("/tmp/t/pd", &pm) || (pm.st_mode & 0777) != 0700) return fail("umask on a folder");
+        if (unlink("/tmp/t/p.txt") || rmdir("/tmp/t/pd")) return fail("remove");
         struct stat st; if (stat("/tmp/t/link", &st) || st.st_size != 101 || !S_ISREG(st.st_mode)) return fail("stat");
         int seen = 0; DIR *d = opendir("/tmp/t"); if (!d) return fail("opendir");
         for (struct dirent *e; (e = readdir(d));) seen += !strcmp(e->d_name, "b.txt") + !strcmp(e->d_name, "link");

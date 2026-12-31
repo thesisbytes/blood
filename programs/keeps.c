@@ -14,7 +14,8 @@
 
 #define FILES 12
 static char dir[] = "/root/kept";
-static long size_of(int i) { return 100 + i * 7919 % 150000; }
+// The last one is bigger than the pieces the kernel writes and checks (256 KB).
+static long size_of(int i) { return i == FILES - 1 ? 300000 : 100 + i * 7919 % 150000; }
 
 // Byte j of file i in version v: the version is in every byte, so a mix of two versions shows.
 static unsigned char byte_of(int i, long j, int v) { return (unsigned char)(v * 31 + i * 7 + j % 251); }

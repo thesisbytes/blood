@@ -83,6 +83,8 @@ struct Proc {
     warned: Vec<u64>
     exe: str
     cwd: str
+    /// The permission bits new files and folders do not get (umask), one per program.
+    mask: u64
     brk_base: u64
     brk: u64
     top: u64
@@ -801,7 +803,7 @@ fn open(mut p: Proc, raw: str, how: u64, mode: u64) -> u64 needs { Hw, std.Unsaf
         },
         .None => {
             if how & 0x40 == 0 { return fault_code(ENOENT) }
-            let n = disk_create(mut p.disk, path, 0x8000 | (mode & 0xFFF), "")
+            let n = disk_create(mut p.disk, path, 0x8000 | (mode & 0xFFF & ~p.mask), "")
             if n >> 63 == 1 { return n }
             new_fd(mut p, 0, Fd { kind: .File, node: n, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 })
         },
@@ -1521,7 +1523,12 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             }
         },
         // 221 is fadvise64: only a hint.
-        157 | 273 | 95 | 280 | 221 => 0,
+        157 | 273 | 280 | 221 => 0,
+        95 => {
+            let old = p.mask
+            p.mask = a & 0x1FF
+            old
+        },
         // fsync, fdatasync, sync and syncfs: on the keep drive before they return, if there is one.
         74 | 75 | 306 => if fd_ok(p, a) { keep_sync(mut p.keep, p.disk, mut con, true) } else { fault_code(EBADF) },
         162 => {
@@ -1562,11 +1569,11 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         83 => {
             let path = load_text(mut p, a)
-            create(mut p, path, 0x41ED, "")
+            create(mut p, path, 0x4000 | (b & 0xFFF & ~p.mask), "")
         },
         258 => {
             let path = at_path(mut p, a, b)
-            create(mut p, path, 0x41ED, "")
+            create(mut p, path, 0x4000 | (c & 0xFFF & ~p.mask), "")
         },
         84 | 87 => {
             let path = load_text(mut p, a)
@@ -1953,14 +1960,14 @@ fn path_of(mut p: Proc, n: u64, a: u64, b: u64) -> str needs { Hw, std.Unsafe } 
 /// `trace`: 0 quiet, 1 every system call, 2 only the ones that failed.
 fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, mut keep: Keep, extra: Vec<str>, args: Vec<str>, trace: u64, only: Vec<u64>) -> u64 needs { Hw, std.Unsafe } {
     let p = Proc {
-        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), net: std.mem.replace(mut net, empty_net()), keep: std.mem.replace(mut keep, empty_keep()), objs: [], tasks: [], spaces: [], task: 0, space: 0, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root",
+        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), net: std.mem.replace(mut net, empty_net()), keep: std.mem.replace(mut keep, empty_keep()), objs: [], tasks: [], spaces: [], task: 0, space: 0, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
         brk_base: 0, brk: 0, top: 0x500000000000, alive: true, code: 0, trace: trace == 1, errors: trace == 2, only: only.clone(), raw: false, escape: 0, typed: [],
         calls: 0, faults: 0, boot_time: 0,
     }
     p.boot_time = p.disk.boot
     // The first process and its address space, which is the one the CPU's tables start out as.
     p.spaces.push(Space { used: true, refs: 1, table: Hw.pages(1), vmas: [], brk_base: 0, brk: 0, top: 0x500000000000 })
-    p.tasks.push(Task { used: true, pid: 100, ppid: 1, pgid: 100, sid: 100, space: 0, fds: [], exe: "", cwd: "", acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0 })
+    p.tasks.push(Task { used: true, pid: 100, ppid: 1, pgid: 100, sid: 100, space: 0, fds: [], exe: "", cwd: "", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0 })
     for _ in 0..3 { let _ = new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: 2, text: "", cell: NONE, cloexec: false }) }
     let path = if args[0].contains("/") { args[0].clone() } else { "/bin/${args[0]}" }
     let env: Vec<str> = ["HOME=/root", "PATH=/bin", "TERM=xterm-256color", "LANG=C.UTF-8", "TZ=UTC", "USER=root"]

@@ -23,6 +23,7 @@ struct Task {
     fds: Vec<Fd>
     exe: str
     cwd: str
+    mask: u64
     acts: Vec<SigAct>
     zombie: bool
     status: u64
@@ -100,10 +101,12 @@ fn switch_task(mut p: Proc, k: u64) needs { Hw, std.Unsafe } {
         p.tasks[old].fds = std.mem.replace(mut p.fds, [])
         p.tasks[old].exe = std.mem.replace(mut p.exe, "")
         p.tasks[old].cwd = std.mem.replace(mut p.cwd, "")
+        p.tasks[old].mask = p.mask
         p.tasks[old].acts = std.mem.replace(mut p.acts, [])
         p.fds = std.mem.replace(mut p.tasks[k].fds, [])
         p.exe = std.mem.replace(mut p.tasks[k].exe, "")
         p.cwd = std.mem.replace(mut p.tasks[k].cwd, "")
+        p.mask = p.tasks[k].mask
         p.acts = std.mem.replace(mut p.tasks[k].acts, [])
         p.task = k
     }
@@ -205,7 +208,7 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     for a in p.acts { acts.push(a) }
     let child = Task {
         used: true, pid, ppid: p.tasks[me].pid, pgid: p.tasks[me].pgid, sid: p.tasks[me].sid, space: s, fds: move fds,
-        exe: p.exe.clone(), cwd: p.cwd.clone(), acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0,
+        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0,
     }
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && k == NONE { k = i } }
