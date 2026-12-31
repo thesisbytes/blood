@@ -218,7 +218,7 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     if how & 0x80000 != 0 { poke64(ctx + 144, tls) }
     let t = Thread {
         ctx, tid: pid, state: 0, addr: 0, until: 0, clear_tid: if how & 0x200000 != 0 { child_tid } else { 0 },
-        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, alt_sp: 0, alt_size: 0, task: k,
+        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, alt_sp: if share { 0 } else { p.threads[p.cur].alt_sp }, alt_size: if share { 0 } else { p.threads[p.cur].alt_size }, task: k,
     }
     let slot = NONE
     for i in 0..p.threads.len() { if p.threads[i].state == 3 && slot == NONE { slot = i } }
@@ -282,12 +282,9 @@ fn task_exit(mut p: Proc, mut con: Con, status: u64) needs { Hw, std.Unsafe } {
     } else if parent == NONE {
         p.tasks[k].used = false
     } else {
-        for i in 0..p.threads.len() {
-            if p.threads[i].task == parent && p.threads[i].state != 3 {
-                p.threads[i].pending = p.threads[i].pending | sig_bit(17)
-                break
-            }
-        }
+        // A parent that ignores SIGCHLD never asks about its children.
+        if p.tasks[parent].acts[17].handler == 1 { p.tasks[k].used = false }
+        let _ = signal_to(mut p, p.tasks[parent].pid, 0, 17, true)
     }
     p.yielded = true
 }
@@ -314,11 +311,13 @@ fn wait4(mut p: Proc, which: u64, status_at: u64, options: u64) -> u64 needs { H
 fn load_strings(mut p: Proc, at: u64, mut out: Vec<str>) -> u64 needs { Hw, std.Unsafe } {
     if at == 0 { return 0 }
     let total = 0u64
-    for i in 0..4096 {
+    for i in 0..65536 {
         if !ready(mut p, at + i * 8, 8, false) { return fault_code(EFAULT) }
         let ptr = peek64(at + i * 8)
         if ptr == 0 { return 0 }
-        let s = load_text(mut p, ptr)
+        if !ready(mut p, ptr, 1, false) { return fault_code(EFAULT) }
+        let s = load_upto(mut p, ptr, 131072)
+        if s.len() >= 131072 { return fault_code(E2BIG) }
         total += s.len() + 9
         if total > 2097152 { break }
         out.push(s)
@@ -347,6 +346,7 @@ fn elf_needs(p: Proc, node: u64) -> str needs { std.Unsafe } {
 
 /// execve: the running process becomes another program. Nothing is lost if the program cannot be started.
 fn execve(mut p: Proc, mut con: Con, path_at: u64, argv_at: u64, envp_at: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !ready(mut p, path_at, 1, false) { return fault_code(EFAULT) }
     let path = load_text(mut p, path_at)
     if path.is_empty() { return fault_code(ENOENT) }
     let args: Vec<str> = []
@@ -416,6 +416,7 @@ fn execve(mut p: Proc, mut con: Con, path_at: u64, argv_at: u64, envp_at: u64) -
     }
     for sig in 1..65 { if p.acts[sig].handler > 1 { p.acts[sig] = SigAct { handler: 0, flags: 0, restorer: 0, mask: 0 } } }
     for fd in 0..p.fds.len() { if fd_ok(p, fd) && p.fds[fd].cloexec { close_fd(mut p, fd) } }
+    p.threads[p.cur].tid = p.tasks[k].pid
     p.threads[p.cur].alt_sp = 0
     p.threads[p.cur].alt_size = 0
     p.threads[p.cur].clear_tid = 0

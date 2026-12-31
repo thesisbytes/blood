@@ -504,9 +504,11 @@ fn zero(mut p: Proc, at: u64, len: u64) -> bool needs { Hw, std.Unsafe } {
     true
 }
 
-fn load_text(mut p: Proc, at: u64) -> str needs { Hw, std.Unsafe } {
+fn load_text(mut p: Proc, at: u64) -> str needs { Hw, std.Unsafe } { load_upto(mut p, at, 4096) }
+
+fn load_upto(mut p: Proc, at: u64, max: u64) -> str needs { Hw, std.Unsafe } {
     let v: Vec<u8> = []
-    for i in 0..4096 {
+    for i in 0..max {
         if (i == 0 || (at + i) % PAGE == 0) && !ready(mut p, at + i, 1, false) { break }
         let b = peek8(at + i)
         if b == 0 { break }
@@ -1898,7 +1900,7 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: 
         let i = NONE
         for k in 0..count {
             let j = (start + k) % count
-            if p.threads[j].state != 3 && p.threads[j].pending & (NONE - p.threads[j].mask) != 0 {
+            if p.threads[j].state != 3 && p.threads[j].state != 6 && p.threads[j].pending & (NONE - p.threads[j].mask) != 0 {
                 switch_task(mut p, p.threads[j].task)
                 take_signals(mut p, mut con, j)
             }

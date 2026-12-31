@@ -20,6 +20,24 @@ static void ok(const char *w, int y) { total++; if (!y) { bad++; printf("procs2:
 static void on(int s) { got = s; }
 static void *spin(void *a) { for (;;) usleep(1000); return 0; }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static __attribute__((noinline)) int busy(int sig) { volatile unsigned char b[3000]; for (int i = 0; i < 3000; i++) b[i] = i * 7; if (sig) syscall(SYS_kill, getppid(), sig); for (int i = 0; i < 50; i++) sched_yield(); int n = 0; for (int i = 0; i < 3000; i++) n += b[i] != (unsigned char)(i * 7); return n; }
+static void *exth(void *a) { char p[20]; sprintf(p, "%d", getpid()); execl("/proc/self/exe", "x", "child", "ids", p, (char *)0); return 0; }
+static void *idle(void *a) { for (;;) pause(); return 0; }
+static char alt[65536]; static volatile int onalt; static void on_alt(int s) { char c; onalt = &c > alt && &c < alt + sizeof alt; }
+// The odd corners: long and bad arguments, signals during vfork, who gets SIGCHLD, ignored children, exec from a thread.
+static int edges(void) {
+    const char *me = "/proc/self/exe"; int st, p[2]; char b[100]; pid_t k; long n;
+    for (long L = 4095; L <= 131071; L = L < 131071 ? (L * 4 + 3 > 131071 ? 131071 : L * 4 + 3) : L + 1) { char *s = malloc(L + 1); memset(s, 'a', L); s[L] = 0; pipe2(p, O_CLOEXEC); k = fork(); if (!k) { dup2(p[1], 1); execl(me, "x", "child", "len", s, (char *)0); _exit(9); } close(p[1]); n = read(p[0], b, 99); b[n > 0 ? n : 0] = 0; close(p[0]); waitpid(k, &st, 0); ok("a long argument arrives whole", atol(b) == L); free(s); }
+    char *big = malloc(131073); memset(big, 'a', 131072); big[131072] = 0; k = fork(); if (!k) { execl(me, "x", "child", "len", big, (char *)0); _exit(errno == E2BIG ? 0 : 1); } waitpid(k, &st, 0); ok("one too long is E2BIG", st == 0);
+    char **many = calloc(20004, 8); many[0] = "x"; many[1] = "child"; many[2] = "len"; for (int i = 3; i < 20003; i++) many[i] = "ab"; pipe2(p, O_CLOEXEC); k = fork(); if (!k) { dup2(p[1], 1); execv(me, many); _exit(9); } close(p[1]); n = read(p[0], b, 99); b[n > 0 ? n : 0] = 0; close(p[0]); waitpid(k, &st, 0); ok("20000 arguments arrive", atol(b) == 40000);
+    k = fork(); if (!k) { char *a[] = {"x", (char *)8, 0}; int e = 0; execv(me, a); e += errno == EFAULT; execve(me, (char **)8, 0); e += errno == EFAULT; execve((char *)8, 0, 0); e += errno == EFAULT; _exit(e); } waitpid(k, &st, 0); ok("bad pointers are EFAULT", WEXITSTATUS(st) == 3);
+    got = 0; signal(SIGUSR1, on); k = vfork(); if (!k) _exit(busy(SIGUSR1) ? 5 : 0); waitpid(k, &st, 0); ok("a signal to a parent in vfork leaves the child's stack alone", st == 0 && got == SIGUSR1);
+    k = fork(); if (!k) { signal(SIGCHLD, on); got = 0; pthread_t t; pthread_create(&t, 0, idle, 0); sigset_t s; sigfillset(&s); pthread_sigmask(SIG_BLOCK, &s, 0); usleep(20000); if (!fork()) _exit(0); for (int i = 0; i < 100 && !got; i++) usleep(5000); _exit(got == SIGCHLD ? 0 : 1); } waitpid(k, &st, 0); ok("SIGCHLD goes to a thread that takes it", st == 0);
+    k = fork(); if (!k) { signal(SIGCHLD, SIG_IGN); for (int i = 0; i < 400; i++) { pid_t q = fork(); if (!q) _exit(0); if (q < 0) _exit(1); if (i % 50 == 49) usleep(5000); } _exit(waitpid(-1, &st, 0) == -1 && errno == ECHILD ? 0 : 2); } waitpid(k, &st, 0); ok("ignored children don't pile up", st == 0);
+    k = fork(); if (!k) { pthread_t t; pthread_create(&t, 0, exth, 0); for (;;) pause(); } waitpid(k, &st, 0); ok("exec from a second thread keeps the process id", st == 0);
+    stack_t ss = {alt, 0, sizeof alt}; sigaltstack(&ss, 0); struct sigaction sa = {.sa_handler = on_alt, .sa_flags = SA_ONSTACK}; sigaction(SIGUSR2, &sa, 0); k = fork(); if (!k) { raise(SIGUSR2); _exit(!onalt); } waitpid(k, &st, 0); ok("fork keeps the alternate signal stack", st == 0);
+    printf("procs2: edges %d of %d right\n", total - bad, total); return bad != 0;
+}
 int main(int c, char **v) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (c > 2 && !strcmp(v[1], "child")) {
@@ -27,8 +45,11 @@ int main(int c, char **v) {
         if (!strcmp(v[2], "fds")) { printf("%d%d", fcntl(20, F_GETFD) >= 0, fcntl(21, F_GETFD) >= 0); return 0; }
         if (!strcmp(v[2], "sleep")) { for (;;) pause(); }
         if (!strcmp(v[2], "cat")) { char b[4096]; long n; while ((n = read(0, b, sizeof b)) > 0) write(1, b, n); return 0; }
+        if (!strcmp(v[2], "len")) { long n = 0; for (int i = 3; i < c; i++) n += strlen(v[i]); printf("%ld", n); return 0; }
+        if (!strcmp(v[2], "ids")) return !(getpid() == atoi(v[3]) && syscall(SYS_gettid) == getpid());
         if (!strcmp(v[2], "sig")) { struct sigaction s; sigaction(SIGUSR1, 0, &s); printf("%d", s.sa_handler == SIG_DFL); return 0; }
     }
+    if (c > 1 && !strcmp(v[1], "edges")) return edges();
     const char *me = "/proc/self/exe"; int st, p[2], q[2]; char b[256]; pid_t k; long n;
     // fork: separate memory, right numbers, exit code
     int here = 1; k = fork(); if (!k) { here = 2; global = 9; _exit(getppid() > 0 && getpid() > 0 ? 3 : 4); }
