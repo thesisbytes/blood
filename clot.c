@@ -195,6 +195,9 @@ u64 hw_pages(u64 n){ void*p=mmap(0,n*4096,3,0x22,-1,0); return p==(void*)-1?0:(u
 void hw_free(u64 p,u64 n){ munmap((void*)p,n*4096); }
 u64 hw_file_pages(u64 n){ return (u64)pages(n,2); }
 void hw_reset_files(void){ for(u64 i=0;i<pg_n;i++) if(pg_map[i]==2){ pg_map[i]=0; heap_used-=4096; } pg_hint=0; }
+// A checksum for the keep drive: fast, and chained through h so a file can be summed in pieces of whole words.
+u64 hw_sum(u64 a,u64 n,u64 h){ u64*p=(u64*)a; for(u64 i=0;i<n/8;i++){ h=(h^p[i])*0x100000001B3ull; h^=h>>29; }
+  u8*q=(u8*)a+(n&~7ull); for(u64 i=0;i<(n&7);i++) h=(h^q[i])*0x100000001B3ull; return h^(h>>32)^n; }
 void hw_copy(u64 d,u64 s,u64 n){ memmove((void*)d,(void*)s,n); }
 void hw_zero(u64 d,u64 n){ memset((void*)d,0,n); }
 void hw_flush(u64 a){ if(a) __asm__ volatile("invlpg (%0)"::"r"(a)); else __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3":::"rax"); }

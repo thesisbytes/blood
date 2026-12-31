@@ -68,6 +68,7 @@ struct Proc {
     fds: Vec<Fd>
     disk: Disk
     net: Net
+    keep: Keep
     objs: Vec<Obj>
     tasks: Vec<Task>
     spaces: Vec<Space>
@@ -1420,6 +1421,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         26 | 27 => {
             // msync and mincore: programs use these to ask "is anything mapped here?"
+            // A mapped file may have been written through the mapping: count msync as a change.
+            if n == 26 { p.disk.changes += 1 }
             if a >= KBASE || b > KBASE - a { return fault_code(ENOMEM) }
             let va = page_down(a)
             while va < a + b {
@@ -1517,7 +1520,14 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 _ => 0,
             }
         },
-        157 | 273 | 95 | 74 | 75 | 162 | 280 => 0,
+        // 221 is fadvise64: only a hint.
+        157 | 273 | 95 | 280 | 221 => 0,
+        // fsync, fdatasync, sync and syncfs: on the keep drive before they return, if there is one.
+        74 | 75 | 306 => if fd_ok(p, a) { keep_sync(mut p.keep, p.disk, mut con, true) } else { fault_code(EBADF) },
+        162 => {
+            let _ = keep_sync(mut p.keep, p.disk, mut con, true)
+            0
+        },
         76 => {
             let path = load_text(mut p, a)
             let full = resolve(p, path, true)
@@ -1587,12 +1597,16 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             let bits = if n == 90 { b } else { c }
             let .Some(node) = p.disk.index.lookup(resolve(p, path, true)) else { return exists(p, path) }
             p.disk.nodes[node].mode = (p.disk.nodes[node].mode & 0xF000) | (bits & 0xFFF)
+            p.disk.changes += 1
             0
         },
         91 => {
             if !fd_ok(p, a) { return fault_code(EBADF) }
             let file = match p.fds[a].kind { .File | .Dir => true, _ => false }
-            if file { p.disk.nodes[p.fds[a].node].mode = (p.disk.nodes[p.fds[a].node].mode & 0xF000) | (b & 0xFFF) }
+            if file {
+                p.disk.nodes[p.fds[a].node].mode = (p.disk.nodes[p.fds[a].node].mode & 0xF000) | (b & 0xFFF)
+                p.disk.changes += 1
+            }
             0
         },
         92 | 94 | 132 | 235 => {
@@ -1700,11 +1714,14 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             // setitimer, for the real-time timer only: SIGALRM after a while, and perhaps again and again.
             if a != 0 { return fault_code(EINVAL) }
             if b != 0 && !ready(mut p, b, 32, false) { return fault_code(EFAULT) }
+            // Read the new value before writing the old one: they may be the same memory.
+            let fresh: Vec<u64> = [0, 0, 0, 0]
+            if b != 0 { for i in 0..4 { fresh[i] = peek64(b + i * 8) } }
             if c != 0 && !timer_left(mut p, c) { return fault_code(EFAULT) }
             if b == 0 { return 0 }
-            if peek64(b + 8) > 999999 || peek64(b + 24) > 999999 || peek64(b) > 4000000000 || peek64(b + 16) > 4000000000 { return fault_code(EINVAL) }
-            let every = peek64(b) * 1000 + (peek64(b + 8) + 999) / 1000
-            let first = peek64(b + 16) * 1000 + (peek64(b + 24) + 999) / 1000
+            if fresh[1] > 999999 || fresh[3] > 999999 || fresh[0] > 4000000000 || fresh[2] > 4000000000 { return fault_code(EINVAL) }
+            let every = fresh[0] * 1000 + (fresh[1] + 999) / 1000
+            let first = fresh[2] * 1000 + (fresh[3] + 999) / 1000
             p.tasks[p.task].alarm = if first == 0 { 0 } else { Hw.info(12) + first }
             p.tasks[p.task].every = if first == 0 { 0 } else { every }
             0
@@ -1934,9 +1951,9 @@ fn path_of(mut p: Proc, n: u64, a: u64, b: u64) -> str needs { Hw, std.Unsafe } 
 }
 
 /// `trace`: 0 quiet, 1 every system call, 2 only the ones that failed.
-fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: Vec<str>, args: Vec<str>, trace: u64, only: Vec<u64>) -> u64 needs { Hw, std.Unsafe } {
+fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, mut keep: Keep, extra: Vec<str>, args: Vec<str>, trace: u64, only: Vec<u64>) -> u64 needs { Hw, std.Unsafe } {
     let p = Proc {
-        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), net: std.mem.replace(mut net, empty_net()), objs: [], tasks: [], spaces: [], task: 0, space: 0, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root",
+        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), net: std.mem.replace(mut net, empty_net()), keep: std.mem.replace(mut keep, empty_keep()), objs: [], tasks: [], spaces: [], task: 0, space: 0, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root",
         brk_base: 0, brk: 0, top: 0x500000000000, alive: true, code: 0, trace: trace == 1, errors: trace == 2, only: only.clone(), raw: false, escape: 0, typed: [],
         calls: 0, faults: 0, boot_time: 0,
     }
@@ -1989,6 +2006,7 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: 
         // Round robin: the next thread that can run, or whose wait just ended.
         let now = Hw.info(12)
         ring_alarms(mut p, now)
+        if p.disk.changes != p.keep.saved { let _ = keep_sync(mut p.keep, p.disk, mut con, false) }
         let count = p.threads.len()
         let i = NONE
         for k in 0..count {
@@ -2106,9 +2124,12 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: 
     p.fds = []
     p.vmas = []
     reap_gone(mut p)
+    // What the program left is saved before the prompt comes back (and before the files are handed back).
+    let _ = keep_sync(mut p.keep, p.disk, mut con, true)
     disk = std.mem.replace(mut p.disk, empty_disk())
     net_reset(mut p.net)
     net = std.mem.replace(mut p.net, empty_net())
+    keep = std.mem.replace(mut p.keep, empty_keep())
     for t in p.threads { if t.ctx != 0 { Hw.free(t.ctx, 1) } }
     if p.threads.is_empty() { Hw.free(p.ctx, 1) }
     p.code

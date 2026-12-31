@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots BloodOS in QEMU three ways (BIOS, UEFI, with a disk of Linux programs), types at the shell, checks the answers."""
-import subprocess, sys, time, os, socket, tempfile
+import re, subprocess, sys, time, os, socket, tempfile
 PROMPT = b"blood> \x1b[0m"
 # A sign-in code the length of a real one, pasted with the markers a terminal wraps a paste in.
 PASTE = b"abcDEF0123456789-_" * 12
@@ -8,6 +8,7 @@ PASTE = b"abcDEF0123456789-_" * 12
 ACCEL = ["-accel", "kvm", "-cpu", "host"] if os.environ.get("ACCEL") == "kvm" else ["-cpu", "max"]
 
 def boot(name, args, mem, steps, shots=None, keyboard=False):
+    if os.environ.get("ONLY", name) != name: return True    # ONLY=LINUX ./test.py runs one part (KEEP always runs)
     print(name)
     d = tempfile.mkdtemp(); s = d + "/ser"; m = d + "/mon"
     p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-m", mem, "-display", "none", "-no-reboot",
@@ -32,7 +33,11 @@ def boot(name, args, mem, steps, shots=None, keyboard=False):
     for line, want, *more in steps:
         if not ok: break
         time.sleep(.2)
-        for ch in line.encode() + b"\r": c.sendall(bytes([ch])); time.sleep(.003)
+        for i, ch in enumerate(line.encode() + b"\r"):
+            c.sendall(bytes([ch])); time.sleep(.003)
+            if i % 200 == 199:    # a long line: keep reading its echo, or the echo backs up and the typing with it
+                try: buf += c.recv(65536)
+                except socket.timeout: pass
         if more and isinstance(more[0], bytes):    # wait for it to be ready, then send these bytes in one burst, as a paste does
             ok = wait(more[1], 60); time.sleep(.3); c.sendall(more[0]); ok = ok and wait(want, 30) and wait(PROMPT, 30)
             print("  ", "ok  " if ok else "FAIL", line, "(pasted burst)"); continue
@@ -57,11 +62,11 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2"):
+for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps"):
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
             specs.append(f"/bin/{prog}=build/t/{prog}"); break
-if len(specs) == 11:
+if len(specs) == 12:
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
@@ -76,7 +81,7 @@ if len(specs) == 11:
                   ("trap", b"clotted, and restarted"), ("df", b"disk: 0 KiB used of"), ("files make", b"files: made"), ("files check", b"files: persisted and removed"),
                   ("rawkeys", b"rawkeys: %d bytes: ^[[200~%s#state^[[201~^[[A" % (len(PASTE) + 21, PASTE), b"\x1b[200~" + PASTE + b"#state\x1b[201~\x1b[A\r", b"rawkeys: ready"),
                   ("rawkeys", b"stopped: Ctrl-C three times", b"\x03\x03\x03", b"rawkeys: ready"),
-                  ("flood", b"yyyy", 1.5), ("sleep-forever", b"not a command"), ("selftest", b"SELFTEST PASS"), ("mem", b"heap: ")])
+                  ("echo " + "y" * 4100, b"Nothing was run"), ("flood", b"yyyy", 1.5), ("sleep-forever", b"not a command"), ("selftest", b"SELFTEST PASS"), ("mem", b"heap: ")])
     # Network: a web server on this machine, reached from BloodOS through QEMU's user network as 10.0.2.2.
     import http.server, threading, functools
     os.makedirs("build/www", exist_ok=True); big = os.urandom(3000000); want = 0
@@ -109,6 +114,85 @@ if len(specs) == 11:
     subprocess.run(["./mkimage.py", "build/test-net.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("NET", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-net.img", "-nic", "user,model=virtio-net-pci"], "512", steps)
     if dns is None: print("   skipped: name lookup (needs root, to answer DNS on port 53)")
+    # The keep drive: files survive restarts, traps and power cuts (QEMU killed outright), and a damaged,
+    # foreign, shrunken or full drive is refused or worked around, never a reason to trap.
+    import random
+    print("KEEP"); kimg = "build/t/keep.img"; kept_ok = True
+    def keep_run(cmds, cut=None, img=kimg, secs=120):
+        d = tempfile.mkdtemp(); s = d + "/ser"
+        p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-m", "512", "-display", "none", "-no-reboot", "-serial", f"unix:{s},server=on,wait=off",
+                              "-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img",
+                              "-drive", f"file={img},if=none,format=raw,id=keep", "-device", "virtio-blk-pci,drive=keep"], stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            try: c = socket.socket(socket.AF_UNIX); c.connect(s); break
+            except OSError: time.sleep(.1)
+        c.settimeout(.2); log = b""
+        def until(want, t):
+            nonlocal log; end = time.time() + t; n = len(log)
+            while time.time() < end:
+                try: log += c.recv(65536)
+                except socket.timeout: pass
+                if want in log[n:]: return True
+            return False
+        alive = until(PROMPT, secs)
+        for line in cmds:
+            if not alive: break
+            for ch in line.encode() + b"\r": c.sendall(bytes([ch])); time.sleep(.003)
+            alive = until(PROMPT, secs)
+        if alive and cut:   # start writing for ever, and pull the plug at some moment after a known save
+            for ch in b"keeps loop %d\r" % cut[0]: c.sendall(bytes([ch])); time.sleep(.003)
+            alive = until(b"keeps: synced %d" % (cut[0] + 1), secs); time.sleep(cut[1]); until(b"\x00never", .05)
+        p.kill(); p.wait()
+        return log if alive else log + b"\nDID NOT ANSWER"
+    def step(name, good):
+        global kept_ok
+        print("  ", "ok  " if good else "FAIL", name); kept_ok = kept_ok and good
+        if not good: print("     last output:", out[-700:].decode("latin1"))
+    def blank(mb):
+        if os.path.exists(kimg): os.remove(kimg)
+        with open(kimg, "wb") as f: f.truncate(mb << 20)
+    def version(log):
+        m = re.findall(rb"keeps: whole, 12 files, version (\d+)", log); return int(m[-1]) if m else -1
+    blank(64)
+    out = keep_run(["keep", "keeps write 1", "keeps check", "write note.txt kept words"])
+    step("a blank drive is taken into use", b"nothing saved yet" in out and b"keeps: wrote 1" in out and version(out) == 1)
+    out = keep_run(["keeps check", "cat note.txt", "trap", "keeps check", "cat note.txt", "keep"])
+    step("files are there after a restart, with their modes", out.count(b"keeps: whole, 12 files, version 1") == 2 and b"DAMAGED" not in out)
+    step("files are there after a kernel trap", out.count(b"kept words") >= 2 and b"clotted, and restarted" in out)
+    cuts = 0; at = 1
+    for i in range(int(os.environ.get("CUTS", "6"))):
+        out = keep_run([], cut=(at, random.random() * 1.5))
+        synced = [int(x) for x in re.findall(rb"keeps: synced (\d+)", out)]
+        back = keep_run(["keeps check"]); v = version(back)
+        if synced and v >= max(synced) and b"DAMAGED" not in back and b"DID NOT ANSWER" not in back: cuts += 1; at = v
+        else: print("     cut", i, "synced", synced[-3:], "found", v, back[-300:]); break
+    step("power cut while writing, %d times: boots, files whole, nothing synced is lost" % cuts, cuts == int(os.environ.get("CUTS", "6")))
+    # Damage: flip bytes all through the newest copy; the one before it must be used.
+    size = os.path.getsize(kimg); before = version(keep_run(["keeps write 50", "keeps write 51", "keeps check"]))
+    head = open(kimg, "rb").read(4096 + size // 2 + 4096); slot = int.from_bytes(head[16:24], "little") * 512
+    seqs = [int.from_bytes(head[4096 + w * slot + 8:4096 + w * slot + 16], "little") for w in (0, 1)]; newest = seqs.index(max(seqs))
+    with open(kimg, "r+b") as f:
+        for _ in range(200): f.seek(4096 + newest * slot + 4096 + random.randrange(0, 400000)); f.write(os.urandom(3))
+    out = keep_run(["keep", "keeps check"])
+    step("a damaged save is passed over for the one before", b"the one before it" in out and 0 < version(out) <= before and b"DAMAGED" not in out and b"trap:" not in out)
+    with open(kimg, "r+b") as f: f.seek(4096 + (1 - newest) * slot + 4096 + 100); f.write(os.urandom(64))
+    out = keep_run(["keep", "keeps check", "write x.txt y", "keep"])
+    step("both saves damaged: said so, nothing written, no trap", out.count(b"NOT SAVING: both saves") >= 2 and b"keeps: no files" in out and b"trap:" not in out)
+    out = keep_run(["keep format", "keeps write 5", "keep"]); out2 = keep_run(["keeps check"])
+    step("keep format wipes it and it works again", b"keep: wiped" in out and version(out2) == 5)
+    with open(kimg, "r+b") as f: f.truncate(size // 2)
+    out = keep_run(["keep", "keeps check", "write x.txt y"])
+    step("a drive that shrank is refused", b"smaller than when it was set up" in out and b"trap:" not in out and b"DID NOT" not in out)
+    with open(kimg, "wb") as f: f.write(os.urandom(8 << 20))
+    out = keep_run(["keep", "write x.txt y", "keep"])
+    step("a drive full of noise is refused, and not written to", out.count(b"not a BloodOS keep drive") >= 2 and b"trap:" not in out and open(kimg, "rb").read(512) != bytes(512))
+    blank(2)
+    out = keep_run(["keeps fill 3", "keep", "keeps write 2", "keeps check"]); out2 = keep_run(["keeps check"])
+    step("a full drive says ENOSPC at fsync, and takes files again once they fit", b"fsync says -1 (errno 28)" in out and b"trap:" not in out and version(out2) == 2)
+    with open(kimg, "wb") as f: f.truncate(20000)
+    out = keep_run(["keep", "write x.txt y"])
+    step("a tiny drive is refused", b"too small" in out and b"trap:" not in out and b"DID NOT" not in out)
+    os.remove(kimg); good &= kept_ok
 else:
     print("LINUX\n   skipped: no C compiler")
 if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(1 << 16):

@@ -1,6 +1,7 @@
 /// Files, all in memory. What came on the boot image stays where the bootloader put it and is never changed:
 /// the first write to such a file copies it. Written data lives in pages of its own, up to a fixed share of
-/// memory. Files outlive the program that wrote them, and are gone after a reboot or a kernel trap.
+/// memory. Files outlive the program that wrote them. With a keep drive (keep.blood) they are saved to it
+/// and come back after a reboot or a kernel trap; without one they are gone then.
 namespace bloodos
 
 const EEXIST: u64 = 17
@@ -19,9 +20,10 @@ const MAX_SIZE: u64 = 0x10000000000
 struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, ram: bool, made: bool, gone: bool, mtime: u64 }
 
 /// `used` is every byte charged against `limit`: each written file's pages, plus one page per created node.
-struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64 }
+/// `changes` counts everything that alters what a save would hold; the keep drive saves when it has moved.
+struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64 }
 
-fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0 } }
+fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0 } }
 
 fn is_dir(d: Disk, n: u64) -> bool { d.nodes[n].mode & 0xF000 == 0x4000 }
 
@@ -66,6 +68,7 @@ fn disk_create(mut d: Disk, path: str, mode: u64, link: str) -> u64 needs { Hw }
         d.nodes[n] = move node
     }
     d.index.insert(path.clone(), n)
+    d.changes += 1
     d.made += 1
     d.used += PAGE
     n
@@ -96,6 +99,7 @@ fn disk_reserve(mut d: Disk, n: u64, need: u64) -> u64 needs { Hw, std.Unsafe } 
 
 fn disk_resize(mut d: Disk, n: u64, size: u64) -> u64 needs { Hw, std.Unsafe } {
     if size > MAX_SIZE { return fault_code(EFBIG) }
+    d.changes += 1
     let old = d.nodes[n].size
     if size < old && d.nodes[n].ram {
         if size == 0 {
@@ -129,6 +133,7 @@ fn disk_write(mut d: Disk, n: u64, pos: u64, from: u64, len: u64) -> u64 needs {
     if len == 0 { return 0 }
     if pos > MAX_SIZE || len > MAX_SIZE { return fault_code(EFBIG) }
     let end = pos + len
+    d.changes += 1
     let size = d.nodes[n].size
     let r = disk_reserve(mut d, n, if end > size { end } else { size })
     if r != 0 { return r }
@@ -151,6 +156,7 @@ fn disk_put(mut d: Disk, n: u64, text: str) -> u64 needs { Hw, std.Unsafe } {
 /// Takes a name out of the tree. Its bytes stay until nothing has it open or mapped; then `disk_reap`.
 fn disk_drop(mut d: Disk, n: u64) {
     let _ = d.index.remove(d.nodes[n].path.clone())
+    d.changes += 1
     d.nodes[n].path = ""
     d.nodes[n].gone = true
     d.gone += 1
@@ -181,6 +187,7 @@ fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 {
     victim = NONE
     let .Some(n) = d.index.lookup(old) else { return fault_code(ENOENT) }
     if old == new { return 0 }
+    d.changes += 1
     if old == "/" || new.starts_with("$old/") { return fault_code(EINVAL) }
     if new.len() > MAX_PATH { return fault_code(ENAMETOOLONG) }
     let .Some(up) = d.index.lookup(parent_of(new)) else { return fault_code(ENOENT) }

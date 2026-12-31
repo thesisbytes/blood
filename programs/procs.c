@@ -180,7 +180,7 @@ int main(int argc, char **argv) {
     // alarm and a repeating timer.
     sa.sa_handler = on_chld; sigaction(SIGALRM, &sa, 0); chld = 0; alarm(1);
     int early = alarm(1); pause();
-    struct itimerval tick = {{0, 20000}, {0, 20000}}, off = {{0, 0}, {0, 0}}; setitimer(ITIMER_REAL, &tick, 0);
+    struct itimerval tick = {{0, 20000}, {0, 20000}}, off = {{0, 0}, {0, 0}}; setitimer(ITIMER_REAL, &tick, &tick);   // new and old in the same place
     while (chld < 4) pause();
     setitimer(ITIMER_REAL, &off, 0);
     check("alarm and a repeating timer", early == 1 && chld >= 4);

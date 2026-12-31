@@ -1,0 +1,479 @@
+/// A disk that keeps files: a second drive (virtio-blk), separate from the boot image.
+///
+/// It holds two whole copies of every file written since boot image time, side by side. A save writes all
+/// files into the copy that is not in use, asks the drive to make it durable, and only then writes that
+/// copy's one-sector header, which carries a checksum of everything in it. So a power cut at any moment
+/// leaves at least one copy whole: after it, every file is as it was at the last finished save, or the one
+/// before. Nothing is ever changed in place.
+///
+/// Kept: every file, folder and link made or changed since boot, except under /tmp. Not kept: deleting or
+/// changing the mode of a file that came on the boot image.
+namespace bloodos
+
+const EIO: u64 = 5
+const KEEP_MAGIC: u64 = 0x3150454B444F4C42      // "BLODKEP1"
+const SNAP_MAGIC: u64 = 0x31504E53444F4C42      // "BLODSNP1"
+/// Sectors before the first copy: the superblock and room to grow.
+const KEEP_HEAD: u64 = 8
+/// Bytes moved per request.
+const KEEP_CHUNK: u64 = 262144
+
+/// `active`: which copy (0 or 1) holds the newest good save, NONE if neither. `why`: empty when saving is
+/// possible, else the reason it is not. `saved`: the file system's change count at the last save.
+struct Keep {
+    on: bool
+    io: u64
+    ring: u64
+    size: u64
+    seen: u64
+    req: u64
+    buf: u64
+    flush: bool
+    sectors: u64
+    slot: u64
+    active: u64
+    seq: u64
+    why: str
+    note: str
+    saved: u64
+    last: u64
+    took: u64
+    files: u64
+    bytes: u64
+    told: bool
+}
+
+fn empty_keep() -> Keep {
+    Keep { on: false, io: 0, ring: 0, size: 0, seen: 0, req: 0, buf: 0, flush: false, sectors: 0, slot: 0, active: NONE, seq: 0,
+           why: "", note: "", saved: 0, last: 0, took: 0, files: 0, bytes: 0, told: false }
+}
+
+// ---- The drive: legacy virtio-blk over PCI port I/O, polled ----
+
+/// Finds the drive on PCI bus 0 and resets it. Returns its I/O port base, or 0 if there is none.
+fn keep_find() -> u64 needs { Hw } {
+    for dev in 0..32 {
+        if pci_read(dev, 0) != 0x10011AF4 { continue }
+        let bar = pci_read(dev, 0x10)
+        if bar & 1 == 0 { continue }
+        let command = pci_read(dev, 4)
+        Hw.outl(0xCF8, (0x80000000 | (dev << 11) | 4).to_u32())
+        Hw.outw(0xCFC, ((command & 0xFFFF) | 0x405).to_u16())
+        let io = bar & 0xFFFC
+        Hw.outb(io.to_u16() + 0x12, 0)
+        return io
+    }
+    0
+}
+
+/// One request: `kind` 0 reads, 1 writes, 4 makes earlier writes durable. `at` is kernel memory, `len` whole
+/// sectors. False if the drive refuses, fails, or does not answer.
+fn keep_io(mut k: Keep, kind: u64, sector: u64, at: u64, len: u64) -> bool needs { Hw, std.Unsafe } {
+    if !k.on { return false }
+    if kind != 4 && (len == 0 || len % 512 != 0 || sector > k.sectors || len / 512 > k.sectors - sector) { return false }
+    poke32(k.req, kind.to_u32())
+    poke32(k.req + 4, 0)
+    poke64(k.req + 8, sector)
+    poke8(k.req + 16, 0xFF)
+    let last: u64 = if kind == 4 { 1 } else { 2 }
+    poke64(k.ring, k.req - KBASE)
+    poke32(k.ring + 8, 16)
+    poke16(k.ring + 12, 1)
+    poke16(k.ring + 14, 1)
+    if kind != 4 {
+        poke64(k.ring + 16, at - KBASE)
+        poke32(k.ring + 24, len.to_u32())
+        poke16(k.ring + 28, if kind == 0 { 3 } else { 1 })
+        poke16(k.ring + 30, 2)
+    }
+    poke64(k.ring + last * 16, k.req + 16 - KBASE)
+    poke32(k.ring + last * 16 + 8, 1)
+    poke16(k.ring + last * 16 + 12, 2)
+    poke16(k.ring + last * 16 + 14, 0)
+    let avail = k.ring + k.size * 16
+    let idx = peek16(avail + 2)
+    poke16(avail + 4 + (idx % k.size) * 2, 0)
+    poke16(avail + 2, ((idx + 1) & 0xFFFF).to_u16())
+    Hw.outw(k.io.to_u16() + 0x10, 0)
+    let used = used_ring(k.ring, k.size)
+    let start = Hw.info(12)
+    let spins = 0u64
+    while peek16(used + 2) == k.seen {
+        spins += 1
+        if spins % 4096 == 0 && Hw.info(12) > start + 30000 {
+            // A drive that stops answering is not used again: its request may still be in flight.
+            k.on = false
+            k.why = "the drive stopped answering"
+            return false
+        }
+    }
+    k.seen = (k.seen + 1) & 0xFFFF
+    peek8(k.req + 16) == 0
+}
+
+fn keep_rw(mut k: Keep, kind: u64, sector: u64, at: u64, len: u64) -> bool needs { Hw, std.Unsafe } {
+    let done = 0u64
+    while done < len {
+        let n = least(len - done, KEEP_CHUNK)
+        if !keep_io(mut k, kind, sector + done / 512, at + done, n) { return false }
+        done += n
+    }
+    true
+}
+
+fn keep_flush(mut k: Keep) -> bool needs { Hw, std.Unsafe } {
+    if !k.flush { return true }
+    keep_io(mut k, 4, 0, 0, 0)
+}
+
+fn copy_start(k: Keep, which: u64) -> u64 { KEEP_HEAD + which * k.slot }
+
+fn all_zero(at: u64, len: u64) -> bool needs { std.Unsafe } {
+    for i in 0..len / 8 { if peek64(at + i * 8) != 0 { return false } }
+    true
+}
+
+/// Starts the drive and works out what is on it. Nothing is written here.
+fn keep_start(io: u64) -> Keep needs { Hw, std.Unsafe } {
+    let k = empty_keep()
+    if io == 0 { return k }
+    let port = io.to_u16()
+    Hw.outb(port + 0x12, 3)
+    let offered = Hw.inl(port).to_u64()
+    k.flush = offered & 0x200 != 0
+    Hw.outl(port + 4, (offered & 0x200).to_u32())
+    k.io = io
+    k.ring = net_queue(io, 0, mut k.size)
+    k.req = Hw.file_pages(1)
+    k.buf = Hw.file_pages(KEEP_CHUNK / PAGE)
+    if k.ring == 0 || k.req == 0 || k.buf == 0 || k.size < 4 { return k }
+    poke16(k.ring + k.size * 16, 1)
+    Hw.outb(port + 0x12, 7)
+    k.sectors = Hw.inl(port + 0x14).to_u64() | (Hw.inl(port + 0x18).to_u64() << 32)
+    k.on = true
+    if k.sectors < KEEP_HEAD + 64 {
+        k.why = "the drive is too small"
+        return k
+    }
+    if !keep_rw(mut k, 0, 0, k.buf, 512) {
+        k.why = "the drive cannot be read"
+        return k
+    }
+    if all_zero(k.buf, 512) {
+        // Never used. It is set up by the first save, if the rest of it is blank too.
+        k.slot = (k.sectors - KEEP_HEAD) / 16 * 8
+        for which in 0..2 {
+            if !keep_rw(mut k, 0, copy_start(k, which), k.buf, 512) || !all_zero(k.buf, 512) {
+                k.why = "this is not a BloodOS keep drive (keep format wipes it)"
+                return k
+            }
+        }
+        k.note = "new"
+        return k
+    }
+    if peek64(k.buf) != KEEP_MAGIC || Hw.sum(k.buf, 24, 0) != peek64(k.buf + 24) {
+        k.why = "this is not a BloodOS keep drive (keep format wipes it)"
+        return k
+    }
+    let was = peek64(k.buf + 8)
+    k.slot = peek64(k.buf + 16)
+    if was > k.sectors || was < KEEP_HEAD + 64 || k.slot < 32 || k.slot > (was - KEEP_HEAD) / 2 {
+        k.slot = 0
+        k.why = "the drive is smaller than when it was set up"
+        return k
+    }
+    k
+}
+
+/// Writes the superblock of a drive that has none.
+fn keep_setup(mut k: Keep) -> bool needs { Hw, std.Unsafe } {
+    Hw.zero(k.buf, 512)
+    poke64(k.buf, KEEP_MAGIC)
+    poke64(k.buf + 8, k.sectors)
+    poke64(k.buf + 16, k.slot)
+    poke64(k.buf + 24, Hw.sum(k.buf, 24, 0))
+    keep_rw(mut k, 1, 0, k.buf, 512) && keep_flush(mut k)
+}
+
+/// Wipes the drive's headers and sets it up empty. Whatever was on it is gone.
+fn keep_format(mut k: Keep, d: Disk) -> bool needs { Hw, std.Unsafe } {
+    if !k.on || k.sectors < KEEP_HEAD + 64 { return false }
+    k.slot = (k.sectors - KEEP_HEAD) / 16 * 8
+    Hw.zero(k.buf, 512)
+    for which in 0..2 { if !keep_rw(mut k, 1, copy_start(k, which), k.buf, 512) { return false } }
+    if !keep_setup(mut k) { return false }
+    k.active = NONE
+    k.seq = 0
+    k.why = ""
+    k.note = ""
+    k.files = 0
+    k.bytes = 0
+    // Whatever is in memory now is saved next.
+    k.saved = d.changes + 1
+    true
+}
+
+// ---- What gets kept ----
+
+fn kept(d: Disk, n: u64) -> bool {
+    let node = d.nodes[n]
+    if node.gone || node.path.is_empty() || node.path == "/" { return false }
+    if node.path == "/tmp" || node.path.starts_with("/tmp/") { return false }
+    node.made || (node.ram && !is_dir(d, n))
+}
+
+fn depth_of(path: str) -> u64 {
+    let n = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { n += 1 } }
+    n
+}
+
+/// Checksum of a file's bytes as they are stored: whole pages, zero past the end.
+fn data_sum(d: Disk, n: u64) -> u64 needs { Hw } {
+    if d.nodes[n].size == 0 { return 0 }
+    Hw.sum(d.nodes[n].data, page_up(d.nodes[n].size), 0)
+}
+
+/// Saves every kept file to the copy not in use. Returns 0, or ENOSPC, EIO or ENOMEM; then nothing changed
+/// on the drive that matters: the last good save is still the one found at boot.
+fn keep_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
+    if !k.on || !k.why.is_empty() { return fault_code(EIO) }
+    let began = Hw.info(12)
+    // Parents before children, so loading can make each folder before what is in it.
+    let order: Vec<u64> = []
+    let deepest = 0u64
+    let depths: Vec<u64> = []
+    let picked: Vec<u64> = []
+    for n in 0..d.nodes.len() {
+        if !kept(d, n) { continue }
+        let dp = depth_of(d.nodes[n].path)
+        if dp > deepest { deepest = dp }
+        picked.push(n)
+        depths.push(dp)
+    }
+    for dp in 1..deepest + 1 { for i in 0..picked.len() { if depths[i] == dp { order.push(picked[i]) } } }
+    let meta_len = 0u64
+    let data_len = 0u64
+    for n in order {
+        meta_len += 36 + d.nodes[n].path.len() + d.nodes[n].link.len()
+        if d.nodes[n].mode & 0xF000 == 0x8000 { data_len += page_up(d.nodes[n].size) }
+    }
+    let meta_room = page_up(meta_len + 8)
+    let total = PAGE + meta_room + data_len
+    if total / 512 > k.slot {
+        return fault_code(ENOSPC)
+    }
+    let meta = Hw.file_pages(meta_room / PAGE)
+    if meta == 0 { return fault_code(ENOMEM) }
+    Hw.zero(meta, meta_room)
+    let at = meta
+    for n in order {
+        let node = d.nodes[n]
+        let file = node.mode & 0xF000 == 0x8000
+        poke64(at, node.mode)
+        poke64(at + 8, if file { node.size } else { 0 })
+        poke64(at + 16, node.mtime)
+        poke64(at + 24, if file { data_sum(d, n) } else { 0 })
+        poke16(at + 32, node.path.len().to_u16())
+        poke16(at + 34, node.link.len().to_u16())
+        at += 36
+        for i in 0..node.path.len() { poke8(at + i, node.path.byte(i)) }
+        at += node.path.len()
+        for i in 0..node.link.len() { poke8(at + i, node.link.byte(i)) }
+        at += node.link.len()
+    }
+    if k.note == "new" {
+        if !keep_setup(mut k) {
+            Hw.free(meta, meta_room / PAGE)
+            return fault_code(EIO)
+        }
+        k.note = ""
+    }
+    let which: u64 = if k.active == 0 { 1 } else { 0 }
+    let base = copy_start(k, which)
+    // The old header of this copy describes data about to be overwritten: wipe it first, so a half-written
+    // copy can never pass for a whole one.
+    Hw.zero(k.buf, 512)
+    let ok = keep_rw(mut k, 1, base, k.buf, 512) && keep_rw(mut k, 1, base + 8, meta, meta_room)
+    let sector = base + 8 + meta_room / 512
+    for n in order {
+        if !ok { break }
+        if d.nodes[n].mode & 0xF000 != 0x8000 || d.nodes[n].size == 0 { continue }
+        let len = page_up(d.nodes[n].size)
+        ok = keep_rw(mut k, 1, sector, d.nodes[n].data, len)
+        sector += len / 512
+    }
+    ok = ok && keep_flush(mut k)
+    if ok {
+        Hw.zero(k.buf, 512)
+        poke64(k.buf, SNAP_MAGIC)
+        poke64(k.buf + 8, k.seq + 1)
+        poke64(k.buf + 16, meta_len)
+        poke64(k.buf + 24, order.len())
+        poke64(k.buf + 32, data_len)
+        poke64(k.buf + 40, Hw.sum(meta, meta_room, 0))
+        poke64(k.buf + 48, Hw.sum(k.buf, 48, 0))
+        ok = keep_rw(mut k, 1, base, k.buf, 512) && keep_flush(mut k)
+    }
+    Hw.free(meta, meta_room / PAGE)
+    if !ok { return fault_code(EIO) }
+    k.active = which
+    k.seq += 1
+    k.files = order.len()
+    k.bytes = data_len
+    k.saved = d.changes
+    k.last = Hw.info(12)
+    k.took = k.last - began
+    0
+}
+
+/// Reads the header of one copy. Returns its sequence number, or 0 if it holds no save.
+fn copy_seq(mut k: Keep, which: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !keep_rw(mut k, 0, copy_start(k, which), k.buf, 512) { return 0 }
+    if peek64(k.buf) != SNAP_MAGIC || Hw.sum(k.buf, 48, 0) != peek64(k.buf + 48) { return 0 }
+    peek64(k.buf + 8)
+}
+
+/// Reads one copy. With `into` false it only checks every checksum; with true it puts the files in memory.
+/// Returns 0 if the copy is damaged, 1 if all is well, 2 if some files did not fit in memory.
+fn copy_read(mut k: Keep, mut d: Disk, which: u64, into: bool) -> u64 needs { Hw, std.Unsafe } {
+    if copy_seq(mut k, which) == 0 { return 0 }
+    let base = copy_start(k, which)
+    let meta_len = peek64(k.buf + 16)
+    let count = peek64(k.buf + 24)
+    let data_len = peek64(k.buf + 32)
+    let meta_sum = peek64(k.buf + 40)
+    let slot_bytes = k.slot * 512
+    if meta_len > slot_bytes || data_len > slot_bytes || count > meta_len / 36 + 1 { return 0 }
+    let meta_room = page_up(meta_len + 8)
+    if PAGE + meta_room + data_len > slot_bytes { return 0 }
+    let meta = Hw.file_pages(meta_room / PAGE)
+    if meta == 0 { return 0 }
+    let result = 1u64
+    if !keep_rw(mut k, 0, base + 8, meta, meta_room) || Hw.sum(meta, meta_room, 0) != meta_sum { result = 0 }
+    let at = meta
+    let sector = base + 8 + meta_room / 512
+    let seen = 0u64
+    for _ in 0..count {
+        if result == 0 { break }
+        if at + 36 > meta + meta_len {
+            result = 0
+            break
+        }
+        let mode = peek64(at)
+        let size = peek64(at + 8)
+        let mtime = peek64(at + 16)
+        let sum = peek64(at + 24)
+        let path_len = peek16(at + 32)
+        let link_len = peek16(at + 34)
+        let len = page_up(size)
+        if at + 36 + path_len + link_len > meta + meta_len || size > data_len || seen + len > data_len || path_len == 0 || path_len > MAX_PATH || link_len > MAX_PATH {
+            result = 0
+            break
+        }
+        let path = text_at(at + 36, path_len)
+        let link = text_at(at + 36 + path_len, link_len)
+        at += 36 + path_len + link_len
+        let kind = mode & 0xF000
+        if !into {
+            // Check the bytes, a chunk at a time.
+            let h = 0u64
+            let done = 0u64
+            while done < len && result != 0 {
+                let n = least(len - done, KEEP_CHUNK)
+                if !keep_rw(mut k, 0, sector + done / 512, k.buf, n) { result = 0 }
+                h = Hw.sum(k.buf, n, h)
+                done += n
+            }
+            if size > 0 && h != sum { result = 0 }
+        } else if !path.starts_with("/") || path.contains("//") {
+            // Not a path this kernel would have written; leave it out.
+        } else if kind == 0x4000 {
+            if !d.index.contains(path) && disk_create(mut d, path, mode, "") >> 63 == 1 { result = 2 }
+        } else if kind == 0xA000 {
+            if !d.index.contains(path) && disk_create(mut d, path, mode, link) >> 63 == 1 { result = 2 }
+        } else if kind == 0x8000 {
+            let n = d.index.lookup(path) ?? NONE
+            if n == NONE { n = disk_create(mut d, path, mode, "") }
+            if n >> 63 == 1 || is_dir(d, n) || disk_resize(mut d, n, 0) != 0 || disk_resize(mut d, n, size) != 0 {
+                result = 2
+            } else {
+                if size > 0 && !keep_rw(mut k, 0, sector, d.nodes[n].data, len) {
+                    result = 0
+                    break
+                }
+                if size > 0 && size < len { Hw.zero(d.nodes[n].data + size, len - size) }
+                d.nodes[n].mode = mode
+                d.nodes[n].mtime = mtime
+            }
+        }
+        sector += len / 512
+        seen += len
+        if into {
+            k.files += 1
+            k.bytes += len
+        }
+    }
+    Hw.free(meta, meta_room / PAGE)
+    result
+}
+
+/// Brings back the newest whole save. A damaged copy is passed over for the other one.
+fn keep_load(mut k: Keep, mut d: Disk) needs { Hw, std.Unsafe } {
+    if !k.on || !k.why.is_empty() || k.note == "new" { return }
+    let seqs: Vec<u64> = [copy_seq(mut k, 0), copy_seq(mut k, 1)]
+    let first: u64 = if seqs[1] > seqs[0] { 1 } else { 0 }
+    let damaged = 0u64
+    for turn in 0..2 {
+        let which = if turn == 0 { first } else { 1 - first }
+        if seqs[which] == 0 {
+            // Not a save. Blank is fine; anything else was one once.
+            if keep_rw(mut k, 0, copy_start(k, which), k.buf, 512) && !all_zero(k.buf, 512) { damaged += 1 }
+            continue
+        }
+        if copy_read(mut k, mut d, which, false) != 1 {
+            damaged += 1
+            continue
+        }
+        k.files = 0
+        k.bytes = 0
+        let got = copy_read(mut k, mut d, which, true)
+        k.active = which
+        k.seq = if seqs[0] > seqs[1] { seqs[0] } else { seqs[1] }
+        if got != 1 { k.why = "not every kept file fits in memory; nothing will be saved, so nothing is lost" }
+        if damaged > 0 { k.note = "the newest save was damaged; this is the one before it" }
+        k.saved = d.changes
+        return
+    }
+    if damaged == 2 { k.why = "both saves on it are damaged (keep format wipes it)" }
+    else if damaged == 1 { k.note = "its only save was damaged and is ignored" }
+    k.saved = d.changes
+}
+
+/// Saves if anything changed. `must`: someone asked (fsync); otherwise it waits its turn, so that a program
+/// writing all the time spends about a tenth of its time saving. Returns 0 or an error code.
+fn keep_sync(mut k: Keep, d: Disk, mut con: Con, must: bool) -> u64 needs { Hw, std.Unsafe } {
+    if !k.on || !k.why.is_empty() || d.changes == k.saved { return 0 }
+    if !must && Hw.info(12) < k.last + 1000 + k.took * 10 { return 0 }
+    let r = keep_save(mut k, d)
+    if r == 0 {
+        k.told = false
+        return 0
+    }
+    // Try again later, not at once.
+    k.last = Hw.info(12)
+    if !k.told {
+        k.told = true
+        let why = if r == fault_code(ENOSPC) { "the kept files no longer fit on the drive" } else if r == fault_code(ENOMEM) { "out of memory" } else { "the drive failed" }
+        paint(mut con, RED, "\n[keep] not saved: $why\n")
+    }
+    r
+}
+
+fn keep_text(k: Keep) -> str {
+    if !k.on && k.why.is_empty() { return "keep: no drive. Files are gone when the machine restarts.\n" }
+    let room = k.slot * 512 / 1048576
+    let state = if !k.why.is_empty() { "NOT SAVING: ${k.why}" } else if k.seq == 0 { "nothing saved yet" } else { "save ${k.seq}: ${k.files} files, ${k.bytes / 1024} KiB" }
+    let extra = if k.note.is_empty() || k.note == "new" { "" } else { " (${k.note})" }
+    "keep: ${k.sectors / 2048} MiB drive, room for $room MiB of files. $state$extra\n"
+}

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# BloodOS in this terminal. Ctrl-A then X powers it off. It gets no disk but its own disk.img.
+# BloodOS in this terminal. Ctrl-A then X powers it off. It gets its own disk.img of programs, and a keep
+# drive for the files it writes: keep.img next to it, made here if missing (blank, readable only by you) and
+# never overwritten. BLOODOS_KEEP=/path picks another file, BLOODOS_KEEP=none starts without one.
+# The keep drive can hold a sign-in: do not share it or put it in a repository.
 # It gets outbound network access through QEMU's user network: it can reach the internet and this
 # machine's network, and nothing can connect in to it. BLOODOS_NET=none starts it with no network.
 # BLOODOS_ACCEL=tcg forces plain emulation if hardware acceleration misbehaves.
@@ -12,7 +15,14 @@ while :; do
   M=(-m 256); [ -f "$D/disk.img" ] && M=(-m 2G -initrd "$D/disk.img")
   echo "Booting $K   (Ctrl-A then X powers off)"
   N=(-nic user,model=virtio-net-pci); [ "${BLOODOS_NET:-}" = none ] && N=(-nic none)
-  qemu-system-x86_64 "${A[@]}" "${M[@]}" "${N[@]}" -kernel "$K" -display none -serial mon:stdio
+  P=${BLOODOS_KEEP:-$D/keep.img}; S=()
+  if [ "$P" != none ]; then
+    # Made only if nothing is there: set -C refuses to write over a file that appeared meanwhile.
+    if [ ! -e "$P" ]; then (umask 077; set -C; : > "$P") 2>/dev/null && truncate -s "${BLOODOS_KEEP_SIZE:-640M}" "$P"; fi
+    if [ -f "$P" ] && [ -w "$P" ]; then S=(-drive "file=$P,if=none,format=raw,id=keep" -device virtio-blk-pci,drive=keep)
+    else echo "No keep drive: cannot use $P. Files will not survive a restart."; fi
+  fi
+  qemu-system-x86_64 "${A[@]}" "${M[@]}" "${N[@]}" "${S[@]}" -kernel "$K" -display none -serial mon:stdio
   # A full-screen program may have left the terminal reporting focus, mouse and pastes. Turn that off,
   # and throw away whatever the terminal already sent, so it is not read as the answer below.
   stty sane 2>/dev/null

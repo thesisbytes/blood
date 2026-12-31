@@ -23,6 +23,7 @@ extern service Hw {
     fn random() -> u64 = "hw_random"
     fn file_pages(n: u64) -> u64 = "hw_file_pages"
     fn reset_files() = "hw_reset_files"
+    fn sum(at: u64, n: u64, seed: u64) -> u64 = "hw_sum"
 }
 
 const RED: u64 = 0x0C
@@ -284,7 +285,7 @@ fn pause_ms(ms: u64) needs { Hw } {
 
 // ---- Shell ----
 
-struct Shell { disk: Disk, net: Net, env: Vec<str>, history: Vec<str> }
+struct Shell { disk: Disk, net: Net, keep: Keep, env: Vec<str>, history: Vec<str> }
 
 /// Where the shell's own file commands look: your home folder, unless the name is a full path.
 fn home_path(name: str) -> str { if name.starts_with("/") { name.clone() } else { "/root/$name" } }
@@ -294,7 +295,7 @@ fn help(mut con: Con) needs { Hw, std.Unsafe } {
         ("about", "what is this thing"), ("ls", "list files in your home folder (kept in memory)"),
         ("write F TEXT", "save TEXT to file F"), ("cat F", "show file F"), ("rm F", "delete file F"),
         ("programs", "list Linux programs you can run"), ("trace PROGRAM", "run one, showing its system calls"), ("errors PROGRAM", "run one, showing only the calls that failed"),
-        ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("net", "network card and address"), ("cpu", "processor"),
+        ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("keep", "the drive that keeps files; keep format wipes it"), ("net", "network card and address"), ("cpu", "processor"),
         ("primes N", "count primes below N"), ("drip", "blood runs down the screen"),
         ("selftest", "check Blood's runtime on bare metal"), ("trap", "crash on purpose, and recover"),
         ("clear", "wipe the screen"), ("reboot", "restart the machine"), ("halt", "stop the machine"),
@@ -401,7 +402,7 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
     if !cmd.contains("/") && sh.disk.index.contains("/bin/$cmd") {
         let words = split_words(line)
         if Hw.info(20) == 0 { return print(mut con, "this CPU is too old to run Linux programs\n") }
-        let _ = run_linux(mut con, mut keys, mut sh.disk, mut sh.net, sh.env, words, 0, [])
+        let _ = run_linux(mut con, mut keys, mut sh.disk, mut sh.net, mut sh.keep, sh.env, words, 0, [])
         if con.x != 0 { print(mut con, "\n") }
         return
     }
@@ -464,6 +465,13 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             }
         },
         "df" => print(mut con, "disk: ${sh.disk.used / 1024} KiB used of ${sh.disk.limit / 1048576} MiB, ${sh.disk.made} files made\n"),
+        "keep" => {
+            if rest == "format" {
+                if keep_format(mut sh.keep, sh.disk) { print(mut con, "keep: wiped. What is in memory now is saved next.\n") } else { print(mut con, "keep: no drive to wipe, or it failed\n") }
+            } else {
+                print(mut con, keep_text(sh.keep))
+            }
+        },
         "mem" => print(mut con, "heap: ${Hw.info(7) / 1024} KiB used of ${Hw.info(6) / 1048576} MiB\n"),
         "cpu" => {
             let name = ""
@@ -520,7 +528,7 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             } else if Hw.info(20) == 0 {
                 print(mut con, "this CPU is too old to run Linux programs\n")
             } else {
-                let _ = run_linux(mut con, mut keys, mut sh.disk, mut sh.net, sh.env, words, trace, only)
+                let _ = run_linux(mut con, mut keys, mut sh.disk, mut sh.net, mut sh.keep, sh.env, words, trace, only)
                 if con.x != 0 { print(mut con, "\n") }
             }
         },
@@ -549,7 +557,9 @@ pub fn kmain() {
         let card = net_find()
         Hw.reset_files()
         let keys = Keys { shift: false, caps: false, ctrl: false, extended: false, escape: 0 }
-        let sh = Shell { disk: new_disk(), net: net_start(card), env: [], history: [] }
+        let drive = keep_find()
+        let sh = Shell { disk: new_disk(), net: net_start(card), keep: keep_start(drive), env: [], history: [] }
+        keep_load(mut sh.keep, mut sh.disk)
         clear(mut con)
         if Hw.info(8) == 0 {
             banner(mut con)
@@ -559,9 +569,11 @@ pub fn kmain() {
             let _ = Hw.info(16)
             print(mut con, "\n")
         }
+        if sh.keep.on || !sh.keep.why.is_empty() { paint(mut con, if sh.keep.why.is_empty() { DIM } else { RED }, keep_text(sh.keep)) }
         status(mut con)
         prompt(mut con)
         let line = ""
+        let long = false
         let recall = 0u64
         let shown = 0u64
         while true {
@@ -580,12 +592,16 @@ pub fn kmain() {
             if k == 10 {
                 print(mut con, "\n")
                 let entered = line.trim()
-                if !entered.is_empty() {
+                if long {
+                    paint(mut con, RED, "That line is longer than $MAX_LINE characters. Nothing was run.\n")
+                } else if !entered.is_empty() {
                     sh.history.push(entered.clone())
                     run(mut con, mut keys, mut sh, entered)
+                    let _ = keep_sync(mut sh.keep, sh.disk, mut con, true)
                 }
                 recall = sh.history.len()
                 line = ""
+                long = false
                 prompt(mut con)
             } else if k == KEY_UP || k == KEY_DOWN {
                 if k == KEY_UP && recall > 0 { recall -= 1 }
@@ -604,9 +620,14 @@ pub fn kmain() {
                 serial_text("\x1b[2J\x1b[H")
                 prompt(mut con)
                 print(mut con, line)
-            } else if k >= 32 && k < 127 && line.len() < MAX_LINE {
-                line.push_byte(k.to_u8())
-                put(mut con, k.to_u8())
+            } else if k >= 32 && k < 127 {
+                // Past the limit nothing more is taken, and the line will be refused: half a command is not run.
+                if line.len() < MAX_LINE {
+                    line.push_byte(k.to_u8())
+                    put(mut con, k.to_u8())
+                } else {
+                    long = true
+                }
             }
         }
     }

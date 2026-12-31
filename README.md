@@ -8,6 +8,7 @@ Linux programs, including the real Claude Code binary, up to its sign-in screen.
 | `kernel.blood` | The OS: screen, keyboard, shell |
 | `linux.blood` | Runs Linux programs: loader, memory, threads, system calls |
 | `fs.blood` | Files, all in memory |
+| `keep.blood` | The keep drive: saves written files to a second disk, and brings them back |
 | `events.blood` | Pipes, socket pairs, eventfd, timers, epoll, and the socket calls |
 | `signals.blood` | Signal handlers, masks, delivery and return |
 | `procs.blood` | Processes: fork, exec, wait, address spaces, process groups |
@@ -86,20 +87,44 @@ Checked against a stand-in server: name lookup, TLS, the sign-in screens, pastin
 successful", and on to the "Trust this folder?" question, with Claude's garbage collector pausing its main
 thread by signal along the way. Checked against Anthropic's real servers, on one laptop with KVM: the
 network and the sign-in screen. Not yet checked there: a whole sign-in.
-The login is saved in files, which are in memory: it is gone when BloodOS restarts.
+The login is saved in files under `/root/.claude`. With a keep drive it is still there after a restart;
+without one it is gone.
 
 ## Files
 
-Everything is in memory. BloodOS never writes to a real disk.
+Files live in memory. Without a keep drive, BloodOS never writes to any disk and files are gone after a
+reboot or a kernel trap. With one (next section), they come back.
 
 - Files outlive the program that wrote them. Every program and the shell's own `write`, `cat`, `ls` and
-  `rm` see the same files. They are gone after a reboot or a kernel trap.
+  `rm` see the same files.
 - Written data is capped at a quarter of memory, 256 MiB at most, and 16384 files. Past that, writes fail
   with ENOSPC. `df` shows the use.
 - Files from `disk.img` are never changed in place: the first write to one copies it.
 - A deleted file stays readable by whatever still has it open or mapped.
 - Not supported: hard links, and writing to a file through a shared memory mapping (the mapping gets a
   private copy).
+
+## The keep drive: files that survive a restart
+
+A second drive, apart from `disk.img`, that BloodOS saves written files to. In QEMU:
+`-drive file=keep.img,if=none,format=raw,id=keep -device virtio-blk-pci,drive=keep`. `remote/blood-vm`
+adds it by itself: it makes `keep.img` (640 MB, blank, mode 600) if there is none and never writes over one
+that exists. A sign-in ends up on this drive, so treat the file like a password: it is in `.gitignore`, and
+it is never part of `disk.img` or the iso.
+
+- Kept: every file, folder and link made or changed since boot, with its mode. Not kept: anything under
+  `/tmp`, and deleting or re-moding a file that came on `disk.img`.
+- The drive holds two whole copies. A save writes all kept files to the copy not in use, makes that
+  durable, then writes its header with a checksum of everything. A power cut at any moment leaves the last
+  finished save, or the one before it, whole; a file is never a mix of old and new.
+- When it saves: at `fsync`, `fdatasync`, `sync` (done before they return); when a program ends; after a
+  shell command; and about once a second while a program is changing files (less often when saves are slow,
+  so saving takes about a tenth of the time). After a kernel trap, files are as of the last save.
+- Every save writes everything again, so it suits megabytes, not gigabytes.
+- A new blank drive is taken into use. A drive that is not BloodOS's, that shrank, or whose two copies are
+  both damaged is not written to; `keep` says why, and `keep format` wipes it. One damaged copy: the other
+  is used. If the kept files outgrow the drive, `fsync` fails with ENOSPC and a red line says so.
+- Only QEMU's virtio drive works. There is no driver for a real disk, so on a real PC there is no keep drive.
 
 ## Boot it from USB
 
