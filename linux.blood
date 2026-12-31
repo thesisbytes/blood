@@ -32,7 +32,7 @@ const BLOCK: u64 = 0xFFFFFFFFFFFFF000
 struct Vma { start: u64, end: u64, prot: u64, node: u64, off: u64, shared: bool }
 
 @derive(Copy)
-enum Kind { Closed, Console, File, Dir, Text, Sink, Event, Epoll, PipeR, PipeW, Sock, Timer, Notify, Net }
+enum Kind { Closed, Console, File, Dir, Text, Sink, Event, Epoll, PipeR, PipeW, Sock, Timer, Notify, Net, PtyM, PtyS }
 
 /// `cell` is where the file position is kept, shared by every copy of this file number, or NONE.
 /// `cloexec`: closed when the process runs another program.
@@ -69,6 +69,7 @@ struct Proc {
     disk: Disk
     net: Net
     keep: Keep
+    ptys: Vec<Pty>
     objs: Vec<Obj>
     tasks: Vec<Task>
     spaces: Vec<Space>
@@ -158,8 +159,10 @@ fn proc_link(p: Proc, path: str) -> str {
     if !fd_ok(p, fd) { return "" }
     match p.fds[fd].kind {
         .File | .Dir => p.disk.nodes[p.fds[fd].node].path.clone(),
-        .Console => "/dev/tty",
+        // The console has a name of its own: programs refuse a terminal that calls itself /dev/tty.
+        .Console => "/dev/console",
         .Sink => "/dev/null",
+        .PtyM | .PtyS => pty_path(p, fd),
         _ => "",
     }
 }
@@ -439,6 +442,9 @@ fn overlaps(p: Proc, from: u64, to: u64) -> bool {
 fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u64) -> u64 needs { Hw, std.Unsafe } {
     if len == 0 { return fault_code(EINVAL) }
     if len > KBASE { return fault_code(ENOMEM) }
+    // A shared, writable mapping of a file would have to write through to the file, which is not there yet.
+    // Refused, rather than handing out a private copy whose writes silently never arrive.
+    if how & 1 != 0 && node != NONE && prot & 2 != 0 { return fault_code(19) }
     if p.vmas.len() >= 65536 { return fault_code(ENOMEM) }
     let size = page_up(len)
     let fixed = how & 0x10 != 0
@@ -778,7 +784,15 @@ fn copy_fd(p: Proc, fd: u64) -> Fd {
 fn open(mut p: Proc, raw: str, how: u64, mode: u64) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, true)
-    if path == "/dev/tty" || path == "/dev/stdin" || path == "/dev/stdout" {
+    if path == "/dev/ptmx" || path == "/dev/pts/ptmx" { return pty_new(mut p, how) }
+    if pty_named(p, path) != NONE { return pty_slave(mut p, pty_named(p, path), how) }
+    if path == "/dev/tty" {
+        // The caller's own terminal, whichever that is.
+        let mine = p.tasks[p.task].ctty
+        if mine == NONE { return fault_code(ENXIO) }
+        if mine > 0 { return pty_slave(mut p, mine - 1, how | 0x100) }
+    }
+    if path == "/dev/tty" || path == "/dev/console" || path == "/dev/stdin" || path == "/dev/stdout" {
         return new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: how, text: "", cell: NONE, cloexec: false })
     }
     if path == "/dev/null" { return new_fd(mut p, 0, Fd { kind: .Sink, node: 0, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 }) }
@@ -855,6 +869,7 @@ fn read_fd(mut p: Proc, fd: u64, at: u64, len: u64, from: u64) -> u64 needs { Hw
             return n
         },
         .Dir => return fault_code(21),
+        .PtyM | .PtyS => return pty_read(mut p, fd, at, len),
         .PipeR | .Sock => return stream_read(mut p, fd, at, len, p.fds[fd].flags & 0x800 == 0),
         .Net => return net_read(mut p, fd, at, len, 0, 0, 0),
         .Event | .Timer => return counter_read(mut p, fd, at, len, p.fds[fd].flags & 0x800 == 0),
@@ -880,13 +895,14 @@ fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, from: u64) ->
             if p.fds[fd].flags & 3 == 0 { return fault_code(EBADF) }
             if !ready(mut p, at, len, false) { return fault_code(EFAULT) }
             let n = p.fds[fd].node
-            let pos = if from != NONE { from } else if p.fds[fd].flags & 0x400 != 0 { p.disk.nodes[n].size } else { p.cells[p.fds[fd].cell] }
+            let pos = if p.fds[fd].flags & 0x400 != 0 { p.disk.nodes[n].size } else if from != NONE { from } else { p.cells[p.fds[fd].cell] }
             if pos >> 63 == 1 { return fault_code(EINVAL) }
             let r = disk_write(mut p.disk, n, pos, at, len)
             if r >> 63 == 0 && from == NONE { p.cells[p.fds[fd].cell] = pos + r }
             r
         },
         .PipeW | .Sock => stream_write(mut p, fd, at, len, p.fds[fd].flags & 0x800 == 0),
+        .PtyM | .PtyS => pty_write(mut p, fd, at, len),
         .Net => net_write(mut p, fd, at, len, 0, 0, 0),
         .Event => counter_write(mut p, fd, at, len),
         .Sink => len,
@@ -897,7 +913,12 @@ fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, from: u64) ->
 /// Fills in `struct stat`, or `struct statx` when `wide`.
 fn put_stat(mut p: Proc, at: u64, mode: u64, size: u64, ino: u64, time: u64, wide: bool) -> u64 needs { Hw, std.Unsafe } {
     if !zero(mut p, at, if wide { 256 } else { 144 }) { return fault_code(EFAULT) }
+    // Devices say which device they are: programs check, for instance, that /dev/null really is the null device.
+    let major: u64 = if mode & 0xF000 != 0x2000 { 0 } else if ino == 9001 || ino == 9006 { 1 } else if ino >= 9100 { 136 } else { 5 }
+    let minor: u64 = if mode & 0xF000 != 0x2000 { 0 } else if ino == 9001 { 3 } else if ino == 9006 { 9 } else if ino == 9007 { 2 } else if ino == 9005 { 1 } else if ino >= 9100 { ino - 9100 } else { 0 }
     if wide {
+        poke32(at + 128, major.to_u32())
+        poke32(at + 132, minor.to_u32())
         poke32(at, 0x7FF)
         poke32(at + 4, 4096)
         poke32(at + 16, 1)
@@ -912,6 +933,7 @@ fn put_stat(mut p: Proc, at: u64, mode: u64, size: u64, ino: u64, time: u64, wid
         poke64(at + 8, ino)
         poke64(at + 16, 1)
         poke32(at + 24, mode.to_u32())
+        poke64(at + 40, major * 256 + minor)
         poke64(at + 48, size)
         poke64(at + 56, 4096)
         poke64(at + 64, (size + 511) / 512)
@@ -925,7 +947,12 @@ fn stat_path(mut p: Proc, raw: str, at: u64, follow: bool, wide: bool) -> u64 ne
     let path = resolve(p, raw, follow)
     if p.disk.index.lookup(path) is .Some(n) { return put_stat(mut p, at, p.disk.nodes[n].mode, p.disk.nodes[n].size, n + 2, p.disk.nodes[n].mtime, wide) }
     if made_up(p, path) is .Some(_) { return put_stat(mut p, at, 0x8124, 0, 9000, p.boot_time, wide) }
-    if path == "/dev/null" || path == "/dev/tty" || path == "/dev/urandom" || path == "/dev/random" { return put_stat(mut p, at, 0x21B6, 0, 9001, p.boot_time, wide) }
+    if path == "/dev/null" || path == "/dev/tty" || path == "/dev/console" || path == "/dev/urandom" || path == "/dev/random" || path == "/dev/ptmx" {
+        let ino: u64 = if path == "/dev/null" { 9001 } else if path == "/dev/tty" { 9008 } else if path == "/dev/console" { 9005 } else if path == "/dev/ptmx" { 9007 } else { 9006 }
+        return put_stat(mut p, at, 0x21B6, 0, ino, p.boot_time, wide)
+    }
+    if path == "/dev/pts" || path == "/dev" { return put_stat(mut p, at, 0x41ED, 0, 9002, p.boot_time, wide) }
+    if pty_named(p, path) != NONE { return put_stat(mut p, at, 0x2190, 0, 9100 + pty_named(p, path), p.boot_time, wide) }
     fault_code(ENOENT)
 }
 
@@ -936,7 +963,12 @@ fn stat_fd(mut p: Proc, fd: u64, at: u64, wide: bool) -> u64 needs { Hw, std.Uns
             let n = p.fds[fd].node
             put_stat(mut p, at, p.disk.nodes[n].mode, p.disk.nodes[n].size, n + 2, p.disk.nodes[n].mtime, wide)
         },
-        .Console | .Sink => put_stat(mut p, at, 0x21B6, 0, 9001, p.boot_time, wide),
+        .Console => put_stat(mut p, at, 0x21B6, 0, 9005, p.boot_time, wide),
+        .Sink => put_stat(mut p, at, 0x21B6, 0, if p.fds[fd].node == 1 { 9006 } else { 9001 }, p.boot_time, wide),
+        .PtyM => put_stat(mut p, at, 0x21B6, 0, 9007, p.boot_time, wide),
+        .PtyS => put_stat(mut p, at, 0x2190, 0, 9100 + p.fds[fd].node, p.boot_time, wide),
+        .Sock | .Net => put_stat(mut p, at, 0xC1FF, 0, 9003, p.boot_time, wide),
+        .PipeR | .PipeW => put_stat(mut p, at, 0x1180, 0, 9004, p.boot_time, wide),
         _ => put_stat(mut p, at, 0x8124, 0, 9000, p.boot_time, wide),
     }
 }
@@ -982,12 +1014,28 @@ fn terminal_ioctl(mut p: Proc, con: Con, fd: u64, what: u64, at: u64) -> u64 nee
             .PipeR | .Sock => waiting(p, p.fds[fd].node),
             .Net => sock_waiting(p.net, p.fds[fd].node),
             .Console => p.typed.len(),
+            .PtyM => out_waiting(p.ptys[p.fds[fd].node]),
+            .PtyS => in_waiting(p.ptys[p.fds[fd].node]),
             _ => 0,
         }
         return if store32(mut p, at, have) { 0 } else { fault_code(EFAULT) }
     }
-    match p.fds[fd].kind { .Console => {}, _ => return fault_code(ENOTTY) }
+    match p.fds[fd].kind { .Console => {}, .PtyM | .PtyS => return pty_ioctl(mut p, fd, what, at), _ => return fault_code(ENOTTY) }
     match what {
+        // The console as a session's own terminal: taking it, giving it up, asking whose it is.
+        0x540E => {
+            if p.tasks[p.task].sid != p.tasks[p.task].pid { return fault_code(EPERM) }
+            p.tasks[p.task].ctty = 0
+            p.fg = p.tasks[p.task].pgid
+            0
+        },
+        0x5422 => {
+            p.tasks[p.task].ctty = NONE
+            0
+        },
+        0x5429 => if store32(mut p, at, 100) { 0 } else { fault_code(EFAULT) },
+        // Its size is the screen's: asking to change it is accepted and changes nothing.
+        0x5414 | 0x5409 | 0x540A | 0x540B => 0,
         0x5401 => {
             if !zero(mut p, at, 36) { return fault_code(EFAULT) }
             poke32(at, 0x500)
@@ -1237,7 +1285,7 @@ fn stat_fs(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
 fn exists(p: Proc, raw: str) -> u64 needs { Hw } {
     if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, true)
-    if p.disk.index.contains(path) || path == "/dev/null" || path == "/dev/tty" || path == "/dev/urandom" || path == "/dev/random" || made_up(p, path) is .Some(_) { 0 } else { fault_code(ENOENT) }
+    if p.disk.index.contains(path) || path == "/dev/null" || path == "/dev/tty" || path == "/dev/console" || path == "/dev/urandom" || path == "/dev/random" || path == "/dev/ptmx" || path == "/dev/pts" || path == "/dev" || pty_named(p, path) != NONE || made_up(p, path) is .Some(_) { 0 } else { fault_code(ENOENT) }
 }
 
 /// A send on a local socket: like write, except MSG_NOSIGNAL (0x4000) asks for no SIGPIPE.
@@ -1251,6 +1299,7 @@ fn send_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, flags: u64) ->
 /// sendmsg and recvmsg: the data and the address, no passed file numbers.
 fn msg_io(mut p: Proc, mut con: Con, fd: u64, hdr: u64, flags: u64, send: bool) -> u64 needs { Hw, std.Unsafe } {
     if !ready(mut p, hdr, 56, true) { return fault_code(EFAULT) }
+    if unix_obj(p, fd) != NONE { return unix_msg(mut p, mut con, fd, hdr, flags, send) }
     let iov = peek64(hdr + 16)
     let total = 0u64
     let net = net_fd(p, fd) >> 63 == 0
@@ -1523,14 +1572,43 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             }
         },
         // 221 is fadvise64: only a hint.
-        157 | 273 | 280 | 221 => 0,
+        // 73 is flock: one program at a time runs here, and whole-file locks between its processes are not kept.
+        // 122 and 123 are setfsuid and setfsgid: everyone is root.
+        157 | 273 | 221 | 73 | 122 | 123 => 0,
+        280 => {
+            // utimensat: only the modification time is kept. No path means the open file `a`.
+            let n2 = NONE
+            if b == 0 {
+                if !fd_ok(p, a) { return fault_code(EBADF) }
+                match p.fds[a].kind { .File | .Dir => n2 = p.fds[a].node, _ => return 0 }
+            } else {
+                let path = at_path(mut p, a, b)
+                let .Some(found) = p.disk.index.lookup(resolve(p, path, d & 0x100 == 0)) else { return exists(p, path) }
+                n2 = found
+            }
+            let when = now_secs(p.disk)
+            if c != 0 {
+                if !ready(mut p, c, 32, false) { return fault_code(EFAULT) }
+                let nsec = peek64(c + 24)
+                if nsec == 0x3FFFFFFE { return 0 }
+                if nsec != 0x3FFFFFFF { when = peek64(c + 16) }
+            }
+            p.disk.nodes[n2].mtime = when
+            p.disk.changes += 1
+            0
+        },
         95 => {
             let old = p.mask
             p.mask = a & 0x1FF
             old
         },
         // fsync, fdatasync, sync and syncfs: on the keep drive before they return, if there is one.
-        74 | 75 | 306 => if fd_ok(p, a) { keep_sync(mut p.keep, p.disk, mut con, true) } else { fault_code(EBADF) },
+        74 | 75 | 306 => {
+            if !fd_ok(p, a) { return fault_code(EBADF) }
+            // Only files and folders can be synced; a pipe, socket or terminal says EINVAL, as on Linux.
+            match p.fds[a].kind { .File | .Dir => {}, _ => return fault_code(EINVAL) }
+            keep_sync(mut p.keep, p.disk, mut con, true)
+        },
         162 => {
             let _ = keep_sync(mut p.keep, p.disk, mut con, true)
             0
@@ -1689,6 +1767,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             for t in p.tasks { if t.used && t.pgid == p.tasks[me].pid { return fault_code(EPERM) } }
             p.tasks[me].sid = p.tasks[me].pid
             p.tasks[me].pgid = p.tasks[me].pid
+            // A new session starts with no terminal of its own.
+            p.tasks[me].ctty = NONE
             p.tasks[me].pid
         },
         57 => fork(mut p, 0, 0, 0, 0, 0, false, false),
@@ -1808,12 +1888,14 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             socket_pair(mut p, b, d)
         },
         41 => {
+            if a == 1 { return unix_socket(mut p, b) }
             let fd = net_socket(mut p, a, b)
             cloexec(mut p, fd, b & 0x80000 != 0)
         },
-        42 => net_connect(mut p, a, b, c),
-        49 => net_bind(mut p, a, b, c),
-        43 | 50 | 288 => if net_fd(p, a) >> 63 == 1 { net_fd(p, a) } else { fault_code(EOPNOTSUPP) },
+        42 => if unix_obj(p, a) != NONE { unix_connect(mut p, a, b, c) } else { net_connect(mut p, a, b, c) },
+        49 => if unix_obj(p, a) != NONE { unix_bind(mut p, a, b, c) } else { net_bind(mut p, a, b, c) },
+        50 => if unix_obj(p, a) != NONE { unix_listen(mut p, a) } else if net_fd(p, a) >> 63 == 1 { net_fd(p, a) } else { fault_code(EOPNOTSUPP) },
+        43 | 288 => if unix_obj(p, a) != NONE { unix_accept(mut p, a, b, c, if n == 288 { d } else { 0 }) } else if net_fd(p, a) >> 63 == 1 { net_fd(p, a) } else { fault_code(EOPNOTSUPP) },
         44 => {
             if net_fd(p, a) >> 63 == 0 { return net_write(mut p, a, b, c, d, e, f) }
             let r = send_fd(mut p, mut con, a, b, c, d)
@@ -1862,6 +1944,16 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 p.net.socks[i].err = 0
             }
             if i >> 63 == 0 && b == 1 && c == 3 { value = if p.net.socks[i].tcp { 1 } else { 2 } }
+            if unix_obj(p, a) != NONE && b == 1 && c == 17 {
+                // SO_PEERCRED: who is at the other end. Everyone here is root; the process id is the asker's own.
+                if !ready(mut p, d, 12, true) || !ready(mut p, e, 4, true) { return fault_code(EFAULT) }
+                poke32(d, p.tasks[p.task].pid.to_u32())
+                poke32(d + 4, 0)
+                poke32(d + 8, 0)
+                poke32(e, 12)
+                return 0
+            }
+            if unix_obj(p, a) != NONE && b == 1 && c == 3 { value = 1 }
             if d != 0 && !store32(mut p, d, value) { return fault_code(EFAULT) }
             if e != 0 && !store32(mut p, e, 4) { return fault_code(EFAULT) }
             0
@@ -1960,14 +2052,14 @@ fn path_of(mut p: Proc, n: u64, a: u64, b: u64) -> str needs { Hw, std.Unsafe } 
 /// `trace`: 0 quiet, 1 every system call, 2 only the ones that failed.
 fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, mut keep: Keep, extra: Vec<str>, args: Vec<str>, trace: u64, only: Vec<u64>) -> u64 needs { Hw, std.Unsafe } {
     let p = Proc {
-        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), net: std.mem.replace(mut net, empty_net()), keep: std.mem.replace(mut keep, empty_keep()), objs: [], tasks: [], spaces: [], task: 0, space: 0, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
+        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), net: std.mem.replace(mut net, empty_net()), keep: std.mem.replace(mut keep, empty_keep()), ptys: [], objs: [], tasks: [], spaces: [], task: 0, space: 0, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
         brk_base: 0, brk: 0, top: 0x500000000000, alive: true, code: 0, trace: trace == 1, errors: trace == 2, only: only.clone(), raw: false, escape: 0, typed: [],
         calls: 0, faults: 0, boot_time: 0,
     }
     p.boot_time = p.disk.boot
     // The first process and its address space, which is the one the CPU's tables start out as.
     p.spaces.push(Space { used: true, refs: 1, table: Hw.pages(1), vmas: [], brk_base: 0, brk: 0, top: 0x500000000000 })
-    p.tasks.push(Task { used: true, pid: 100, ppid: 1, pgid: 100, sid: 100, space: 0, fds: [], exe: "", cwd: "", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0 })
+    p.tasks.push(Task { used: true, pid: 100, ppid: 1, pgid: 100, sid: 100, space: 0, fds: [], exe: "", cwd: "", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0 })
     for _ in 0..3 { let _ = new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: 2, text: "", cell: NONE, cloexec: false }) }
     let path = if args[0].contains("/") { args[0].clone() } else { "/bin/${args[0]}" }
     let env: Vec<str> = ["HOME=/root", "PATH=/bin", "TERM=xterm-256color", "LANG=C.UTF-8", "TZ=UTC", "USER=root"]

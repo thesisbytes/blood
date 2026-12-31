@@ -23,7 +23,7 @@ fn sig_bit(sig: u64) -> u64 { 1 << (sig - 1) }
 
 fn sig_kill(mut p: Proc, mut con: Con, sig: u64, why: str) needs { Hw, std.Unsafe } {
     // A child stopped by SIGPIPE or by its parent is everyday shell business; only say so for the rest.
-    if p.task == 0 || !why.is_empty() || (sig != 13 && sig != 15 && sig != 9 && sig != 2) { paint(mut con, RED, "\n[linux] ${p.exe} stopped by signal $sig$why\n") }
+    if p.task == 0 || p.trace || p.errors || !why.is_empty() || (sig != 13 && sig != 15 && sig != 9 && sig != 2 && sig != 1) { paint(mut con, RED, "\n[linux] ${p.exe} stopped by signal $sig$why\n") }
     task_exit(mut p, mut con, sig & 127)
 }
 

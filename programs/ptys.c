@@ -1,0 +1,145 @@
+// Virtual terminals and named local sockets: what tmux stands on. Passes on Linux and on BloodOS.
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <signal.h>
+#include <poll.h>
+#include <termios.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+
+static int total, bad;
+static void check(const char *what, int ok) { total++; if (!ok) { bad++; printf("ptys: FAILED: %s (errno %d)\n", what, errno); } }
+static volatile int winched;
+static void on_winch(int s) { (void)s; winched = 1; }
+static void on_int(int s) { (void)s; _exit(42); }
+
+// Reads until `want` bytes came or a second passed.
+static long get(int fd, char *b, long want) {
+    long n = 0; struct pollfd p = {fd, POLLIN, 0};
+    while (n < want && poll(&p, 1, 1000) > 0) { long r = read(fd, b + n, want - n); if (r <= 0) break; n += r; }
+    b[n > 0 ? n : 0] = 0; return n;
+}
+
+int main(void) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    char b[256]; int st;
+    int m = posix_openpt(O_RDWR | O_NOCTTY);
+    check("a new terminal", m >= 0 && grantpt(m) == 0 && unlockpt(m) == 0 && ptsname(m) != 0);
+    char name[64]; snprintf(name, sizeof name, "%s", ptsname(m));
+    int s = open(name, O_RDWR | O_NOCTTY);
+    check("its other side opens and is a terminal", s >= 0 && isatty(s) && isatty(m) && !strncmp(name, "/dev/pts/", 9));
+    char *tn = ttyname(s); check("ttyname agrees with ptsname", tn && !strcmp(tn, name));
+
+    struct pollfd pm = {m, POLLIN, 0};
+    check("nothing to read at first", poll(&pm, 1, 0) == 0);
+    write(m, "abc\n", 4);
+    check("a typed line arrives whole", get(s, b, 4) == 4 && !strcmp(b, "abc\n"));
+    check("and is echoed with a carriage return", get(m, b, 5) == 5 && !strcmp(b, "abc\r\n"));
+    write(m, "ab\x7f" "c\n", 5);
+    check("backspace edits the line", get(s, b, 3) == 3 && !strcmp(b, "ac\n"));
+    get(m, b, 200);
+    write(s, "x\n", 2);
+    check("output gets a carriage return", get(m, b, 3) == 3 && !strcmp(b, "x\r\n"));
+    struct pollfd ps = {s, POLLIN, 0};
+    write(m, "half", 4);
+    check("half a line is not readable yet", poll(&ps, 1, 100) == 0);
+    write(m, "\x15\x04", 2); get(m, b, 200);
+    check("Ctrl-U wipes it, Ctrl-D on an empty line is end of file", poll(&ps, 1, 1000) == 1 && read(s, b, 10) == 0);
+
+    struct winsize w = {37, 111, 0, 0}, w2 = {0};
+    check("window size", ioctl(m, TIOCSWINSZ, &w) == 0 && ioctl(s, TIOCGWINSZ, &w2) == 0 && w2.ws_row == 37 && w2.ws_col == 111);
+
+    struct termios t, raw; tcgetattr(s, &t); raw = t; cfmakeraw(&raw); tcsetattr(s, TCSANOW, &raw);
+    write(m, "q", 1);
+    check("raw mode: one key arrives at once, unechoed", get(s, b, 1) == 1 && b[0] == 'q' && poll(&pm, 1, 100) == 0);
+    tcsetattr(s, TCSANOW, &t);
+
+    // A child with the terminal as its own: /dev/tty is it, a resize says SIGWINCH, Ctrl-C says SIGINT.
+    int ready[2]; pipe(ready);
+    pid_t c = fork();
+    if (c == 0) {
+        close(m); setsid(); if (ioctl(s, TIOCSCTTY, 0) != 0) _exit(1);
+        signal(SIGWINCH, on_winch); signal(SIGINT, on_int);
+        int own = open("/dev/tty", O_RDWR); if (own < 0 || write(own, "T", 1) != 1) _exit(2);
+        if (tcgetpgrp(s) != getpgrp()) _exit(3);
+        write(ready[1], "r", 1);
+        for (int i = 0; i < 300 && !winched; i++) usleep(10000);
+        if (!winched) _exit(4);
+        write(ready[1], "w", 1);
+        for (int i = 0; i < 300; i++) usleep(10000);
+        _exit(5);
+    }
+    close(ready[1]);
+    check("the child takes the terminal, and /dev/tty is it", get(ready[0], b, 1) == 1 && get(m, b, 1) == 1 && b[0] == 'T');
+    w.ws_row = 40; ioctl(m, TIOCSWINSZ, &w);
+    check("a resize sends SIGWINCH", get(ready[0], b, 1) == 1 && b[0] == 'w');
+    write(m, "\x03", 1);
+    check("Ctrl-C sends SIGINT to the terminal's program", waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 42);
+    get(m, b, 200);
+
+    // Closing the terminal hangs up its session.
+    c = fork();
+    if (c == 0) { close(m); setsid(); ioctl(s, TIOCSCTTY, 0); write(s, "up", 2); for (int i = 0; i < 300; i++) usleep(10000); _exit(9); }
+    get(m, b, 2); close(s);
+    close(m);
+    check("closing the terminal sends SIGHUP", waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGHUP);
+
+    // With every program gone, the terminal's owner reads an error, not silence.
+    m = posix_openpt(O_RDWR | O_NOCTTY); grantpt(m); unlockpt(m); s = open(ptsname(m), O_RDWR | O_NOCTTY);
+    write(s, "bye", 3); close(s);
+    long got = get(m, b, 3); errno = 0;
+    check("after the last program leaves: the rest, then EIO", got == 3 && read(m, b, 10) == -1 && errno == EIO);
+    close(m);
+
+    // Named local sockets: listen, connect, accept.
+    char path[64]; snprintf(path, sizeof path, "/tmp/ptys.sock.%d", (int)getpid()); unlink(path);
+    struct sockaddr_un a = {0}; a.sun_family = AF_UNIX; strcpy(a.sun_path, path);
+    int cl = socket(AF_UNIX, SOCK_STREAM, 0);
+    check("connect to a name nobody made", connect(cl, (struct sockaddr *)&a, sizeof a) == -1 && errno == ENOENT);
+    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+    check("bind and listen", bind(ls, (struct sockaddr *)&a, sizeof a) == 0 && listen(ls, 8) == 0);
+    struct stat sb; check("the name is a socket", stat(path, &sb) == 0 && S_ISSOCK(sb.st_mode));
+    int again = socket(AF_UNIX, SOCK_STREAM, 0);
+    check("a name can be bound once", bind(again, (struct sockaddr *)&a, sizeof a) == -1 && errno == EADDRINUSE); close(again);
+    struct pollfd pl = {ls, POLLIN, 0};
+    check("nobody waiting yet", poll(&pl, 1, 0) == 0);
+    check("connect", connect(cl, (struct sockaddr *)&a, sizeof a) == 0);
+    int sv = poll(&pl, 1, 1000) == 1 ? accept(ls, 0, 0) : -1;
+    check("accept", sv >= 0);
+    write(cl, "ping", 4); long r1 = get(sv, b, 4); write(sv, "pong", 4);
+    check("bytes go both ways", r1 == 4 && get(cl, b, 4) == 4 && !strcmp(b, "pong"));
+
+    // An open file sent over the socket: the receiver writes into the sender's pipe.
+    int pp[2]; pipe(pp);
+    char cbuf[CMSG_SPACE(sizeof(int))]; memset(cbuf, 0, sizeof cbuf);
+    struct iovec io = {"f", 1}; struct msghdr mh = {0}; mh.msg_iov = &io; mh.msg_iovlen = 1; mh.msg_control = cbuf; mh.msg_controllen = sizeof cbuf;
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm->cmsg_level = SOL_SOCKET; cm->cmsg_type = SCM_RIGHTS; cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &pp[1], sizeof(int));
+    write(cl, "ab", 2);   // bytes before the file may arrive with it; bytes after it must not
+    long sent = sendmsg(cl, &mh, 0); close(pp[1]); write(cl, "z", 1);
+    char rb[8], rc[CMSG_SPACE(sizeof(int))]; struct iovec ri = {rb, sizeof rb}; struct msghdr rh = {0};
+    rh.msg_iov = &ri; rh.msg_iovlen = 1; rh.msg_control = rc; rh.msg_controllen = sizeof rc;
+    long first = recvmsg(sv, &rh, 0);
+    int passed = -1; cm = CMSG_FIRSTHDR(&rh);
+    if (cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&passed, CMSG_DATA(cm), sizeof(int));
+    rh.msg_controllen = sizeof rc; long second = recvmsg(sv, &rh, 0);
+    check("an open file crosses the socket, with its own message", sent == 1 && first == 3 && second == 1 && rb[0] == 'z' && rh.msg_controllen == 0 && passed >= 0 && write(passed, "via", 3) == 3 && get(pp[0], b, 3) == 3 && !strcmp(b, "via"));
+    close(passed); check("and closing it there closes the pipe", read(pp[0], b, 1) == 0);
+
+    close(sv); check("the far end closing is end of file", read(cl, b, 4) == 0);
+    close(cl); close(ls);
+    cl = socket(AF_UNIX, SOCK_STREAM, 0);
+    check("nobody listening any more: refused", connect(cl, (struct sockaddr *)&a, sizeof a) == -1 && errno == ECONNREFUSED);
+    close(cl); unlink(path);
+
+    printf("ptys: %d/%d passed\n", total - bad, total);
+    return bad != 0;
+}

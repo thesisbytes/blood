@@ -12,6 +12,8 @@ Linux programs, including the real Claude Code binary, up to its sign-in screen.
 | `events.blood` | Pipes, socket pairs, eventfd, timers, epoll, and the socket calls |
 | `signals.blood` | Signal handlers, masks, delivery and return |
 | `procs.blood` | Processes: fork, exec, wait, address spaces, process groups |
+| `pty.blood` | Virtual terminals (/dev/ptmx, /dev/pts/N) with line editing, echo and signals |
+| `unix.blood` | Named local sockets: bind, listen, accept, connect, and passing open files |
 | `net.blood` | Network: virtio-net driver, ARP, IPv4, UDP, TCP |
 | `clot.c` | Tiny libc for Blood's runtime, plus hardware hooks |
 | `boot.S`, `linker.ld` | From the bootloader to 64-bit mode, and in and out of programs |
@@ -51,6 +53,14 @@ select, waitid, alarm and setitimer (real time only). So `bash` pipelines and
 Each process has its own memory; fork copies it at once rather than on first write, so forking a large
 program is slow. Everything a program started is ended when it returns to the `blood>` prompt.
 Stopping and resuming jobs (Ctrl-Z, `bg`, `fg`) is not there, and `link` (hard links) is refused.
+
+Virtual terminals work: `/dev/ptmx` and `/dev/pts/N`, line editing and echo, raw mode, window size with
+SIGWINCH, Ctrl-C to the terminal's foreground group, SIGHUP when the terminal is closed, a controlling
+terminal per session and `/dev/tty`. Named local sockets work too (bind, listen, accept, connect, and open
+files passed across). Together that is enough for `tmux`: sessions, windows, detach and attach; `mkdisk.sh`
+puts tmux, terminal descriptions and the C.UTF-8 locale on the disk when your machine has them.
+Not there: flow control (Ctrl-S), signalfd (so `script` does not start), flock does nothing, and a shared
+writable mapping of a file is refused (ENODEV) rather than silently being a private copy.
 
 Ctrl-C stops a program, or reaches it as SIGINT or as a key if it asks for that. Ctrl-C three times within
 a second always stops it, whatever it does with the key.
@@ -101,8 +111,8 @@ reboot or a kernel trap. With one (next section), they come back.
   with ENOSPC. `df` shows the use.
 - Files from `disk.img` are never changed in place: the first write to one copies it.
 - A deleted file stays readable by whatever still has it open or mapped.
-- Not supported: hard links, and writing to a file through a shared memory mapping (the mapping gets a
-  private copy).
+- Not supported: hard links, and writing to a file through a shared memory mapping (asking for one is
+  refused with ENODEV).
 
 ## The keep drive: files that survive a restart
 

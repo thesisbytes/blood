@@ -1,0 +1,241 @@
+/// Local (AF_UNIX) stream sockets with names: bind to a path, listen, accept, connect. And passing open
+/// files over them (SCM_RIGHTS), which is how a tmux client hands its terminal to the server.
+///
+/// A connected pair works exactly like a socketpair (events.blood). Not here: datagram sockets that carry
+/// data, abstract names, and credentials other than "root".
+namespace bloodos
+
+const EADDRINUSE: u64 = 98
+const ENOTSOCK: u64 = 88
+const MAX_BACKLOG: u64 = 128
+/// Open files in flight on one socket, at most.
+const MAX_PASSED: u64 = 64
+
+/// The object behind a local-socket file number, or NONE if it is not one.
+fn unix_obj(p: Proc, fd: u64) -> u64 {
+    if !fd_ok(p, fd) { return NONE }
+    match p.fds[fd].kind { .Sock => p.fds[fd].node, _ => NONE }
+}
+
+/// socket(AF_UNIX, ...): an end that is not connected to anything yet.
+fn unix_socket(mut p: Proc, kind: u64) -> u64 {
+    let what = kind & 0xF
+    if what != 1 && what != 2 && what != 5 { return fault_code(EAFNOSUPPORT) }
+    let o = new_obj(mut p)
+    let fd = obj_fd(mut p, .Sock, o, 2 | (kind & 0x800))
+    cloexec(mut p, fd, kind & 0x80000 != 0)
+}
+
+/// The path in a sockaddr_un, or "" if it is not one this kernel takes.
+fn unix_path(mut p: Proc, at: u64, len: u64) -> str needs { Hw, std.Unsafe } {
+    if len < 3 || len > 110 || !ready(mut p, at, len, false) || peek16(at) != 1 { return "" }
+    let v: Vec<u8> = []
+    for i in 2..len {
+        let b = peek8(at + i)
+        if b == 0 { break }
+        v.push(b.to_u8())
+    }
+    v.into_str_lossy()
+}
+
+fn unix_bind(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    let o = unix_obj(p, fd)
+    if o == NONE { return fault_code(ENOTSOCK) }
+    if !p.objs[o].name.is_empty() { return fault_code(EINVAL) }
+    let raw = unix_path(mut p, at, len)
+    if raw.is_empty() { return fault_code(EINVAL) }
+    let path = resolve(p, raw, true)
+    if p.disk.index.contains(path) { return fault_code(EADDRINUSE) }
+    let made = disk_create(mut p.disk, path, 0xC000 | (0x1FF & ~p.mask), "")
+    if made >> 63 == 1 { return made }
+    p.objs[o].name = path
+    0
+}
+
+fn unix_listen(mut p: Proc, fd: u64) -> u64 {
+    let o = unix_obj(p, fd)
+    if o == NONE { return fault_code(ENOTSOCK) }
+    if p.objs[o].peer != NONE { return fault_code(EINVAL) }
+    p.objs[o].listening = true
+    0
+}
+
+fn unix_connect(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    let o = unix_obj(p, fd)
+    if o == NONE { return fault_code(ENOTSOCK) }
+    if p.objs[o].peer != NONE { return fault_code(EISCONN) }
+    if p.objs[o].listening { return fault_code(EINVAL) }
+    let raw = unix_path(mut p, at, len)
+    if raw.is_empty() { return fault_code(EINVAL) }
+    let path = resolve(p, raw, true)
+    let .Some(node) = p.disk.index.lookup(path) else { return fault_code(ENOENT) }
+    if p.disk.nodes[node].mode & 0xF000 != 0xC000 { return fault_code(ECONNREFUSED) }
+    let to = NONE
+    for i in 0..p.objs.len() { if p.objs[i].used && p.objs[i].listening && p.objs[i].name == path { to = i } }
+    if to == NONE { return fault_code(ECONNREFUSED) }
+    if p.objs[to].queue.len() >= MAX_BACKLOG { return fault_code(EAGAIN) }
+    // The far end exists at once, waiting in the listener's queue until it is accepted.
+    let far = new_obj(mut p)
+    if far == NONE { return fault_code(ENOMEM) }
+    p.objs[far].peer = o
+    p.objs[o].peer = far
+    p.objs[to].queue.push(far)
+    p.objs[to].gen += 1
+    p.objs[o].gen += 1
+    0
+}
+
+fn unix_accept(mut p: Proc, fd: u64, at: u64, len_at: u64, flags: u64) -> u64 needs { Hw, std.Unsafe } {
+    let o = unix_obj(p, fd)
+    if o == NONE { return fault_code(ENOTSOCK) }
+    if !p.objs[o].listening { return fault_code(EINVAL) }
+    if p.objs[o].queue.is_empty() { return if p.fds[fd].flags & 0x800 != 0 { fault_code(EAGAIN) } else { BLOCK } }
+    let far = p.objs[o].queue[0]
+    let made = new_fd(mut p, 0, Fd { kind: .Sock, node: far, pos: 0, flags: 2 | (flags & 0x800), text: "", cell: NONE, cloexec: flags & 0x80000 != 0 })
+    if made >> 63 == 1 { return made }
+    let _ = p.objs[o].queue.remove(0) ?? 0
+    if at != 0 && len_at != 0 && ready(mut p, len_at, 4, true) {
+        if peek32(len_at) >= 2 && ready(mut p, at, 2, true) { poke16(at, 1) }
+        poke32(len_at, 2)
+    }
+    made
+}
+
+/// A listener is going away: whoever connected and was never accepted sees a hang-up.
+fn unix_unlisten(mut p: Proc, o: u64) {
+    for far in p.objs[o].queue {
+        p.objs[far].closed = true
+        let near = p.objs[far].peer
+        if near != NONE { p.objs[near].gen += 1 }
+    }
+    p.objs[o].queue = []
+    p.objs[o].listening = false
+}
+
+/// Open files that were sent and never received are closed with the socket.
+fn unix_drop_passed(mut p: Proc, o: u64) needs { Hw, std.Unsafe } {
+    while !p.objs[o].passed.is_empty() {
+        let f = p.objs[o].passed.pop() ?? closed_fd()
+        release(mut p, f.kind, f.node, f.cell)
+    }
+    p.objs[o].pass_at = []
+    p.objs[o].pass_end = []
+}
+
+/// sendmsg and recvmsg on a local socket, with open files riding along in the control part.
+fn unix_msg(mut p: Proc, mut con: Con, fd: u64, hdr: u64, flags: u64, send: bool) -> u64 needs { Hw, std.Unsafe } {
+    let o = p.fds[fd].node
+    let iov = peek64(hdr + 16)
+    let count = least(peek64(hdr + 24), 1024)
+    let ctl = peek64(hdr + 32)
+    let ctl_len = peek64(hdr + 40)
+    let total = 0u64
+    if send {
+        // Which open files come along: every SCM_RIGHTS block in the control part.
+        let riders: Vec<u64> = []
+        if ctl != 0 && ctl_len >= 16 {
+            if ctl_len > 4096 || !ready(mut p, ctl, ctl_len, false) { return fault_code(EINVAL) }
+            let c = ctl
+            while c + 16 <= ctl + ctl_len {
+                let len = peek64(c)
+                if len < 16 || len > ctl + ctl_len - c { return fault_code(EINVAL) }
+                if peek32(c + 8) == 1 && peek32(c + 12) == 1 {
+                    for k in 0..(len - 16) / 4 {
+                        let n = peek32(c + 16 + k * 4)
+                        if !fd_ok(p, n) { return fault_code(EBADF) }
+                        riders.push(n)
+                    }
+                }
+                c += (len + 7) / 8 * 8
+            }
+        }
+        let to = p.objs[o].peer
+        if !riders.is_empty() && (to == NONE || p.objs[to].passed.len() + riders.len() > MAX_PASSED) { return fault_code(if to == NONE { ENOTCONN } else { ENOMEM }) }
+        let starts = if to == NONE { 0 } else { p.objs[to].wrote }
+        for i in 0..count {
+            if !ready(mut p, iov + i * 16, 16, false) { return fault_code(EFAULT) }
+            let at = peek64(iov + i * 16)
+            let len = peek64(iov + i * 16 + 8)
+            if len == 0 { continue }
+            let got = send_fd(mut p, mut con, fd, at, len, flags)
+            if got == BLOCK && (total > 0 || flags & 0x40 != 0) {
+                if total == 0 { return fault_code(EAGAIN) }
+                break
+            }
+            if got >> 63 == 1 {
+                if total == 0 { return got }
+                break
+            }
+            total += got
+            if got < len { break }
+        }
+        // The files travel with the first byte of this message, and arrive with it.
+        if total > 0 && to != NONE {
+            for n in riders {
+                let f = copy_fd(p, n)
+                hold_fd(mut p, Fd { kind: f.kind, node: f.node, pos: 0, flags: 0, text: "", cell: f.cell, cloexec: false })
+                p.objs[to].passed.push(move f)
+                p.objs[to].pass_at.push(starts)
+                p.objs[to].pass_end.push(starts + total)
+            }
+        }
+        return total
+    }
+    // Receiving, the way Linux does it: a read may run from earlier bytes into a message that carries open
+    // files, but never past the end of that message. So files arrive with their own message, not a later one.
+    let took = p.objs[o].took
+    let room = if p.objs[o].pass_end.is_empty() || p.objs[o].pass_end[0] <= took { NONE } else { p.objs[o].pass_end[0] - took }
+    for i in 0..count {
+        if !ready(mut p, iov + i * 16, 16, false) { return fault_code(EFAULT) }
+        let at = peek64(iov + i * 16)
+        let len = least(peek64(iov + i * 16 + 8), room - total)
+        if len == 0 { continue }
+        let got = read_fd(mut p, fd, at, len, NONE)
+        if got == BLOCK && (total > 0 || flags & 0x40 != 0) {
+            if total == 0 { return fault_code(EAGAIN) }
+            break
+        }
+        if got >> 63 == 1 {
+            if total == 0 { return got }
+            break
+        }
+        total += got
+        if got < len { break }
+    }
+    let out_len = 0u64
+    let cut = 0u64
+    // Due: every file whose message this read has reached.
+    let due = 0u64
+    for m in p.objs[o].pass_at { if m < took + total { due += 1 } }
+    if total > 0 && due > 0 {
+        let fits = if ctl != 0 && ctl_len >= 20 && ready(mut p, ctl, ctl_len, true) { (ctl_len - 16) / 4 } else { 0 }
+        let given = 0u64
+        for _ in 0..due {
+            let f = p.objs[o].passed.remove(0) ?? closed_fd()
+            let _ = p.objs[o].pass_at.remove(0) ?? 0
+            let _ = p.objs[o].pass_end.remove(0) ?? 0
+            let kind = f.kind
+            let node = f.node
+            let cell = f.cell
+            let made = if given < fits { new_fd(mut p, 0, Fd { kind: f.kind, node: f.node, pos: 0, flags: f.flags, text: f.text.clone(), cell: f.cell, cloexec: flags & 0x40000000 != 0 }) } else { NONE }
+            if made >> 63 == 1 {
+                // No room to hand it over: it is closed, and the receiver is told something was cut.
+                release(mut p, kind, node, cell)
+                cut = 8
+            } else {
+                poke32(ctl + 16 + given * 4, made.to_u32())
+                given += 1
+            }
+        }
+        if given > 0 {
+            poke64(ctl, 16 + given * 4)
+            poke32(ctl + 8, 1)
+            poke32(ctl + 12, 1)
+            out_len = (16 + given * 4 + 7) / 8 * 8
+            if out_len > ctl_len { out_len = ctl_len }
+        }
+    }
+    poke64(hdr + 40, out_len)
+    poke32(hdr + 48, cut.to_u32())
+    total
+}

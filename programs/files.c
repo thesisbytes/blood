@@ -26,6 +26,7 @@ int main(int argc, char **argv) {
         if (write(fd, "alpha\n", 6) != 6) return fail("write");
         close(fd);
         fd = open("/tmp/t/a.txt", O_WRONLY | O_APPEND); if (fd < 0 || write(fd, "beta\n", 5) != 5) return fail("append");
+        close(fd); fd = open("/tmp/t/a.txt", O_WRONLY);   // not the append one: there pwrite appends, on Linux and here
         if (pwrite(fd, "Z", 1, 100) != 1) return fail("pwrite past the end");
         close(fd);
         if (open("/tmp/t/a.txt", O_CREAT | O_EXCL | O_WRONLY, 0644) != -1) return fail("O_EXCL on an existing file");

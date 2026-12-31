@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")"
 W=build/disk; mkdir -p $W
 set --
-for p in hello threads hostile files flood events fetch rawkeys signals procs procs2 keeps; do
+for p in hello threads hostile files flood events fetch rawkeys signals procs procs2 keeps ptys; do
   if cc -O2 -static programs/$p.c -o $W/$p -lpthread -lm 2>/dev/null || cc -O2 programs/$p.c -o $W/$p -lpthread -lm; then set -- "$@" /bin/$p=$W/$p; fi
 done
 BB=$(command -v busybox || true)
@@ -17,8 +17,9 @@ else
   echo "no busybox here (sudo apt install busybox-static), skipping it"
 fi
 is_elf() { [ -f "$1" ] && [ "$(head -c 4 "$1" | tail -c 3)" = ELF ]; }
-# A real shell and git, which Claude's Bash tool needs. Scripts on PATH named bash or git don't count.
-for t in bash git; do
+# A real shell and git, which Claude's Bash tool needs, and tmux, which needs virtual terminals.
+# Scripts on PATH with these names don't count.
+for t in bash git tmux; do
   for c in /bin/$t /usr/bin/$t "$(command -v $t || true)"; do
     if [ -n "$c" ] && c=$(readlink -f "$c") && is_elf "$c"; then set -- "$@" /bin/$t="$c"; break; fi
   done
@@ -34,6 +35,17 @@ fi
 # git's templates for a new repository, so `git init` has nothing to warn about.
 if [ -d /usr/share/git-core/templates ]; then
   for f in $(find /usr/share/git-core/templates -type f ! -name '* *'); do set -- "$@" "$f=$f"; done
+fi
+# What full-screen programs need to know about terminals: the entries for the usual TERM names.
+for n in xterm xterm-256color screen screen-256color tmux tmux-256color linux vt100 ansi dumb; do
+  for d in /usr/share/terminfo /lib/terminfo /etc/terminfo; do
+    f=$d/$(printf %.1s "$n")/$n
+    if [ -f "$f" ]; then set -- "$@" "/usr/share/terminfo/$(printf %.1s "$n")/$n=$(readlink -f "$f")"; break; fi
+  done
+done
+# The UTF-8 locale that LANG=C.UTF-8 names. tmux refuses to start without one.
+if [ -d /usr/lib/locale/C.utf8 ]; then
+  for f in $(find /usr/lib/locale/C.utf8 -type f); do set -- "$@" "$f=$f"; done
 fi
 # The certificate authorities this machine trusts, in case a program wants them for TLS.
 [ -f /etc/ssl/certs/ca-certificates.crt ] && set -- "$@" /etc/ssl/certs/ca-certificates.crt=/etc/ssl/certs/ca-certificates.crt

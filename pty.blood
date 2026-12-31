@@ -1,0 +1,435 @@
+/// Virtual terminals: /dev/ptmx hands out a pair. What a program writes to the slave side (/dev/pts/N) the
+/// master reads; what the master writes arrives at the slave as typing, through the same line rules a real
+/// terminal has: line editing and echo, Ctrl-C as SIGINT to the foreground group, newline translation.
+/// This is what tmux, script and ssh-like programs stand on.
+///
+/// Not here: stopping jobs (Ctrl-Z, SIGTTIN, SIGTTOU), flow control (Ctrl-S), packet mode, and the timed
+/// reads of VTIME.
+namespace bloodos
+
+const MAX_PTYS: u64 = 64
+/// Bytes each direction of a terminal may hold.
+const PTY_ROOM: u64 = 65536
+const ENXIO: u64 = 6
+
+/// `out`: bytes on their way to the master. `inp`: bytes ready for the slave to read; in line mode `marks`
+/// holds the length of each finished line, so one read gives one line. `line`: the line being typed.
+/// `opened`: the slave side was opened at least once (after that, no slave left means hung up).
+struct Pty {
+    used: bool
+    masters: u64
+    slaves: u64
+    opened: bool
+    out: Vec<u8>
+    out_head: u64
+    inp: Vec<u8>
+    in_head: u64
+    marks: Vec<u64>
+    line: Vec<u8>
+    iflag: u64
+    oflag: u64
+    cflag: u64
+    lflag: u64
+    cc: Vec<u8>
+    rows: u64
+    cols: u64
+    xpix: u64
+    ypix: u64
+    fg: u64
+    sid: u64
+    gen: u64
+}
+
+fn empty_pty() -> Pty {
+    Pty { used: false, masters: 0, slaves: 0, opened: false, out: [], out_head: 0, inp: [], in_head: 0, marks: [], line: [],
+          iflag: 0x500, oflag: 5, cflag: 0xBF, lflag: 0x8A3B, cc: [3, 0x1C, 0x7F, 0x15, 4, 0, 1, 0, 0x11, 0x13, 0x1A, 0, 0x12, 0x0F, 0x17, 0x16, 0, 0, 0],
+          rows: 24, cols: 80, xpix: 0, ypix: 0, fg: 0, sid: 0, gen: 0 }
+}
+
+/// Which terminal a file number is, or NONE if it is not one of these.
+fn pty_of(p: Proc, fd: u64) -> u64 {
+    match p.fds[fd].kind { .PtyM | .PtyS => p.fds[fd].node, _ => NONE }
+}
+
+fn is_master(p: Proc, fd: u64) -> bool {
+    match p.fds[fd].kind { .PtyM => true, _ => false }
+}
+
+fn out_waiting(t: Pty) -> u64 { t.out.len() - t.out_head }
+fn in_waiting(t: Pty) -> u64 { t.inp.len() - t.in_head }
+
+/// Opens /dev/ptmx: a new terminal, and its master side.
+fn pty_new(mut p: Proc, how: u64) -> u64 {
+    let i = NONE
+    for k in 0..p.ptys.len() { if !p.ptys[k].used && i == NONE { i = k } }
+    if i == NONE {
+        if p.ptys.len() >= MAX_PTYS { return fault_code(ENOSPC) }
+        i = p.ptys.len()
+        p.ptys.push(empty_pty())
+    }
+    p.ptys[i] = empty_pty()
+    p.ptys[i].used = true
+    p.ptys[i].masters = 1
+    let fd = new_fd(mut p, 0, Fd { kind: .PtyM, node: i, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 })
+    if fd >> 63 == 1 { p.ptys[i] = empty_pty() }
+    fd
+}
+
+/// Makes terminal `i` the caller's controlling terminal, the one /dev/tty means and Ctrl-C comes from.
+fn pty_control(mut p: Proc, i: u64) {
+    p.tasks[p.task].ctty = i + 1
+    p.ptys[i].sid = p.tasks[p.task].sid
+    p.ptys[i].fg = p.tasks[p.task].pgid
+}
+
+/// Opens the slave side of terminal `i`.
+fn pty_slave(mut p: Proc, i: u64, how: u64) -> u64 {
+    if i >= p.ptys.len() || !p.ptys[i].used || p.ptys[i].masters == 0 { return fault_code(EIO) }
+    let fd = new_fd(mut p, 0, Fd { kind: .PtyS, node: i, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 })
+    if fd >> 63 == 1 { return fd }
+    p.ptys[i].slaves += 1
+    p.ptys[i].opened = true
+    p.ptys[i].gen += 1
+    // A session leader with no terminal takes the first one it opens, unless it says O_NOCTTY.
+    let me = p.tasks[p.task]
+    if how & 0x100 == 0 && me.ctty == NONE && me.sid == me.pid { pty_control(mut p, i) }
+    fd
+}
+
+/// A signal for everyone in the terminal's foreground group.
+fn pty_signal(mut p: Proc, i: u64, sig: u64) {
+    let group = p.ptys[i].fg
+    if group < 2 { return }
+    let _ = signal_to(mut p, NONE - group + 1, 0, sig, true)
+}
+
+/// One byte toward the master, as the slave's output or as echo. Dropped when the master is not reading.
+fn pty_out(mut p: Proc, i: u64, b: u8) {
+    if out_waiting(p.ptys[i]) >= PTY_ROOM + 4096 { return }
+    if b == '\n' && p.ptys[i].oflag & 5 == 5 { p.ptys[i].out.push(13) }
+    p.ptys[i].out.push(b)
+}
+
+fn pty_echo(mut p: Proc, i: u64, b: u8) {
+    let l = p.ptys[i].lflag
+    if l & 8 == 0 {
+        if b == '\n' && l & 0x40 != 0 { pty_out(mut p, i, b) }
+        return
+    }
+    if b < 32 && b != '\n' && b != 9 && l & 0x200 != 0 {
+        p.ptys[i].out.push('^')
+        p.ptys[i].out.push(b + 64)
+    } else {
+        pty_out(mut p, i, b)
+    }
+}
+
+/// Takes the last character off the line being typed, and off the screen.
+fn pty_erase(mut p: Proc, i: u64) -> bool {
+    if p.ptys[i].line.is_empty() { return false }
+    let last = p.ptys[i].line.pop() ?? 0
+    // A UTF-8 character is several bytes: take them all.
+    while last >= 0x80 && last < 0xC0 && !p.ptys[i].line.is_empty() { last = p.ptys[i].line.pop() ?? 0 }
+    let l = p.ptys[i].lflag
+    if l & 8 != 0 && l & 0x10 != 0 {
+        let wide: u64 = if last < 32 && last != 9 && l & 0x200 != 0 { 2 } else { 1 }
+        for _ in 0..wide { for c in [8u8, 32u8, 8u8] { p.ptys[i].out.push(c) } }
+    }
+    true
+}
+
+/// Hands the typed line to the slave. `also` is the byte that ended it, or NONE for end-of-file.
+fn pty_finish(mut p: Proc, i: u64, also: u64) {
+    if also != NONE { p.ptys[i].line.push(also.to_u8()) }
+    let n = p.ptys[i].line.len()
+    // Lines nobody reads pile up only so far: an endless run of Ctrl-D must not grow the list for ever.
+    if p.ptys[i].marks.len() >= 4096 || in_waiting(p.ptys[i]) + n > PTY_ROOM + 4096 {
+        p.ptys[i].line = []
+        return
+    }
+    for k in 0..n { p.ptys[i].inp.push(p.ptys[i].line[k]) }
+    p.ptys[i].marks.push(n)
+    p.ptys[i].line = []
+}
+
+/// One byte typed at the master, through the terminal's input rules.
+fn pty_typed(mut p: Proc, i: u64, raw: u8) {
+    let b = raw
+    let f = p.ptys[i].iflag
+    let l = p.ptys[i].lflag
+    if f & 0x20 != 0 { b = b & 0x7F }
+    if b == 13 {
+        if f & 0x80 != 0 { return }
+        if f & 0x100 != 0 { b = '\n' }
+    } else if b == '\n' && f & 0x40 != 0 {
+        b = 13
+    }
+    let code = b.to_u64()
+    if l & 1 != 0 && code != 0 {
+        // Ctrl-C and Ctrl-\ become signals; what was typed so far is thrown away.
+        let sig: u64 = if b == p.ptys[i].cc[0] { 2 } else if b == p.ptys[i].cc[1] { 3 } else { 0 }
+        if sig != 0 {
+            pty_echo(mut p, i, b)
+            if l & 0x80 == 0 {
+                p.ptys[i].line = []
+                p.ptys[i].inp = []
+                p.ptys[i].in_head = 0
+                p.ptys[i].marks = []
+            }
+            pty_signal(mut p, i, sig)
+            return
+        }
+        // Ctrl-Z would stop the job; there is no stopping here, so it is swallowed.
+        if b == p.ptys[i].cc[10] { return }
+    }
+    if l & 2 == 0 {
+        if in_waiting(p.ptys[i]) < PTY_ROOM { p.ptys[i].inp.push(b) }
+        pty_echo(mut p, i, b)
+        return
+    }
+    if code != 0 && (b == p.ptys[i].cc[2] || b == 8) {
+        let _ = pty_erase(mut p, i)
+    } else if code != 0 && b == p.ptys[i].cc[3] {
+        while pty_erase(mut p, i) {}
+    } else if code != 0 && b == p.ptys[i].cc[14] {
+        // Ctrl-W: the last word.
+        while !p.ptys[i].line.is_empty() && p.ptys[i].line[p.ptys[i].line.len() - 1] == ' ' { let _ = pty_erase(mut p, i) }
+        while !p.ptys[i].line.is_empty() && p.ptys[i].line[p.ptys[i].line.len() - 1] != ' ' { let _ = pty_erase(mut p, i) }
+    } else if code != 0 && b == p.ptys[i].cc[4] {
+        pty_finish(mut p, i, NONE)
+    } else if b == '\n' || (code != 0 && (b == p.ptys[i].cc[11] || b == p.ptys[i].cc[16])) {
+        pty_echo(mut p, i, b)
+        pty_finish(mut p, i, code)
+    } else if p.ptys[i].line.len() < 4095 {
+        p.ptys[i].line.push(b)
+        pty_echo(mut p, i, b)
+    }
+}
+
+/// Drops `n` read bytes from the front of a buffer.
+fn pty_took(mut data: Vec<u8>, mut head: u64, n: u64) {
+    if head + n == data.len() {
+        data = []
+        head = 0
+    } else if head + n > 32768 {
+        data = data.slice(head + n, data.len())
+        head = 0
+    } else {
+        head += n
+    }
+}
+
+fn pty_read(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    let i = p.fds[fd].node
+    let wait = p.fds[fd].flags & 0x800 == 0
+    if is_master(p, fd) {
+        let have = out_waiting(p.ptys[i])
+        if have == 0 {
+            // Every program that had the terminal open is gone: that is the end, said as an error.
+            if p.ptys[i].opened && p.ptys[i].slaves == 0 { return fault_code(EIO) }
+            if len == 0 { return 0 }
+            return if wait { BLOCK } else { fault_code(EAGAIN) }
+        }
+        let n = least(len, have)
+        if !ready(mut p, at, n, true) { return fault_code(EFAULT) }
+        let head = p.ptys[i].out_head
+        for k in 0..n { poke8(at + k, p.ptys[i].out[head + k]) }
+        pty_took(mut p.ptys[i].out, mut p.ptys[i].out_head, n)
+        p.ptys[i].gen += 1
+        return n
+    }
+    let have = in_waiting(p.ptys[i])
+    let line_mode = p.ptys[i].lflag & 2 != 0
+    let n = least(len, have)
+    if !p.ptys[i].marks.is_empty() {
+        // One finished line per read. An empty one is end-of-file, said once.
+        let first = p.ptys[i].marks[0]
+        n = least(len, first)
+        if n == first { let _ = p.ptys[i].marks.remove(0) ?? 0 } else { p.ptys[i].marks[0] = first - n }
+    } else if have == 0 {
+        if p.ptys[i].masters == 0 || len == 0 { return 0 }
+        // VMIN 0 means "whatever is there, even nothing".
+        if !line_mode && p.ptys[i].cc[6] == 0 { return 0 }
+        return if wait { BLOCK } else { fault_code(EAGAIN) }
+    }
+    if n == 0 { return 0 }
+    if !ready(mut p, at, n, true) { return fault_code(EFAULT) }
+    let head = p.ptys[i].in_head
+    for k in 0..n { poke8(at + k, p.ptys[i].inp[head + k]) }
+    pty_took(mut p.ptys[i].inp, mut p.ptys[i].in_head, n)
+    p.ptys[i].gen += 1
+    n
+}
+
+fn pty_write(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    let i = p.fds[fd].node
+    let wait = p.fds[fd].flags & 0x800 == 0
+    if len == 0 { return 0 }
+    if is_master(p, fd) {
+        // Typing. Take what there is room for; with no reader on the other side it piles up to a limit.
+        let room = if in_waiting(p.ptys[i]) + p.ptys[i].line.len() < PTY_ROOM { PTY_ROOM - in_waiting(p.ptys[i]) - p.ptys[i].line.len() } else { 0 }
+        if room == 0 { return if wait { BLOCK } else { fault_code(EAGAIN) } }
+        let n = least(len, least(room, 4096))
+        if !ready(mut p, at, n, false) { return fault_code(EFAULT) }
+        for k in 0..n { pty_typed(mut p, i, peek8(at + k).to_u8()) }
+        p.ptys[i].gen += 1
+        return n
+    }
+    if p.ptys[i].masters == 0 { return fault_code(EIO) }
+    let used = out_waiting(p.ptys[i])
+    if used >= PTY_ROOM { return if wait { BLOCK } else { fault_code(EAGAIN) } }
+    let n = least(len, PTY_ROOM - used)
+    if !ready(mut p, at, n, false) { return fault_code(EFAULT) }
+    for k in 0..n { pty_out(mut p, i, peek8(at + k).to_u8()) }
+    p.ptys[i].gen += 1
+    n
+}
+
+/// Poll bits for either side: 1 read, 4 write, 0x10 hung up.
+fn pty_events(p: Proc, fd: u64) -> u64 {
+    let t = p.ptys[p.fds[fd].node]
+    if is_master(p, fd) {
+        let gone = t.opened && t.slaves == 0
+        return (if out_waiting(t) > 0 { 1 } else { 0 }) | (if in_waiting(t) + t.line.len() < PTY_ROOM { 4 } else { 0 }) | (if gone { 0x10 } else { 0 })
+    }
+    if t.masters == 0 { return 0x11 }
+    let readable = !t.marks.is_empty() || (t.lflag & 2 == 0 && in_waiting(t) > 0)
+    (if readable { 1 } else { 0 }) | (if out_waiting(t) < PTY_ROOM { 4 } else { 0 })
+}
+
+/// One side was closed for the last time by this file number.
+fn pty_close(mut p: Proc, master: bool, i: u64) {
+    if master {
+        p.ptys[i].masters -= 1
+        if p.ptys[i].masters == 0 {
+            // The terminal is gone: its session hears SIGHUP, as when a window is closed.
+            let sid = p.ptys[i].sid
+            pty_signal(mut p, i, 1)
+            if sid >= 2 && sid != p.ptys[i].fg { let _ = signal_to(mut p, sid, 0, 1, true) }
+        }
+    } else {
+        p.ptys[i].slaves -= 1
+    }
+    p.ptys[i].gen += 1
+    if p.ptys[i].masters == 0 && p.ptys[i].slaves == 0 {
+        for k in 0..p.tasks.len() { if p.tasks[k].ctty == i + 1 { p.tasks[k].ctty = NONE } }
+        p.ptys[i] = empty_pty()
+    }
+}
+
+/// Terminal settings and questions, for either side of terminal `i`.
+fn pty_ioctl(mut p: Proc, fd: u64, what: u64, at: u64) -> u64 needs { Hw, std.Unsafe } {
+    let i = p.fds[fd].node
+    match what {
+        0x5401 => {
+            if !zero(mut p, at, 36) { return fault_code(EFAULT) }
+            poke32(at, p.ptys[i].iflag.to_u32())
+            poke32(at + 4, p.ptys[i].oflag.to_u32())
+            poke32(at + 8, p.ptys[i].cflag.to_u32())
+            poke32(at + 12, p.ptys[i].lflag.to_u32())
+            for k in 0..19 { poke8(at + 17 + k, p.ptys[i].cc[k]) }
+            0
+        },
+        0x5402 | 0x5403 | 0x5404 => {
+            if !ready(mut p, at, 36, false) { return fault_code(EFAULT) }
+            let was_lines = p.ptys[i].lflag & 2 != 0
+            p.ptys[i].iflag = peek32(at)
+            p.ptys[i].oflag = peek32(at + 4)
+            p.ptys[i].cflag = peek32(at + 8)
+            p.ptys[i].lflag = peek32(at + 12)
+            for k in 0..19 { p.ptys[i].cc[k] = peek8(at + 17 + k).to_u8() }
+            if what == 0x5404 {
+                p.ptys[i].inp = []
+                p.ptys[i].in_head = 0
+                p.ptys[i].marks = []
+                p.ptys[i].line = []
+            } else if was_lines && p.ptys[i].lflag & 2 == 0 {
+                // Leaving line mode: what was typed so far is readable at once, and line ends no longer matter.
+                let n = p.ptys[i].line.len()
+                for k in 0..n { p.ptys[i].inp.push(p.ptys[i].line[k]) }
+                p.ptys[i].line = []
+                p.ptys[i].marks = []
+            }
+            p.ptys[i].gen += 1
+            0
+        },
+        0x5413 => {
+            if !zero(mut p, at, 8) { return fault_code(EFAULT) }
+            poke16(at, p.ptys[i].rows.to_u16())
+            poke16(at + 2, p.ptys[i].cols.to_u16())
+            poke16(at + 4, p.ptys[i].xpix.to_u16())
+            poke16(at + 6, p.ptys[i].ypix.to_u16())
+            0
+        },
+        0x5414 => {
+            if !ready(mut p, at, 8, false) { return fault_code(EFAULT) }
+            let changed = p.ptys[i].rows != peek16(at) || p.ptys[i].cols != peek16(at + 2)
+            p.ptys[i].rows = peek16(at)
+            p.ptys[i].cols = peek16(at + 2)
+            p.ptys[i].xpix = peek16(at + 4)
+            p.ptys[i].ypix = peek16(at + 6)
+            // The programs in the terminal are told its size changed.
+            if changed { pty_signal(mut p, i, 28) }
+            0
+        },
+        0x540F => if store32(mut p, at, if p.ptys[i].fg == 0 { 0x7FFFFFFF } else { p.ptys[i].fg }) { 0 } else { fault_code(EFAULT) },
+        0x5410 => {
+            if !ready(mut p, at, 4, false) { return fault_code(EFAULT) }
+            let group = peek32(at)
+            let found = false
+            for t in p.tasks { if t.used && t.pgid == group { found = true } }
+            if !found { return fault_code(EPERM) }
+            p.ptys[i].fg = group
+            0
+        },
+        0x5429 => if store32(mut p, at, p.ptys[i].sid) { 0 } else { fault_code(EFAULT) },
+        0x540E => {
+            // Only a session leader without a terminal may take one.
+            let me = p.tasks[p.task]
+            if me.sid != me.pid { return fault_code(EPERM) }
+            if me.ctty != NONE && me.ctty != i + 1 { return fault_code(EPERM) }
+            pty_control(mut p, i)
+            0
+        },
+        0x5422 => {
+            if p.tasks[p.task].ctty != i + 1 { return fault_code(ENOTTY) }
+            p.tasks[p.task].ctty = NONE
+            0
+        },
+        0x80045430 => if store32(mut p, at, i) { 0 } else { fault_code(EFAULT) },
+        0x80045439 => if store32(mut p, at, 0) { 0 } else { fault_code(EFAULT) },
+        0x5441 => pty_slave(mut p, i, at),
+        0x540B => {
+            // Throw away what is waiting: 0 typed, 1 printed, 2 both.
+            if at == 0 || at == 2 {
+                p.ptys[i].inp = []
+                p.ptys[i].in_head = 0
+                p.ptys[i].marks = []
+                p.ptys[i].line = []
+            }
+            if at == 1 || at == 2 {
+                p.ptys[i].out = []
+                p.ptys[i].out_head = 0
+            }
+            p.ptys[i].gen += 1
+            0
+        },
+        0x5411 => if store32(mut p, at, if is_master(p, fd) { in_waiting(p.ptys[i]) } else { out_waiting(p.ptys[i]) }) { 0 } else { fault_code(EFAULT) },
+        // Unlock, break, flow control, packet mode, exclusive use, line discipline: accepted, nothing to do.
+        0x40045431 | 0x5409 | 0x540A | 0x5420 | 0x540C | 0x540D | 0x5423 | 0x5425 | 0x5428 => 0,
+        0x5424 => if store32(mut p, at, 0) { 0 } else { fault_code(EFAULT) },
+        _ => fault_code(ENOTTY),
+    }
+}
+
+/// The path a terminal file number goes by, for /proc/self/fd and ttyname.
+fn pty_path(p: Proc, fd: u64) -> str {
+    if is_master(p, fd) { "/dev/ptmx" } else { "/dev/pts/${p.fds[fd].node}" }
+}
+
+/// Which terminal "/dev/pts/N" names, or NONE.
+fn pty_named(p: Proc, path: str) -> u64 {
+    if !path.starts_with("/dev/pts/") || path.len() < 10 || path.len() > 12 { return NONE }
+    let i = std.num.parse_u64(path[9..path.len()]) catch { _ => NONE }
+    if i < p.ptys.len() && p.ptys[i].used { i } else { NONE }
+}

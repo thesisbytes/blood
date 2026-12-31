@@ -29,10 +29,22 @@ struct Obj {
     until: u64
     every: u64
     watch: Vec<Watch>
+    /// Local sockets (unix.blood): the path it is bound to, whether it listens, and the far ends waiting to be
+    /// accepted. `wrote` and `took` count the bytes ever put in and taken out of `data`; `passed` are open files
+    /// in flight to this end; each came with the bytes from `pass_at` up to `pass_end`.
+    name: str
+    listening: bool
+    queue: Vec<u64>
+    wrote: u64
+    took: u64
+    passed: Vec<Fd>
+    pass_at: Vec<u64>
+    pass_end: Vec<u64>
 }
 
 fn empty_obj() -> Obj {
-    Obj { used: false, readers: 0, writers: 0, gen: 0, count: 0, flag: 0, data: [], head: 0, peer: NONE, closed: false, until: NONE, every: 0, watch: [] }
+    Obj { used: false, readers: 0, writers: 0, gen: 0, count: 0, flag: 0, data: [], head: 0, peer: NONE, closed: false, until: NONE, every: 0, watch: [],
+          name: "", listening: false, queue: [], wrote: 0, took: 0, passed: [], pass_at: [], pass_end: [] }
 }
 
 fn new_obj(mut p: Proc) -> u64 {
@@ -85,7 +97,6 @@ fn close_fd(mut p: Proc, fd: u64) needs { Hw, std.Unsafe } {
     let kind = p.fds[fd].kind
     let o = p.fds[fd].node
     let cell = p.fds[fd].cell
-    if cell != NONE { p.cell_refs[cell] -= 1 }
     p.fds[fd] = closed_fd()
     // Epoll sets stop watching a closed file number.
     for i in 0..p.objs.len() {
@@ -94,7 +105,18 @@ fn close_fd(mut p: Proc, fd: u64) needs { Hw, std.Unsafe } {
         for w in p.objs[i].watch { if w.fd != fd || w.task != p.task { keep.push(w) } }
         if keep.len() != p.objs[i].watch.len() { p.objs[i].watch = keep }
     }
-    match kind { .Net => sock_close(mut p.net, o), _ => {} }
+    release(mut p, kind, o, cell)
+}
+
+/// Lets go of what one file number referred to. Also used for open files that were in flight on a socket.
+fn release(mut p: Proc, kind: Kind, o: u64, cell: u64) needs { Hw, std.Unsafe } {
+    if cell != NONE { p.cell_refs[cell] -= 1 }
+    match kind {
+        .Net => sock_close(mut p.net, o),
+        .PtyM => pty_close(mut p, true, o),
+        .PtyS => pty_close(mut p, false, o),
+        _ => {},
+    }
     if has_obj(kind) {
         p.objs[o].gen += 1
         match kind {
@@ -103,6 +125,10 @@ fn close_fd(mut p: Proc, fd: u64) needs { Hw, std.Unsafe } {
         }
         let peer = p.objs[o].peer
         let last = p.objs[o].readers == 0 && p.objs[o].writers == 0
+        if last {
+            if p.objs[o].listening { unix_unlisten(mut p, o) }
+            unix_drop_passed(mut p, o)
+        }
         if last && peer != NONE {
             // One end of a socket pair: the other end sees it hang up, and both go once both are closed.
             p.objs[o].closed = true
@@ -148,7 +174,10 @@ fn events_of(mut p: Proc, fd: u64) -> u64 needs { Hw } {
         },
         .PipeR => (if waiting(p, o) > 0 { 1 } else { 0 }) | (if p.objs[o].writers == 0 { 0x10 } else { 0 }),
         .PipeW => if p.objs[o].readers == 0 { 8 } else if waiting(p, o) < PIPE_ROOM { 4 } else { 0 },
+        .PtyM | .PtyS => pty_events(p, fd),
         .Sock => {
+            // A listener is readable when someone is waiting to be accepted.
+            if p.objs[o].listening { return if p.objs[o].queue.is_empty() { 0 } else { 1 } }
             let peer = p.objs[o].peer
             let hung = peer == NONE || p.objs[peer].closed
             let bits = if waiting(p, o) > 0 || hung || p.objs[o].closed { 1 } else { 0 }
@@ -165,6 +194,7 @@ fn gen_of(p: Proc, fd: u64) -> u64 {
         .Console => p.tty_gen,
         .Event | .Timer | .PipeR | .PipeW | .Sock => p.objs[p.fds[fd].node].gen,
         .Net => p.net.socks[p.fds[fd].node].gen,
+        .PtyM | .PtyS => p.ptys[p.fds[fd].node].gen,
         _ => 0,
     }
 }
@@ -193,6 +223,7 @@ fn stream_read(mut p: Proc, fd: u64, at: u64, len: u64, wait: bool) -> u64 needs
     } else {
         p.objs[o].head = head + n
     }
+    p.objs[o].took += n
     // Room just opened up for whoever writes into this buffer.
     if peer == NONE { p.objs[o].gen += 1 } else { p.objs[peer].gen += 1 }
     n
@@ -212,6 +243,7 @@ fn stream_write(mut p: Proc, fd: u64, at: u64, len: u64, wait: bool) -> u64 need
     let n = least(len, PIPE_ROOM - used)
     if !ready(mut p, at, n, false) { return fault_code(EFAULT) }
     for i in 0..n { p.objs[to].data.push(peek8(at + i).to_u8()) }
+    p.objs[to].wrote += n
     p.objs[to].gen += 1
     n
 }

@@ -41,11 +41,14 @@ struct Keep {
     files: u64
     bytes: u64
     told: bool
+    /// Saves that failed since boot, and why the last one did.
+    fails: u64
+    last_fail: str
 }
 
 fn empty_keep() -> Keep {
     Keep { on: false, io: 0, ring: 0, size: 0, seen: 0, req: 0, buf: 0, flush: false, sectors: 0, slot: 0, active: NONE, seq: 0,
-           why: "", note: "", saved: 0, last: 0, took: 0, files: 0, bytes: 0, told: false }
+           why: "", note: "", saved: 0, last: 0, took: 0, files: 0, bytes: 0, told: false, fails: 0, last_fail: "" }
 }
 
 // ---- The drive: legacy virtio-blk over PCI port I/O, polled ----
@@ -219,6 +222,8 @@ fn kept(d: Disk, n: u64) -> bool {
     let node = d.nodes[n]
     if node.gone || node.path.is_empty() || node.path == "/" { return false }
     if node.path == "/tmp" || node.path.starts_with("/tmp/") { return false }
+    // A socket's name means nothing after a restart.
+    if node.mode & 0xF000 == 0xC000 { return false }
     node.made || (node.ram && !is_dir(d, n))
 }
 
@@ -346,7 +351,8 @@ fn copy_seq(mut k: Keep, which: u64) -> u64 needs { Hw, std.Unsafe } {
 }
 
 /// Reads one copy. With `into` false it only checks every checksum; with true it puts the files in memory.
-/// Returns 0 if the copy is damaged, 1 if all is well, 2 if some files did not fit in memory.
+/// Returns 0 if the copy is damaged, 1 if all is well, 2 if some files did not fit in memory, 3 if the
+/// list names something that has no folder to go in.
 fn copy_read(mut k: Keep, mut d: Disk, which: u64, into: bool) -> u64 needs { Hw, std.Unsafe } {
     if copy_seq(mut k, which) == 0 { return 0 }
     let base = copy_start(k, which)
@@ -404,9 +410,15 @@ fn copy_read(mut k: Keep, mut d: Disk, which: u64, into: bool) -> u64 needs { Hw
         } else if !path.starts_with("/") || path.contains("//") {
             // Not a path this kernel would have written; leave it out.
         } else if kind == 0x4000 {
-            if !d.index.contains(path) && disk_create(mut d, path, mode, "") >> 63 == 1 { result = 2 }
+            if !d.index.contains(path) {
+                let made = disk_create(mut d, path, mode, "")
+                if made >> 63 == 1 { result = if made == fault_code(ENOSPC) { 2 } else { 3 } }
+            }
         } else if kind == 0xA000 {
-            if !d.index.contains(path) && disk_create(mut d, path, mode, link) >> 63 == 1 { result = 2 }
+            if !d.index.contains(path) {
+                let made = disk_create(mut d, path, mode, link)
+                if made >> 63 == 1 { result = if made == fault_code(ENOSPC) { 2 } else { 3 } }
+            }
         } else if kind == 0x8000 {
             let n = d.index.lookup(path) ?? NONE
             if n == NONE { n = disk_create(mut d, path, mode, "") }
@@ -455,7 +467,8 @@ fn keep_load(mut k: Keep, mut d: Disk) needs { Hw, std.Unsafe } {
         let got = copy_read(mut k, mut d, which, true)
         k.active = which
         k.seq = if seqs[0] > seqs[1] { seqs[0] } else { seqs[1] }
-        if got != 1 { k.why = "not every kept file fits in memory; nothing will be saved, so nothing is lost" }
+        if got == 3 { k.why = "its list names something that cannot be put back (no folder to put it in); nothing will be saved, so nothing is lost" }
+        else if got != 1 { k.why = "not every kept file fits in memory; nothing will be saved, so nothing is lost" }
         if damaged > 0 { k.note = "the newest save was damaged; this is the one before it" }
         k.saved = d.changes
         return
@@ -468,13 +481,19 @@ fn keep_load(mut k: Keep, mut d: Disk) needs { Hw, std.Unsafe } {
 /// Saves if anything changed. `must`: someone asked (fsync); otherwise it waits its turn, so that a program
 /// writing all the time spends about a tenth of its time saving. Returns 0 or an error code.
 fn keep_sync(mut k: Keep, d: Disk, mut con: Con, must: bool) -> u64 needs { Hw, std.Unsafe } {
-    if !k.on || !k.why.is_empty() || d.changes == k.saved { return 0 }
+    // No drive at all: files are in memory by design, and there is nothing to report. A drive that is there
+    // but refused or broken is different: whoever asked for a sync must hear that nothing is being saved.
+    if !k.on && k.why.is_empty() { return 0 }
+    if !k.on || !k.why.is_empty() { return if must { fault_code(EIO) } else { 0 } }
+    if d.changes == k.saved { return 0 }
     if !must && Hw.info(12) < k.last + 1000 + k.took * 10 { return 0 }
     let r = keep_save(mut k, d)
     if r == 0 {
         k.told = false
         return 0
     }
+    k.fails += 1
+    k.last_fail = if r == fault_code(ENOSPC) { "the kept files did not fit on the drive" } else if r == fault_code(ENOMEM) { "out of memory" } else { "the drive failed" }
     // Try again later, not at once.
     k.last = Hw.info(12)
     if !k.told {
@@ -490,5 +509,6 @@ fn keep_text(k: Keep) -> str {
     let room = k.slot * 512 / 1048576
     let state = if !k.why.is_empty() { "NOT SAVING: ${k.why}" } else if k.seq == 0 { "nothing saved yet" } else { "save ${k.seq}: ${k.files} files, ${k.bytes / 1024} KiB" }
     let extra = if k.note.is_empty() || k.note == "new" { "" } else { " (${k.note})" }
-    "keep: ${k.sectors / 2048} MiB drive, room for $room MiB of files. $state$extra\n"
+    let failed = if k.fails == 0 { "" } else { " ${k.fails} saves failed since boot, the last because ${k.last_fail}." }
+    "keep: ${k.sectors / 2048} MiB drive, room for $room MiB of files. $state$extra$failed\n"
 }

@@ -31,6 +31,8 @@ struct Task {
     /// When SIGALRM is next due, in milliseconds since boot (0: never), and how often it repeats (0: once).
     alarm: u64
     every: u64
+    /// The controlling terminal: 0 the console, N + 1 virtual terminal N, NONE for none.
+    ctty: u64
 }
 
 fn closed_fd() -> Fd { Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "", cell: NONE, cloexec: false } }
@@ -56,6 +58,8 @@ fn hold_fd(mut p: Proc, f: Fd) {
         .Net => p.net.socks[f.node].refs += 1,
         .PipeW => p.objs[f.node].writers += 1,
         .Event | .Epoll | .PipeR | .Sock | .Timer => p.objs[f.node].readers += 1,
+        .PtyM => p.ptys[f.node].masters += 1,
+        .PtyS => p.ptys[f.node].slaves += 1,
         _ => {},
     }
 }
@@ -208,7 +212,7 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     for a in p.acts { acts.push(a) }
     let child = Task {
         used: true, pid, ppid: p.tasks[me].pid, pgid: p.tasks[me].pgid, sid: p.tasks[me].sid, space: s, fds: move fds,
-        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0,
+        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0, ctty: p.tasks[me].ctty,
     }
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && k == NONE { k = i } }
