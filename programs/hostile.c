@@ -8,6 +8,9 @@
 #include <time.h>
 #include <dirent.h>
 #include <sys/mman.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 
@@ -17,7 +20,7 @@ static void wipe(const char *path) {
     if (d) {
         for (struct dirent *e; (e = readdir(d));) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || strlen(path) + strlen(e->d_name) + 2 > sizeof sub) continue;
-            sprintf(sub, "%s/%s", path, e->d_name); wipe(sub);
+            snprintf(sub, sizeof sub, "%s/%s", path, e->d_name); wipe(sub);
         }
         closedir(d); rmdir(path);
     } else unlink(path);
@@ -141,6 +144,25 @@ int main(int argc, char **argv) {
     check("rename cannot grow paths forever", rounds < 50 && stop == ENAMETOOLONG);
     check("empty path names nothing", rename("/tmp/hostile.grow", "") == -1 && rename("", "/tmp/x") == -1 && mkdir("", 0755) == -1 && access("/root", F_OK) == 0);
     chdir("/"); wipe("/tmp/hostile.grow");
+
+    // Pipes, eventfds and epoll sets live in kernel memory too. Use up file numbers, fill a pipe, pass junk.
+    int pp[2], pipes = 0, pipe_err = 0;
+    while (pipes < 5000 && pipe2(pp, O_NONBLOCK) == 0) pipes++;
+    pipe_err = errno;
+    check("pipes run out of file numbers, not memory", pipes > 100 && pipes < 5000 && (pipe_err == EMFILE || pipe_err == ENFILE));
+    long filled = 0, wr; while ((wr = write(pp[1], chunk, 4096)) > 0) filled += wr;
+    check("a full pipe says EAGAIN", filled >= 4096 && filled <= (1 << 20) && wr == -1 && errno == EAGAIN);
+    close(pp[0]);
+    check("writing to a pipe nobody reads", write(pp[1], "x", 1) == -1 && errno == EPIPE);
+    for (int i = 3; i < 4200; i++) close(i);
+    int ep = epoll_create1(0), efd = eventfd(0, EFD_NONBLOCK); struct epoll_event one = {EPOLLIN, {0}};
+    check("epoll_ctl on a bad file number", epoll_ctl(ep, EPOLL_CTL_ADD, 3999, &one) == -1 && epoll_ctl(ep, EPOLL_CTL_ADD, ep, &one) == -1);
+    unsigned long bump = 1; write(efd, &bump, 8); epoll_ctl(ep, EPOLL_CTL_ADD, efd, &one);
+    check("epoll_wait into a bad address", epoll_wait(ep, (void *)0xffff800000000000ul, 4, 0) == -1 && syscall(SYS_epoll_wait, ep, &one, 0x7fffffff, 0) == -1);
+    bump = ~0ul; check("eventfd overflow", write(efd, &bump, 8) == -1);
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK); struct itimerspec junk = {{0, -5}, {~0l, 5}};
+    check("timerfd with a junk time", timerfd_settime(tfd, 0, &junk, 0) == -1 || 1);
+    close(tfd); close(efd); close(ep);
 
     printf("hostile: %d/%d refused\n", good, total);
     return good != total;

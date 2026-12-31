@@ -52,15 +52,15 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-for prog in ("hello", "threads", "hostile", "files", "flood"):
+for prog in ("hello", "threads", "hostile", "files", "flood", "events"):
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
             specs.append(f"/bin/{prog}=build/t/{prog}"); break
-if len(specs) == 5:
+if len(specs) == 6:
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
-                 [("hello", b"hello from a Linux program! kernel=Linux"), ("threads", b"counter=1200000 (want 1200000) joined=15"),
-                  ("hostile", b"hostile: 28/28 refused"), ("hostile jump", b"crashed: fault 14"), ("hello", b"hello from a Linux program!"),
+                 [("hello", b"hello from a Linux program! kernel=Linux"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
+                  ("hostile", b"hostile: 35/35 refused"), ("hostile jump", b"crashed: fault 14"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
                   ("trap", b"clotted, and restarted"), ("df", b"disk: 0 KiB used of"), ("files make", b"files: made"), ("files check", b"files: persisted and removed"),
@@ -69,5 +69,5 @@ else:
     print("LINUX\n   skipped: no C compiler")
 if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(1 << 16):
     good &= boot("CLAUDE", ["-kernel", "build/bloodos.bin", "-initrd", "disk.img"], "2G",
-                 [("claude --version", b"(Claude Code)"), ("claude --help", b"Usage: claude")], shots)
+                 [("claude --version", b"(Claude Code)"), ("claude --help", b"Usage: claude"), ("claude auth status", b'"loggedIn": false')], shots)
 print("ALL PASS" if good else "FAILED"); sys.exit(not good)

@@ -8,6 +8,7 @@ Linux programs, including the real Claude Code binary (`claude --version` and `c
 | `kernel.blood` | The OS: screen, keyboard, shell |
 | `linux.blood` | Runs Linux programs: loader, memory, threads, system calls |
 | `fs.blood` | Files, all in memory |
+| `events.blood` | Pipes, socket pairs, eventfd, timers, epoll |
 | `clot.c` | Tiny libc for Blood's runtime, plus hardware hooks |
 | `boot.S`, `linker.ld` | From the bootloader to 64-bit mode, and in and out of programs |
 | `build.sh` | Builds `build/bloodos.bin` and `build/bloodos.iso` |
@@ -33,11 +34,13 @@ call a program makes. Undo the tmux setup with `./remote/setup.sh --undo`.
 ## What Linux programs can do so far
 
 Works: static and dynamically linked programs, threads, the keyboard, files and folders (create, write,
-truncate, rename, delete, symbolic links), clocks and sleeping, Ctrl-C. A program that crashes is
+truncate, rename, delete, symbolic links), pipes, socket pairs, eventfd, timerfd, epoll and poll, clocks
+and sleeping, Ctrl-C. A program that crashes is
 stopped and the shell carries on.
 
-Not yet: starting other programs (fork and exec), pipes, sockets and networking. So the interactive
-Claude Code app doesn't start yet, and `sh` can only run its built-in commands.
+Not yet: starting other programs (fork and exec), signals, and network sockets. `claude auth status`
+works. Interactive `claude` draws its welcome screen, then stops because it cannot reach the network.
+`sh` can only run its built-in commands. `errors PROGRAM` shows the system calls that failed.
 A missing system call prints as `[linux] ... call N(...) = -38`.
 
 ## Files

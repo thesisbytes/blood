@@ -278,7 +278,7 @@ fn help(mut con: Con) needs { Hw, std.Unsafe } {
     let rows = [
         ("about", "what is this thing"), ("ls", "list files in your home folder (kept in memory)"),
         ("write F TEXT", "save TEXT to file F"), ("cat F", "show file F"), ("rm F", "delete file F"),
-        ("programs", "list Linux programs you can run"), ("trace PROGRAM", "run one, showing its system calls"),
+        ("programs", "list Linux programs you can run"), ("trace PROGRAM", "run one, showing its system calls"), ("errors PROGRAM", "run one, showing only the calls that failed"),
         ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("cpu", "processor"),
         ("primes N", "count primes below N"), ("drip", "blood runs down the screen"),
         ("selftest", "check Blood's runtime on bare metal"), ("trap", "crash on purpose, and recover"),
@@ -378,7 +378,7 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
     if !cmd.contains("/") && sh.disk.index.contains("/bin/$cmd") {
         let words = split_words(line)
         if Hw.info(20) == 0 { return print(mut con, "this CPU is too old to run Linux programs\n") }
-        let _ = run_linux(mut con, mut keys, mut sh.disk, words, false)
+        let _ = run_linux(mut con, mut keys, mut sh.disk, words, 0)
         if con.x != 0 { print(mut con, "\n") }
         return
     }
@@ -475,8 +475,8 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         _ => {
             // Anything else is a Linux program from the disk image. `trace` in front shows its system calls.
             let words = split_words(line)
-            let trace = cmd == "trace" && words.len() > 1
-            if trace { words = words.slice(1, words.len()) }
+            let trace: u64 = if words.len() < 2 { 0 } else if cmd == "trace" { 1 } else if cmd == "errors" { 2 } else { 0 }
+            if trace != 0 { words = words.slice(1, words.len()) }
             let name = words[0].clone()
             let path = if name.contains("/") { name.clone() } else { "/bin/$name" }
             if !sh.disk.index.contains(path) {

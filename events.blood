@@ -1,0 +1,343 @@
+/// Everything a program can wait on besides files: pipes, socket pairs, eventfds, timers and epoll sets.
+namespace bloodos
+
+const EPIPE: u64 = 32
+const EAFNOSUPPORT: u64 = 97
+const PIPE_ROOM: u64 = 65536
+const MAX_OBJS: u64 = 1024
+const EDGE: u64 = 0x80000000
+const ONESHOT: u64 = 0x40000000
+
+/// One file number an epoll set is watching. `seen` is the object's `gen` when it was last reported.
+@derive(Copy)
+struct Watch { fd: u64, events: u64, data: u64, seen: u64, off: bool }
+
+/// What every file number referring to the same pipe, socket end, eventfd, timer or epoll set shares.
+/// `gen` goes up whenever it may have become readable or writable; edge-triggered epoll reports on that.
+struct Obj {
+    used: bool
+    readers: u64
+    writers: u64
+    gen: u64
+    count: u64
+    flag: u64
+    data: Vec<u8>
+    head: u64
+    peer: u64
+    closed: bool
+    until: u64
+    every: u64
+    watch: Vec<Watch>
+}
+
+fn empty_obj() -> Obj {
+    Obj { used: false, readers: 0, writers: 0, gen: 0, count: 0, flag: 0, data: [], head: 0, peer: NONE, closed: false, until: NONE, every: 0, watch: [] }
+}
+
+fn new_obj(mut p: Proc) -> u64 {
+    let o = NONE
+    for i in 0..p.objs.len() {
+        if !p.objs[i].used {
+            o = i
+            break
+        }
+    }
+    if o == NONE {
+        if p.objs.len() >= MAX_OBJS { return NONE }
+        o = p.objs.len()
+        p.objs.push(empty_obj())
+    }
+    p.objs[o].used = true
+    p.objs[o].readers = 1
+    o
+}
+
+fn has_obj(kind: Kind) -> bool {
+    match kind { .Event | .Epoll | .PipeR | .PipeW | .Sock | .Timer => true, _ => false }
+}
+
+/// Makes a file number for an object, or undoes the object if there is no number left.
+fn obj_fd(mut p: Proc, kind: Kind, o: u64, flags: u64) -> u64 {
+    if o == NONE { return fault_code(24) }
+    let fd = new_fd(mut p, 0, Fd { kind, node: o, pos: 0, flags, text: "" })
+    if fd >> 63 == 1 { p.objs[o] = empty_obj() }
+    fd
+}
+
+/// A second file number for the same thing.
+fn dup_fd(mut p: Proc, fd: u64, from: u64) -> u64 {
+    let copy = copy_fd(p, fd)
+    let kind = copy.kind
+    let o = copy.node
+    let made = new_fd(mut p, from, move copy)
+    if made >> 63 == 0 && has_obj(kind) {
+        let write_end = match kind { .PipeW => true, _ => false }
+        if write_end { p.objs[o].writers += 1 } else { p.objs[o].readers += 1 }
+    }
+    made
+}
+
+fn close_fd(mut p: Proc, fd: u64) needs { Hw, std.Unsafe } {
+    let kind = p.fds[fd].kind
+    let o = p.fds[fd].node
+    p.fds[fd] = Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "" }
+    // Epoll sets stop watching a closed file number.
+    for i in 0..p.objs.len() {
+        if !p.objs[i].used || p.objs[i].watch.is_empty() { continue }
+        let keep: Vec<Watch> = []
+        for w in p.objs[i].watch { if w.fd != fd { keep.push(w) } }
+        if keep.len() != p.objs[i].watch.len() { p.objs[i].watch = keep }
+    }
+    if has_obj(kind) {
+        p.objs[o].gen += 1
+        match kind {
+            .PipeW => p.objs[o].writers -= 1,
+            _ => p.objs[o].readers -= 1,
+        }
+        let peer = p.objs[o].peer
+        let last = p.objs[o].readers == 0 && p.objs[o].writers == 0
+        if last && peer != NONE {
+            // One end of a socket pair: the other end sees it hang up, and both go once both are closed.
+            p.objs[o].closed = true
+            p.objs[peer].gen += 1
+            if p.objs[peer].closed {
+                p.objs[o] = empty_obj()
+                p.objs[peer] = empty_obj()
+            }
+        } else if last {
+            p.objs[o] = empty_obj()
+        }
+    }
+    reap_gone(mut p)
+}
+
+/// Brings a timer up to date with the clock.
+fn settle(mut p: Proc, o: u64) needs { Hw } {
+    let now = Hw.info(12)
+    if p.objs[o].until == NONE || now < p.objs[o].until { return }
+    if p.objs[o].every > 0 {
+        let n = (now - p.objs[o].until) / p.objs[o].every + 1
+        p.objs[o].count += n
+        p.objs[o].until += n * p.objs[o].every
+    } else {
+        p.objs[o].count += 1
+        p.objs[o].until = NONE
+    }
+    p.objs[o].gen += 1
+}
+
+fn waiting(p: Proc, o: u64) -> u64 { p.objs[o].data.len() - p.objs[o].head }
+
+/// What a file number is ready for right now, as poll bits: 1 read, 4 write, 8 error, 0x10 hung up.
+fn events_of(mut p: Proc, fd: u64) -> u64 needs { Hw } {
+    if !fd_ok(p, fd) { return 0x20 }
+    let o = p.fds[fd].node
+    match p.fds[fd].kind {
+        .Console => if !p.typed.is_empty() || p.eof { 5 } else { 4 },
+        .Event => if p.objs[o].count > 0 { 5 } else { 4 },
+        .Timer => {
+            settle(mut p, o)
+            if p.objs[o].count > 0 { 1 } else { 0 }
+        },
+        .PipeR => (if waiting(p, o) > 0 { 1 } else { 0 }) | (if p.objs[o].writers == 0 { 0x10 } else { 0 }),
+        .PipeW => if p.objs[o].readers == 0 { 8 } else if waiting(p, o) < PIPE_ROOM { 4 } else { 0 },
+        .Sock => {
+            let peer = p.objs[o].peer
+            let hung = peer == NONE || p.objs[peer].closed
+            let bits = if waiting(p, o) > 0 || hung || p.objs[o].closed { 1 } else { 0 }
+            if hung { bits | 0x2010 } else if waiting(p, peer) < PIPE_ROOM { bits | 4 } else { bits }
+        },
+        .Epoll | .Notify => 0,
+        _ => 5,
+    }
+}
+
+fn gen_of(p: Proc, fd: u64) -> u64 {
+    match p.fds[fd].kind {
+        .Console => p.tty_gen,
+        .Event | .Timer | .PipeR | .PipeW | .Sock => p.objs[p.fds[fd].node].gen,
+        _ => 0,
+    }
+}
+
+/// Reads from a pipe or a socket-pair end. `wait` false means never block.
+fn stream_read(mut p: Proc, fd: u64, at: u64, len: u64, wait: bool) -> u64 needs { Hw, std.Unsafe } {
+    let o = p.fds[fd].node
+    let peer = p.objs[o].peer
+    let have = waiting(p, o)
+    if have == 0 {
+        let pipe = match p.fds[fd].kind { .PipeR => true, _ => false }
+        let ended = if pipe { p.objs[o].writers == 0 } else { peer == NONE || p.objs[peer].closed || p.objs[o].closed }
+        if ended || len == 0 { return 0 }
+        return if wait { BLOCK } else { fault_code(EAGAIN) }
+    }
+    let n = least(len, have)
+    if !ready(mut p, at, n, true) { return fault_code(EFAULT) }
+    let head = p.objs[o].head
+    for i in 0..n { poke8(at + i, p.objs[o].data[head + i]) }
+    if head + n == p.objs[o].data.len() {
+        p.objs[o].data = []
+        p.objs[o].head = 0
+    } else if head + n > 32768 {
+        p.objs[o].data = p.objs[o].data.slice(head + n, p.objs[o].data.len())
+        p.objs[o].head = 0
+    } else {
+        p.objs[o].head = head + n
+    }
+    // Room just opened up for whoever writes into this buffer.
+    if peer == NONE { p.objs[o].gen += 1 } else { p.objs[peer].gen += 1 }
+    n
+}
+
+fn stream_write(mut p: Proc, fd: u64, at: u64, len: u64, wait: bool) -> u64 needs { Hw, std.Unsafe } {
+    let o = p.fds[fd].node
+    let pipe = match p.fds[fd].kind { .PipeW => true, _ => false }
+    let to = if pipe { o } else { p.objs[o].peer }
+    if pipe && p.objs[o].readers == 0 { return fault_code(EPIPE) }
+    if !pipe && (to == NONE || p.objs[to].closed || p.objs[o].closed) { return fault_code(EPIPE) }
+    if len == 0 { return 0 }
+    let used = waiting(p, to)
+    if used >= PIPE_ROOM { return if wait { BLOCK } else { fault_code(EAGAIN) } }
+    let n = least(len, PIPE_ROOM - used)
+    if !ready(mut p, at, n, false) { return fault_code(EFAULT) }
+    for i in 0..n { p.objs[to].data.push(peek8(at + i).to_u8()) }
+    p.objs[to].gen += 1
+    n
+}
+
+/// eventfd and timerfd hand out an 8-byte number.
+fn counter_read(mut p: Proc, fd: u64, at: u64, len: u64, wait: bool) -> u64 needs { Hw, std.Unsafe } {
+    let o = p.fds[fd].node
+    if len < 8 { return fault_code(EINVAL) }
+    let timer = match p.fds[fd].kind { .Timer => true, _ => false }
+    if timer { settle(mut p, o) }
+    if p.objs[o].count == 0 { return if wait { BLOCK } else { fault_code(EAGAIN) } }
+    let give = if !timer && p.objs[o].flag & 1 != 0 { 1 } else { p.objs[o].count }
+    if !store(mut p, at, give) { return fault_code(EFAULT) }
+    p.objs[o].count -= give
+    p.objs[o].gen += 1
+    8
+}
+
+fn counter_write(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    let o = p.fds[fd].node
+    if len < 8 || !ready(mut p, at, 8, false) { return fault_code(EINVAL) }
+    let add = peek64(at)
+    if add == NONE || p.objs[o].count > NONE - 1 - add { return fault_code(EAGAIN) }
+    p.objs[o].count += add
+    p.objs[o].gen += 1
+    8
+}
+
+fn pipe(mut p: Proc, at: u64, flags: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !ready(mut p, at, 8, true) { return fault_code(EFAULT) }
+    let o = new_obj(mut p)
+    let r = obj_fd(mut p, .PipeR, o, flags & 0x800)
+    if r >> 63 == 1 { return r }
+    p.objs[o].writers = 1
+    let w = new_fd(mut p, 0, Fd { kind: .PipeW, node: o, pos: 0, flags: 1 | (flags & 0x800), text: "" })
+    if w >> 63 == 1 {
+        p.objs[o].writers = 0
+        close_fd(mut p, r)
+        return w
+    }
+    poke32(at, r.to_u32())
+    poke32(at + 4, w.to_u32())
+    0
+}
+
+fn socket_pair(mut p: Proc, kind: u64, at: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !ready(mut p, at, 8, true) { return fault_code(EFAULT) }
+    let a = new_obj(mut p)
+    let b = new_obj(mut p)
+    if a == NONE || b == NONE {
+        if a != NONE { p.objs[a] = empty_obj() }
+        return fault_code(24)
+    }
+    p.objs[a].peer = b
+    p.objs[b].peer = a
+    let flags = 2 | (kind & 0x800)
+    let x = new_fd(mut p, 0, Fd { kind: .Sock, node: a, pos: 0, flags, text: "" })
+    let y = if x >> 63 == 1 { x } else { new_fd(mut p, 0, Fd { kind: .Sock, node: b, pos: 0, flags, text: "" }) }
+    if y >> 63 == 1 {
+        if x >> 63 == 0 { p.fds[x] = Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "" } }
+        p.objs[a] = empty_obj()
+        p.objs[b] = empty_obj()
+        return y
+    }
+    poke32(at, x.to_u32())
+    poke32(at + 4, y.to_u32())
+    0
+}
+
+fn epoll_ctl(mut p: Proc, ep: u64, op: u64, fd: u64, at: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !fd_ok(p, ep) || !fd_ok(p, fd) { return fault_code(EBADF) }
+    match p.fds[ep].kind { .Epoll => {}, _ => return fault_code(EINVAL) }
+    match p.fds[fd].kind { .File | .Dir | .Text | .Sink | .Epoll => return fault_code(EPERM), _ => {} }
+    let o = p.fds[ep].node
+    let at_k = NONE
+    for k in 0..p.objs[o].watch.len() { if p.objs[o].watch[k].fd == fd { at_k = k } }
+    if op == 2 {
+        if at_k == NONE { return fault_code(ENOENT) }
+        let keep: Vec<Watch> = []
+        for w in p.objs[o].watch { if w.fd != fd { keep.push(w) } }
+        p.objs[o].watch = keep
+        return 0
+    }
+    if !ready(mut p, at, 12, false) { return fault_code(EFAULT) }
+    let w = Watch { fd, events: peek32(at), data: peek64(at + 4), seen: NONE, off: false }
+    if op == 1 {
+        if at_k != NONE { return fault_code(17) }
+        p.objs[o].watch.push(w)
+    } else if op == 3 {
+        if at_k == NONE { return fault_code(ENOENT) }
+        p.objs[o].watch[at_k] = w
+    } else {
+        return fault_code(EINVAL)
+    }
+    0
+}
+
+/// Fills in up to `max` ready events. `ms` is how long to wait, NONE for as long as it takes.
+fn epoll_wait(mut p: Proc, ep: u64, at: u64, max: u64, ms: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !fd_ok(p, ep) { return fault_code(EBADF) }
+    match p.fds[ep].kind { .Epoll => {}, _ => return fault_code(EINVAL) }
+    if max == 0 || max > 65536 { return fault_code(EINVAL) }
+    let o = p.fds[ep].node
+    let found = 0u64
+    for k in 0..p.objs[o].watch.len() {
+        let w = p.objs[o].watch[k]
+        if w.off { continue }
+        let have = events_of(mut p, w.fd) & (w.events | 0x18)
+        if have == 0 { continue }
+        let gen = gen_of(p, w.fd)
+        if w.events & EDGE != 0 && gen == w.seen { continue }
+        if !ready(mut p, at + found * 12, 12, true) { return fault_code(EFAULT) }
+        poke32(at + found * 12, have.to_u32())
+        poke64(at + found * 12 + 4, w.data)
+        p.objs[o].watch[k].seen = gen
+        if w.events & ONESHOT != 0 { p.objs[o].watch[k].off = true }
+        found += 1
+        if found == max { break }
+    }
+    if found > 0 { return found }
+    if p.threads[p.cur].state != 4 { p.threads[p.cur].until = if ms == NONE { NONE } else { Hw.info(12) + ms } }
+    if p.threads[p.cur].until != NONE && Hw.info(12) >= p.threads[p.cur].until { return 0 }
+    BLOCK
+}
+
+fn timer_set(mut p: Proc, fd: u64, how: u64, new: u64, old: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !fd_ok(p, fd) { return fault_code(EBADF) }
+    match p.fds[fd].kind { .Timer => {}, _ => return fault_code(EINVAL) }
+    let every = load_ms(mut p, new)
+    let first = load_ms(mut p, new + 16)
+    if every == NONE || first == NONE { return fault_code(EINVAL) }
+    if old != 0 && !zero(mut p, old, 32) { return fault_code(EFAULT) }
+    let o = p.fds[fd].node
+    let base = if p.objs[o].flag == 0 { p.boot_time * 1000 } else { 0 }
+    p.objs[o].every = every
+    p.objs[o].count = 0
+    p.objs[o].until = if first == 0 { NONE } else if how & 1 == 0 { Hw.info(12) + first } else if first > base { first - base } else { 0 }
+    p.objs[o].gen += 1
+    0
+}
