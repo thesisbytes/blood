@@ -56,7 +56,7 @@ if len(specs) == 3:
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("threads", b"counter=1200000 (want 1200000) joined=15"),
-                  ("hostile", b"hostile: 14/14 refused"), ("hello", b"hello from a Linux program!"),
+                  ("hostile", b"hostile: 17/17 refused"), ("hostile jump", b"crashed: fault 14"), ("hello", b"hello from a Linux program!"),
                   ("selftest", b"SELFTEST PASS"), ("mem", b"heap: 1")])
 else:
     print("LINUX\n   skipped: no C compiler")

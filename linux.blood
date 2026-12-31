@@ -260,11 +260,11 @@ fn vma_at(p: Proc, va: u64) -> u64 {
 }
 
 /// Makes one page usable. This is where memory really gets handed out: nothing is loaded until touched.
-fn touch(mut p: Proc, va: u64, write: bool) -> bool needs { Hw, std.Unsafe } {
+fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.Unsafe } {
     let i = vma_at(p, va)
     if i == NONE { return false }
     let v = p.vmas[i]
-    if v.prot == 0 || (write && v.prot & 2 == 0) { return false }
+    if v.prot == 0 || (write && v.prot & 2 == 0) || (run && v.prot & 4 == 0) { return false }
     let base = page_down(va)
     let at = slot(base, true)
     if at == 0 { return false }
@@ -305,7 +305,7 @@ fn ready(mut p: Proc, at: u64, len: u64, write: bool) -> bool needs { Hw, std.Un
         let s = slot(va, false)
         let e = if s == 0 { 0 } else { peek64(s) }
         let good = e & 5 == 5 && (!write || e & 2 != 0)
-        if !good && !touch(mut p, va, write) { return false }
+        if !good && !touch(mut p, va, write, false) { return false }
         va += PAGE
     }
     true
@@ -990,6 +990,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 if back > base { return fault_code(EINVAL) }
                 base - back
             } else { base + b }
+            if to >> 63 == 1 { return fault_code(EINVAL) }
             p.fds[a].pos = to
             to
         },
@@ -1002,12 +1003,13 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             map(mut p, a, b, c & 7, d, p.fds[fd].node, f)
         },
         10 => {
+            if a % PAGE != 0 { return fault_code(EINVAL) }
             if a >= KBASE || b > KBASE - a { return fault_code(ENOMEM) }
             protect(mut p, a, page_up(a + b), c & 7)
             0
         },
         11 => {
-            if a >= KBASE || b > KBASE - a { return fault_code(EINVAL) }
+            if a % PAGE != 0 || a >= KBASE || b > KBASE - a { return fault_code(EINVAL) }
             unmap(mut p, a, page_up(a + b))
             0
         },
@@ -1051,8 +1053,9 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if a >= KBASE || b > KBASE - a { return fault_code(ENOMEM) }
             let va = page_down(a)
             while va < a + b {
-                if vma_at(p, va) == NONE { return fault_code(ENOMEM) }
-                va += PAGE
+                let i = vma_at(p, va)
+                if i == NONE { return fault_code(ENOMEM) }
+                va = p.vmas[i].end
             }
             if n == 27 {
                 let pages = page_up(b) / PAGE
@@ -1340,7 +1343,7 @@ fn run_linux(mut con: Con, mut keys: Keys, args: Vec<str>, trace: bool) -> u64 n
         let err = peek64(p.ctx + 160)
         if why == 14 && addr < KBASE {
             p.faults += 1
-            if touch(mut p, addr, err & 2 != 0) { continue }
+            if touch(mut p, addr, err & 2 != 0, err & 16 != 0) { continue }
         }
         paint(mut con, RED, "\n[linux] ${p.exe} crashed: fault $why at ${hex(addr)}, code ${hex(peek64(p.ctx + 128))}, error $err\n")
         p.code = 139

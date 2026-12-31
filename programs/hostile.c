@@ -15,7 +15,14 @@ static void check(const char *what, int refused) {
     if (!refused) printf("hostile: NOT refused: %s\n", what);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    // `hostile jump`: run code from a page that isn't executable. Linux kills the program; it must not fault forever.
+    if (argc > 1 && !strcmp(argv[1], "jump")) {
+        unsigned char *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        p[0] = 0xc3; ((void (*)(void))p)();
+        puts("hostile: NOT refused: ran code from a no-exec page"); return 1;
+    }
+
     // A CPU flag (NT) that makes the kernel's return-to-program instruction fault if it leaks in.
     __asm__ volatile("pushfq; orq $0x4000, (%rsp); popfq");
     long pid = syscall(SYS_getpid);
@@ -47,6 +54,21 @@ int main(void) {
 
     struct timespec bad = {0, -1};
     check("nanosleep bad time", nanosleep(&bad, 0) == -1);
+
+    // An unaligned mprotect used to leave a mapping starting mid-page, and touching that page trapped the kernel.
+    char *half = mmap(0, 8192, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    long un = syscall(SYS_mprotect, half + 0x800, 0x100ul, PROT_READ | PROT_WRITE);
+    if (un == 0) half[0x900] = 1;
+    check("mprotect unaligned", un == -1 && errno == EINVAL);
+
+    // Seeking forward until the position overflows trapped the kernel.
+    long to = 0; for (int i = 0; i < 4; i++) to = syscall(SYS_lseek, fd, 0x7ffffffffffffffful, SEEK_CUR);
+    check("lseek overflow", to == -1);
+
+    // The kernel walked a huge empty reservation one page at a time, deaf to Ctrl-C. Linux answers at once.
+    struct timespec t0, t1; char *big = mmap(0, 1ul << 44, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    clock_gettime(CLOCK_MONOTONIC, &t0); if (big != MAP_FAILED) syscall(SYS_msync, big, 1ul << 44, MS_ASYNC);
+    clock_gettime(CLOCK_MONOTONIC, &t1); check("msync huge range is quick", t1.tv_sec - t0.tv_sec < 2);
 
     printf("hostile: %d/%d refused\n", good, total);
     return good != total;
