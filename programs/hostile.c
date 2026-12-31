@@ -6,9 +6,22 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <time.h>
+#include <dirent.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+
+// Deletes a folder and everything in it.
+static void wipe(const char *path) {
+    char sub[2048]; DIR *d = opendir(path);
+    if (d) {
+        for (struct dirent *e; (e = readdir(d));) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || strlen(path) + strlen(e->d_name) + 2 > sizeof sub) continue;
+            sprintf(sub, "%s/%s", path, e->d_name); wipe(sub);
+        }
+        closedir(d); rmdir(path);
+    } else unlink(path);
+}
 
 static int total, good;
 static void check(const char *what, int refused) {
@@ -115,6 +128,19 @@ int main(int argc, char **argv) {
     }
     for (int i = 0; i < made; i++) { sprintf(name, "/tmp/hostile.%d", i); unlink(name); }
     check("too many files says ENOSPC", made > 1000 && made < 20000 && last == ENOSPC && access("/tmp/hostile.0", F_OK) == -1);
+
+    // Nesting a folder inside a long-named folder, over and over, made every path inside it longer each
+    // round until the kernel ran out of memory. Now a rename that would make a path too long is refused.
+    char longname[900]; memset(longname, 'n', 899); longname[899] = 0;
+    char inner[1000]; int rounds = 0, stop = 0;
+    mkdir("/tmp/hostile.grow", 0755); chdir("/tmp/hostile.grow"); mkdir("seed", 0755); close(open("seed/f", O_CREAT | O_WRONLY, 0644));
+    for (; rounds < 50; rounds++) {
+        sprintf(inner, "%s/seed", longname);
+        if (mkdir(longname, 0755) || rename("seed", inner) || rename(longname, "seed")) { stop = errno; break; }
+    }
+    check("rename cannot grow paths forever", rounds < 50 && stop == ENAMETOOLONG);
+    check("empty path names nothing", rename("/tmp/hostile.grow", "") == -1 && rename("", "/tmp/x") == -1 && mkdir("", 0755) == -1 && access("/root", F_OK) == 0);
+    chdir("/"); wipe("/tmp/hostile.grow");
 
     printf("hostile: %d/%d refused\n", good, total);
     return good != total;

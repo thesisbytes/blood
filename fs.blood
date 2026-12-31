@@ -186,6 +186,15 @@ fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 {
     let .Some(up) = d.index.lookup(parent_of(new)) else { return fault_code(ENOENT) }
     if !is_dir(d, up) { return fault_code(ENOTDIR) }
     let folder = is_dir(d, n)
+    if folder {
+        // Everything inside moves too. Refuse if any path would get too long, before changing anything:
+        // otherwise nesting a folder over and over grows paths without limit and eats the kernel's memory.
+        let grows = if new.len() > old.len() { new.len() - old.len() } else { 0 }
+        let under = "$old/"
+        for i in 0..d.nodes.len() {
+            if d.nodes[i].path.len() + grows > MAX_PATH && d.nodes[i].path.starts_with(under) { return fault_code(ENAMETOOLONG) }
+        }
+    }
     if d.index.lookup(new) is .Some(t) {
         if folder && !is_dir(d, t) { return fault_code(ENOTDIR) }
         if !folder && is_dir(d, t) { return fault_code(EISDIR) }

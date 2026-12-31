@@ -635,6 +635,7 @@ fn copy_fd(p: Proc, fd: u64) -> Fd {
 }
 
 fn open(mut p: Proc, raw: str, how: u64) -> u64 needs { Hw, std.Unsafe } {
+    if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, true)
     if path == "/dev/tty" || path == "/dev/stdin" || path == "/dev/stdout" {
         return new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: how, text: "" })
@@ -711,9 +712,11 @@ fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, from: u64) ->
     if !fd_ok(p, fd) { return fault_code(EBADF) }
     match p.fds[fd].kind {
         .Console => {
-            if !ready(mut p, at, len, false) { return fault_code(EFAULT) }
-            for i in 0..len { emit(mut p, mut con, peek8(at + i).to_u8()) }
-            len
+            // At most a screenful per call, so a program flooding the screen can still be interrupted.
+            let some = least(len, 4096)
+            if !ready(mut p, at, some, false) { return fault_code(EFAULT) }
+            for i in 0..some { emit(mut p, mut con, peek8(at + i).to_u8()) }
+            some
         },
         .File => {
             if p.fds[fd].flags & 3 == 0 { return fault_code(EBADF) }
@@ -757,6 +760,7 @@ fn put_stat(mut p: Proc, at: u64, mode: u64, size: u64, ino: u64, time: u64, wid
 }
 
 fn stat_path(mut p: Proc, raw: str, at: u64, follow: bool, wide: bool) -> u64 needs { Hw, std.Unsafe } {
+    if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, follow)
     if p.disk.index.lookup(path) is .Some(n) { return put_stat(mut p, at, p.disk.nodes[n].mode, p.disk.nodes[n].size, n + 2, p.disk.nodes[n].mtime, wide) }
     if made_up(p, path) is .Some(_) { return put_stat(mut p, at, 0x8124, 0, 9000, p.boot_time, wide) }
@@ -964,6 +968,7 @@ fn end_thread(mut p: Proc, code: u64) needs { Hw, std.Unsafe } {
 }
 
 fn read_link(mut p: Proc, raw: str, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, false)
     let link = if path == "/proc/self/exe" { p.exe.clone() } else {
         match p.disk.index.lookup(path) { .Some(n) => p.disk.nodes[n].link.clone(), .None => return fault_code(ENOENT) }
@@ -974,6 +979,7 @@ fn read_link(mut p: Proc, raw: str, at: u64, len: u64) -> u64 needs { Hw, std.Un
 }
 
 fn remove(mut p: Proc, raw: str, folder: bool) -> u64 needs { Hw, std.Unsafe } {
+    if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, false)
     let .Some(n) = p.disk.index.lookup(path) else { return fault_code(ENOENT) }
     if folder {
@@ -989,15 +995,22 @@ fn remove(mut p: Proc, raw: str, folder: bool) -> u64 needs { Hw, std.Unsafe } {
 }
 
 fn rename(mut p: Proc, old_raw: str, new_raw: str) -> u64 needs { Hw, std.Unsafe } {
+    if old_raw.is_empty() || new_raw.is_empty() { return fault_code(ENOENT) }
     let old = resolve(p, old_raw, false)
     let new = resolve(p, new_raw, false)
     let victim = NONE
     let r = disk_rename(mut p.disk, old, new, mut victim)
     if victim != NONE && !in_use(p, victim) { disk_reap(mut p.disk, victim) }
+    if r == 0 {
+        // The working folder moves with its folder.
+        let under = "$old/"
+        if p.cwd == old { p.cwd = new.clone() } else if p.cwd.starts_with(under) { p.cwd = "$new/${p.cwd[under.len()..p.cwd.len()]}" }
+    }
     r
 }
 
 fn create(mut p: Proc, raw: str, mode: u64, link: str) -> u64 needs { Hw } {
+    if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, false)
     let n = disk_create(mut p.disk, path, mode, link)
     if n >> 63 == 1 { n } else { 0 }
@@ -1019,6 +1032,7 @@ fn stat_fs(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
 }
 
 fn exists(p: Proc, raw: str) -> u64 needs { Hw } {
+    if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, true)
     if p.disk.index.contains(path) || path == "/dev/null" || path == "/dev/tty" || made_up(p, path) is .Some(_) { 0 } else { fault_code(ENOENT) }
 }
@@ -1302,6 +1316,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         80 => {
             let path = load_text(mut p, a)
+            if path.is_empty() { return fault_code(ENOENT) }
             let to = resolve(p, path, true)
             let .Some(i) = p.disk.index.lookup(to) else { return fault_code(ENOENT) }
             if p.disk.nodes[i].mode & 0xF000 != 0x4000 { return fault_code(ENOTDIR) }
@@ -1437,6 +1452,7 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, args: Vec<str>, trace
     p.threads.push(Thread { ctx: p.ctx, tid: 100, state: 0, addr: 0, until: 0, clear_tid: 0 })
     let start = 0u64
     let stuck = 0u64
+    let polled = 0u64
     while p.alive {
         // Round robin: the next thread that can run, or whose wait just ended.
         let now = Hw.info(12)
@@ -1462,6 +1478,12 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, args: Vec<str>, trace
             poll_input(mut p, mut con, mut keys)
             Hw.idle()
             continue
+        }
+        // A program that lives in system calls is rarely caught by the timer, so also look on a clock.
+        if now >= polled + 20 {
+            polled = now
+            poll_input(mut p, mut con, mut keys)
+            if !p.alive { break }
         }
         p.cur = i
         p.ctx = p.threads[i].ctx
