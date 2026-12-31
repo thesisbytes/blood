@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# tabs          open (or rejoin) every tab in ~/.config/tabs.conf
+# tabs --start  create them without attaching (used at boot)
+# tabs --run X  internal: run one tab's command
+set -u
+CONF=${TABS_CONF:-$HOME/.config/tabs.conf}
+S=${TABS_SESSION:-main}
+trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
+
+# Resume the last session; if that fails right away (nothing to resume), start fresh.
+resume() { local t=$SECONDS; "$@" && return; [ $((SECONDS - t)) -lt 5 ] && "$1"; }
+
+if [ "${1:-}" = --run ]; then
+  case "$2" in
+    claude) resume claude --continue ;;
+    codex)  resume codex resume --last ;;
+    ?*)     eval "$2" ;;
+  esac
+  exit
+fi
+
+command -v tmux >/dev/null || { echo "tabs: tmux is not installed"; exit 1; }
+[ -r "$CONF" ] || { echo "tabs: missing $CONF"; exit 1; }
+SH=${SHELL:-/bin/bash}
+have() { tmux list-windows -t "=$S" -F '#W' 2>/dev/null | grep -Fxq -- "$1"; }
+fresh=
+while IFS='|' read -r name dir cmd || [ -n "${name:-}" ]; do
+  name=$(trim "$name"); case "$name" in ''|\#*) continue ;; esac
+  dir=$(trim "${dir:-}"); cmd=$(trim "${cmd:-}"); dir=${dir/#\~/$HOME}
+  [ -d "$dir" ] || { echo "tabs: $name: no folder $dir, using home"; dir=$HOME; }
+  have "$name" && continue
+  # An interactive shell, so PATH from your rc file (nvm, npm, ~/.local/bin) applies. Quitting the tool leaves a shell.
+  run=(); [ -n "$cmd" ] && run=("$SH" -ic "$(printf '%q --run %q; exec %q -i' "$0" "$cmd" "$SH")")
+  if tmux has-session -t "=$S" 2>/dev/null; then tmux new-window -d -t "=$S:" -n "$name" -c "$dir" ${run[@]+"${run[@]}"}
+  else tmux new-session -d -s "$S" -n "$name" -c "$dir" -x 100 -y 30 ${run[@]+"${run[@]}"}; fresh=1; fi
+  tmux set-option -w -t "=$S:=$name" automatic-rename off
+done < "$CONF"
+[ -n "$fresh" ] && tmux select-window -t "=$S:^"
+[ "${1:-}" = --start ] && exit 0
+if [ -n "${TMUX:-}" ]; then tmux switch-client -t "=$S"; else exec tmux attach -t "=$S"; fi

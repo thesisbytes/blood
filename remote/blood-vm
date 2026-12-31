@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# BloodOS in this terminal. Ctrl-A then X powers it off. It gets no network, and no disk but its own disk.img.
+# BLOODOS_ACCEL=tcg forces plain emulation if hardware acceleration misbehaves.
+D=${BLOODOS_DIR:-$HOME/bloodos}
+command -v qemu-system-x86_64 >/dev/null || { echo "Needs QEMU: sudo apt install qemu-system-x86"; exit 1; }
+while :; do
+  K=$D/build/bloodos.bin; [ -f "$K" ] || K=$D/bloodos.bin
+  [ -f "$K" ] || { echo "No BloodOS kernel in $D"; exit 1; }
+  A=(-accel tcg -cpu max); [ -w /dev/kvm ] && [ "${BLOODOS_ACCEL:-}" != tcg ] && A=(-accel kvm -cpu host)
+  M=(-m 256); [ -f "$D/disk.img" ] && M=(-m 2G -initrd "$D/disk.img")
+  echo "Booting $K   (Ctrl-A then X powers off)"
+  qemu-system-x86_64 "${A[@]}" "${M[@]}" -kernel "$K" -display none -nic none -serial mon:stdio
+  stty sane 2>/dev/null
+  printf '\nBloodOS is off. Enter boots the newest build, q quits: '; read -r a || exit; [ "$a" = q ] && exit
+done

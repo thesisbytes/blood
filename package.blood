@@ -1,0 +1,4 @@
+Package {
+    name: "bloodos"
+    ffi: Ffi { symbols: ["hw_*", "kmain"] }
+}

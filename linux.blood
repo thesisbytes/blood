@@ -1,0 +1,1308 @@
+/// Runs unmodified Linux x86-64 programs. The kernel calls a program like a function: `Hw.enter` runs it
+/// unprivileged until it makes a system call, touches a page that isn't there yet, or the timer ticks.
+namespace bloodos
+
+const KBASE: u64 = 0x600000000000
+const PAGE: u64 = 4096
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+const STACK_TOP: u64 = 0x5FFFFFF00000
+const STACK_SIZE: u64 = 8388608
+/// A page this program owns, as opposed to one borrowed read-only from the disk image.
+const OWNED: u64 = 0x200
+const NX: u64 = 0x8000000000000000
+const FRAME: u64 = 0x000FFFFFFFFFF000
+
+const EPERM: u64 = 1
+const ENOENT: u64 = 2
+const EBADF: u64 = 9
+const EAGAIN: u64 = 11
+const ENOMEM: u64 = 12
+const EFAULT: u64 = 14
+const ENOTDIR: u64 = 20
+const EINVAL: u64 = 22
+const ENOTTY: u64 = 25
+const EROFS: u64 = 30
+const ENOSYS: u64 = 38
+const ETIMEDOUT: u64 = 110
+/// What a system call hands back when the thread has to wait. Not a real error number.
+const BLOCK: u64 = 0xFFFFFFFFFFFFF000
+
+/// One file in the disk image. Its bytes stay where the bootloader put them.
+struct Node { path: str, data: u64, size: u64, mode: u64, link: str }
+
+@derive(Copy)
+struct Vma { start: u64, end: u64, prot: u64, node: u64, off: u64 }
+
+@derive(Copy)
+enum Kind { Closed, Console, File, Dir, Text, Sink, Event }
+
+struct Fd { kind: Kind, node: u64, pos: u64, flags: u64, text: str }
+
+/// One thread of a program. `state`: 0 can run, 1 waiting on a futex, 2 asleep, 3 finished,
+/// 4 parked inside a system call that gets tried again.
+struct Thread { ctx: u64, tid: u64, state: u64, addr: u64, until: u64, clear_tid: u64 }
+
+struct Proc {
+    ctx: u64
+    threads: Vec<Thread>
+    cur: u64
+    next_tid: u64
+    yielded: bool
+    line: Vec<u8>
+    eof: bool
+    vmas: Vec<Vma>
+    fds: Vec<Fd>
+    nodes: Vec<Node>
+    index: Map<str, u64>
+    exe: str
+    cwd: str
+    brk_base: u64
+    brk: u64
+    top: u64
+    alive: bool
+    code: u64
+    trace: bool
+    raw: bool
+    escape: u64
+    typed: Vec<u8>
+    calls: u64
+    faults: u64
+    boot_time: u64
+}
+
+fn peek64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+fn poke64(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+fn poke8(at: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).write(v) }
+fn peek16(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(at).read().to_u64() }
+fn fault_code(n: u64) -> u64 { NONE - n + 1 }
+fn page_up(n: u64) -> u64 { (n + PAGE - 1) / PAGE * PAGE }
+fn page_down(n: u64) -> u64 { n / PAGE * PAGE }
+fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn hex(n: u64) -> str {
+    let s = "0x"
+    let started = false
+    for i in 0..16 {
+        let d = (n >> (60 - i * 4)) & 15
+        if d != 0 || started || i == 15 {
+            started = true
+            s.push_byte("0123456789abcdef".byte(d))
+        }
+    }
+    s
+}
+
+// ---- Disk image ----
+
+fn text_at(at: u64, len: u64) -> str needs { std.Unsafe } {
+    let v: Vec<u8> = []
+    for i in 0..len { v.push(peek8(at + i).to_u8()) }
+    v.into_str_lossy()
+}
+
+/// The image the bootloader loaded: a table of 64-byte entries, then page-aligned file data.
+fn read_image() -> Vec<Node> needs { Hw, std.Unsafe } {
+    let nodes: Vec<Node> = []
+    let img = Hw.info(17)
+    if img == 0 || Hw.info(18) < PAGE { return nodes }
+    if text_at(img, 8) != "BLOODFS1" { return nodes }
+    for i in 0..peek64(img + 8) {
+        let e = img + 64 + i * 64
+        nodes.push(Node {
+            path: text_at(img + peek64(e), peek64(e + 8)), data: img + peek64(e + 16), size: peek64(e + 24),
+            mode: peek64(e + 32), link: text_at(img + peek64(e + 40), peek64(e + 48)),
+        })
+    }
+    nodes
+}
+
+/// An absolute path with `.`, `..` and symbolic links worked out.
+fn resolve(p: Proc, path: str, follow: bool) -> str {
+    let full = if path.starts_with("/") { path.clone() } else { "${p.cwd}/$path" }
+    for _ in 0..16 {
+        let out = ""
+        let hopped = false
+        let parts = full.split("/")
+        for i in 0..parts.len() {
+            let part = parts[i].clone()
+            if part.is_empty() || part == "." { continue }
+            if part == ".." {
+                let cut = 0u64
+                for j in 0..out.len() { if out.byte(j) == '/' { cut = j } }
+                out = out[0..cut].clone()
+                continue
+            }
+            let last = i + 1 == parts.len()
+            let next = "$out/$part"
+            let link = if next == "/proc/self/exe" { p.exe.clone() } else {
+                match p.index.lookup(next) { .Some(n) => p.nodes[n].link.clone(), .None => "" }
+            }
+            if !link.is_empty() && (follow || !last) {
+                let rest = ""
+                for j in i + 1..parts.len() { rest = "$rest/${parts[j]}" }
+                full = if link.starts_with("/") { "$link$rest" } else { "$out/$link$rest" }
+                hopped = true
+                break
+            }
+            out = next
+        }
+        if !hopped { return if out.is_empty() { "/" } else { out } }
+    }
+    full
+}
+
+/// Files Linux makes up on the spot.
+fn made_up(p: Proc, path: str) -> Option<str> needs { Hw } {
+    match path {
+        "/proc/sys/vm/overcommit_memory" => .Some("0"),
+        "/proc/sys/vm/mmap_min_addr" => .Some("4096\n"),
+        "/proc/sys/kernel/arch" => .Some("x86_64\n"),
+        "/proc/sys/kernel/osrelease" => .Some("6.8.0-blood\n"),
+        "/proc/version" => .Some("Linux version 6.8.0-blood (BloodOS, not actually Linux)\n"),
+        "/proc/self/personality" => .Some("00000000\n"),
+        "/proc/self/coredump_filter" => .Some("00000033\n"),
+        "/proc/self/cgroup" => .Some("0::/\n"),
+        "/proc/self/statm" => .Some("${Hw.info(7) / PAGE} ${Hw.info(7) / PAGE} 1000 1000 0 1000 0\n"),
+        "/proc/uptime" => .Some("${Hw.info(12) / 1000}.00 0.00\n"),
+        "/proc/meminfo" => .Some("MemTotal: ${Hw.info(6) / 1024} kB\nMemFree: ${(Hw.info(6) - Hw.info(7)) / 1024} kB\nMemAvailable: ${(Hw.info(6) - Hw.info(7)) / 1024} kB\n"),
+        "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" => .Some("0\n"),
+        "/proc/self/maps" => {
+            let s = ""
+            for v in p.vmas {
+                let r = if v.prot & 1 != 0 { "r" } else { "-" }
+                let w = if v.prot & 2 != 0 { "w" } else { "-" }
+                let x = if v.prot & 4 != 0 { "x" } else { "-" }
+                let a = hex(v.start)
+                let b = hex(v.end)
+                s.push("${a[2..a.len()]}-${b[2..b.len()]} $r$w${x}p 00000000 00:00 0")
+                if v.end == STACK_TOP { s.push(" [stack]") }
+                s.push("\n")
+            }
+            .Some(s)
+        },
+        _ => .None,
+    }
+}
+
+// ---- Virtual memory ----
+
+/// Where the page-table entry for `va` lives, or 0. Missing tables are made if `make`.
+fn slot(va: u64, make: bool) -> u64 needs { Hw, std.Unsafe } {
+    let table = Hw.info(19)
+    for level in 0..3 {
+        let at = table + ((va >> (39 - level * 9)) & 511) * 8
+        let e = peek64(at)
+        if e & 1 == 0 {
+            if !make { return 0 }
+            let fresh = Hw.pages(1)
+            if fresh == 0 { return 0 }
+            poke64(at, (fresh - KBASE) | 7)
+            table = fresh
+        } else {
+            table = KBASE + (e & FRAME)
+        }
+    }
+    table + ((va >> 12) & 511) * 8
+}
+
+fn flags(prot: u64, owned: bool) -> u64 {
+    let f = 1u64
+    if prot != 0 { f = f | 4 }
+    if owned { f = f | OWNED }
+    if owned && prot & 2 != 0 { f = f | 2 }
+    if prot & 4 == 0 { f = f | NX }
+    f
+}
+
+/// Drops (`prot` is NONE) or re-protects every present page in a range, skipping empty stretches.
+fn sweep(from: u64, to: u64, prot: u64) needs { Hw, std.Unsafe } {
+    let va = from
+    while va < to {
+        let table = Hw.info(19)
+        let skip = 0u64
+        for level in 0..3 {
+            let shift = 39 - level * 9
+            let e = peek64(table + ((va >> shift) & 511) * 8)
+            if e & 1 == 0 {
+                skip = 1 << shift
+                break
+            }
+            table = KBASE + (e & FRAME)
+        }
+        if skip != 0 {
+            va = (va / skip + 1) * skip
+            continue
+        }
+        let stop = least(to, (va / 0x200000 + 1) * 0x200000)
+        while va < stop {
+            let at = table + ((va >> 12) & 511) * 8
+            let e = peek64(at)
+            if e & 1 != 0 {
+                if prot == NONE {
+                    if e & OWNED != 0 { Hw.free(KBASE + (e & FRAME), 1) }
+                    poke64(at, 0)
+                } else {
+                    poke64(at, (e & FRAME) | flags(prot, e & OWNED != 0))
+                }
+            }
+            va += PAGE
+        }
+    }
+    Hw.flush(0)
+}
+
+fn vma_at(p: Proc, va: u64) -> u64 {
+    for i in 0..p.vmas.len() {
+        let v = p.vmas[i]
+        if va >= v.start && va < v.end { return i }
+    }
+    NONE
+}
+
+/// Makes one page usable. This is where memory really gets handed out: nothing is loaded until touched.
+fn touch(mut p: Proc, va: u64, write: bool) -> bool needs { Hw, std.Unsafe } {
+    let i = vma_at(p, va)
+    if i == NONE { return false }
+    let v = p.vmas[i]
+    if v.prot == 0 || (write && v.prot & 2 == 0) { return false }
+    let base = page_down(va)
+    let at = slot(base, true)
+    if at == 0 { return false }
+    let e = peek64(at)
+    if e & 1 != 0 && (!write || e & OWNED != 0) {
+        poke64(at, (e & FRAME) | flags(v.prot, e & OWNED != 0))
+        Hw.flush(base)
+        return true
+    }
+    let pos = v.off + (base - v.start)
+    let size = if v.node == NONE { 0 } else { p.nodes[v.node].size }
+    if v.node != NONE && !write && pos + PAGE <= size {
+        // Borrow image pages in place, a few ahead, so a 300 MB program costs almost no memory.
+        let data = p.nodes[v.node].data
+        for k in 0..16 {
+            let there = base + k * PAGE
+            if there >= v.end || pos + (k + 1) * PAGE > size { break }
+            let next = slot(there, true)
+            if next == 0 { break }
+            if peek64(next) & 1 == 0 { poke64(next, (data + pos + k * PAGE - KBASE) | flags(v.prot, false)) }
+        }
+        return true
+    }
+    let fresh = Hw.pages(1)
+    if fresh == 0 { return false }
+    if v.node != NONE && pos < size { Hw.copy(fresh, p.nodes[v.node].data + pos, least(PAGE, size - pos)) }
+    poke64(at, (fresh - KBASE) | flags(v.prot, true))
+    Hw.flush(base)
+    true
+}
+
+/// Checks that the program may use this memory, and brings it in, before the kernel reads or writes it.
+fn ready(mut p: Proc, at: u64, len: u64, write: bool) -> bool needs { Hw, std.Unsafe } {
+    if len == 0 { return true }
+    if at >= KBASE || len > KBASE || at + len > KBASE { return false }
+    let va = page_down(at)
+    while va < at + len {
+        let s = slot(va, false)
+        let e = if s == 0 { 0 } else { peek64(s) }
+        let good = e & 5 == 5 && (!write || e & 2 != 0)
+        if !good && !touch(mut p, va, write) { return false }
+        va += PAGE
+    }
+    true
+}
+
+fn unmap(mut p: Proc, from: u64, to: u64) needs { Hw, std.Unsafe } {
+    let keep: Vec<Vma> = []
+    for v in p.vmas {
+        if v.end <= from || v.start >= to {
+            keep.push(v)
+            continue
+        }
+        if v.start < from { keep.push(Vma { end: from, ..v }) }
+        if v.end > to { keep.push(Vma { start: to, off: v.off + (to - v.start), ..v }) }
+    }
+    p.vmas = keep
+    sweep(from, to, NONE)
+}
+
+fn protect(mut p: Proc, from: u64, to: u64, prot: u64) needs { Hw, std.Unsafe } {
+    let next: Vec<Vma> = []
+    for v in p.vmas {
+        if v.end <= from || v.start >= to {
+            next.push(v)
+            continue
+        }
+        let a = if v.start > from { v.start } else { from }
+        let b = least(v.end, to)
+        if v.start < a { next.push(Vma { end: a, ..v }) }
+        next.push(Vma { start: a, end: b, prot, off: v.off + (a - v.start), ..v })
+        if v.end > b { next.push(Vma { start: b, off: v.off + (b - v.start), ..v }) }
+    }
+    p.vmas = next
+    sweep(from, to, prot)
+}
+
+fn overlaps(p: Proc, from: u64, to: u64) -> bool {
+    for v in p.vmas { if v.start < to && v.end > from { return true } }
+    false
+}
+
+fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u64) -> u64 needs { Hw, std.Unsafe } {
+    if len == 0 { return fault_code(EINVAL) }
+    if len > KBASE { return fault_code(ENOMEM) }
+    let size = page_up(len)
+    let at = page_down(hint)
+    if how & 0x10 != 0 {
+        if at < PAGE { return fault_code(EPERM) }
+        if at + size > KBASE { return fault_code(ENOMEM) }
+        unmap(mut p, at, at + size)
+    } else if at < PAGE || at + size > STACK_TOP - STACK_SIZE || overlaps(p, at, at + size) {
+        at = p.top - size
+        while overlaps(p, at, at + size) { at -= size }
+        p.top = at
+    }
+    p.vmas.push(Vma { start: at, end: at + size, prot, node, off })
+    at
+}
+
+fn store(mut p: Proc, at: u64, v: u64) -> bool needs { Hw, std.Unsafe } {
+    if !ready(mut p, at, 8, true) { return false }
+    poke64(at, v)
+    true
+}
+
+fn store32(mut p: Proc, at: u64, v: u64) -> bool needs { Hw, std.Unsafe } {
+    if !ready(mut p, at, 4, true) { return false }
+    poke32(at, (v & 0xFFFFFFFF).to_u32())
+    true
+}
+
+fn store_text(mut p: Proc, at: u64, s: str) -> bool needs { Hw, std.Unsafe } {
+    if !ready(mut p, at, s.len(), true) { return false }
+    for i in 0..s.len() { poke8(at + i, s.byte(i)) }
+    true
+}
+
+fn zero(mut p: Proc, at: u64, len: u64) -> bool needs { Hw, std.Unsafe } {
+    if !ready(mut p, at, len, true) { return false }
+    Hw.zero(at, len)
+    true
+}
+
+fn load_text(mut p: Proc, at: u64) -> str needs { Hw, std.Unsafe } {
+    let v: Vec<u8> = []
+    for i in 0..4096 {
+        if (i == 0 || (at + i) % PAGE == 0) && !ready(mut p, at + i, 1, false) { break }
+        let b = peek8(at + i)
+        if b == 0 { break }
+        v.push(b.to_u8())
+    }
+    v.into_str_lossy()
+}
+
+// ---- Loading programs ----
+
+struct Loaded { ok: bool, entry: u64, headers: u64, count: u64, end: u64, interp: str }
+
+fn load_elf(mut p: Proc, node: u64, shift: u64) -> Loaded needs { Hw, std.Unsafe } {
+    let f = p.nodes[node].data
+    let out = Loaded { ok: false, entry: 0, headers: 0, count: 0, end: 0, interp: "" }
+    if p.nodes[node].size < 64 || peek32(f) != 0x464C457F { return out }
+    let bias = if peek16(f + 16) == 3 { shift } else { 0 }
+    let ph = peek64(f + 32)
+    out.count = peek16(f + 56)
+    out.entry = peek64(f + 24) + bias
+    for i in 0..out.count {
+        let h = f + ph + i * 56
+        let kind = peek32(h)
+        let off = peek64(h + 8)
+        let file_len = peek64(h + 32)
+        if kind == 3 { out.interp = text_at(f + off, file_len - 1) }
+        if kind != 1 { continue }
+        let at = peek64(h + 16) + bias
+        let mem_len = peek64(h + 40)
+        let bits = peek32(h + 4)
+        let prot = (bits >> 2 & 1) | (bits & 2) | (bits & 1) << 2
+        if ph >= off && ph < off + file_len { out.headers = at + ph - off }
+        let start = page_down(at)
+        let file_end = page_up(at + file_len)
+        let mem_end = page_up(at + mem_len)
+        if file_len > 0 { let _ = map(mut p, start, file_end - start, prot, 0x10, node, off - (at - start)) }
+        if mem_len > file_len {
+            if file_len > 0 && prot & 2 != 0 { let _ = zero(mut p, at + file_len, file_end - at - file_len) }
+            if mem_end > file_end { let _ = map(mut p, file_end, mem_end - file_end, prot, 0x10, NONE, 0) }
+        }
+        if mem_end > out.end { out.end = mem_end }
+    }
+    out.ok = true
+    out
+}
+
+/// Loads a program and lays out its stack the way Linux does. Returns what went wrong, or "".
+fn exec(mut p: Proc, path: str, args: Vec<str>, env: Vec<str>) -> str needs { Hw, std.Unsafe } {
+    let full = resolve(p, path, true)
+    let .Some(node) = p.index.lookup(full) else { return "no such program: $path" }
+    p.exe = full
+    let prog = load_elf(mut p, node, 0x400000000000)
+    if !prog.ok { return "$path is not a Linux x86-64 program" }
+    let entry = prog.entry
+    let base = 0u64
+    if !prog.interp.is_empty() {
+        let .Some(ld) = p.index.lookup(resolve(p, prog.interp, true)) else { return "the disk is missing its loader, ${prog.interp}" }
+        base = 0x480000000000
+        let l = load_elf(mut p, ld, base)
+        if !l.ok { return "bad loader ${prog.interp}" }
+        entry = l.entry
+    }
+    p.brk_base = page_up(prog.end) + 0x1000000
+    p.brk = p.brk_base
+    let _ = map(mut p, STACK_TOP - STACK_SIZE, STACK_SIZE, 3, 0x10, NONE, 0)
+    let sp = STACK_TOP - 64
+    let seed = sp
+    let _ = store(mut p, seed, Hw.random())
+    let _ = store(mut p, seed + 8, Hw.random())
+    let words: Vec<u64> = [args.len()]
+    for group in 0..2 {
+        let n = if group == 0 { args.len() } else { env.len() }
+        for i in 0..n {
+            let s = if group == 0 { args[i].clone() } else { env[i].clone() }
+            sp -= s.len() + 1
+            if !store_text(mut p, sp, s) { return "arguments don't fit" }
+            words.push(sp)
+        }
+        words.push(0)
+    }
+    sp -= p.exe.len() + 1
+    let name = sp
+    let _ = store_text(mut p, name, p.exe.clone())
+    sp -= 7
+    let platform = sp
+    let _ = store_text(mut p, platform, "x86_64")
+    let aux: Vec<(u64, u64)> = [
+        (3, prog.headers), (4, 56), (5, prog.count), (6, PAGE), (7, base), (8, 0), (9, prog.entry),
+        (11, 0), (12, 0), (13, 0), (14, 0), (15, platform), (16, 0x178BFBFF), (17, 100), (23, 0),
+        (25, seed), (26, 0), (31, name), (51, 3632), (0, 0),
+    ]
+    for (k, v) in aux {
+        words.push(k)
+        words.push(v)
+    }
+    sp = (sp - words.len() * 8) / 16 * 16
+    for i in 0..words.len() { if !store(mut p, sp + i * 8, words[i]) { return "no memory for the stack" } }
+    Hw.zero(p.ctx, PAGE)
+    poke64(p.ctx + 56, sp)
+    poke64(p.ctx + 128, entry)
+    poke64(p.ctx + 136, 0x202)
+    poke32(p.ctx + 1024 + 24, 0x1F80)
+    ""
+}
+
+// ---- Terminal ----
+
+/// Program output goes to the serial line untouched, and to the screen with color codes stripped.
+fn emit(mut p: Proc, mut con: Con, b: u8) needs { Hw, std.Unsafe } {
+    if p.escape != 0 || b == 27 {
+        serial(b)
+        p.escape = if b == 27 { 1 } else if p.escape == 1 {
+            if b == '[' { 2 } else if b == ']' { 3 } else { 0 }
+        } else if p.escape == 2 {
+            if b >= 0x40 && b < 0x7F { 0 } else { 2 }
+        } else if b == 7 { 0 } else { 3 }
+        return
+    }
+    if b == 13 {
+        serial(b)
+        con.x = 0
+        return
+    }
+    if b < 32 && b != '\n' && b != 9 { return serial(b) }
+    if b >= 0x80 && b < 0xC0 { return serial(b) }
+    put(mut con, if b == 9 { 32 } else { b })
+}
+
+/// One key from the keyboard: edited and echoed a line at a time, or passed straight on in raw mode.
+fn feed_key(mut p: Proc, mut con: Con, k: u64) needs { Hw, std.Unsafe } {
+    if k == 0 { return }
+    if k == KEY_UP || k == KEY_DOWN {
+        if p.raw { p.typed.push_bytes(if k == KEY_UP { "\x1b[A" } else { "\x1b[B" }) }
+        return
+    }
+    if p.raw {
+        p.typed.push(if k == 10 { 13 } else if k == 8 { 127 } else { k.to_u8() })
+        return
+    }
+    if k == 3 {
+        print(mut con, "^C\n")
+        p.alive = false
+        p.code = 130
+    } else if k == 8 {
+        if !p.line.is_empty() {
+            let _ = p.line.pop() ?? 0
+            put(mut con, 8)
+        }
+    } else if k == 4 {
+        if p.line.is_empty() { p.eof = true }
+    } else {
+        p.line.push(k.to_u8())
+        put(mut con, k.to_u8())
+        if k == 10 {
+            p.typed.push_bytes(p.line)
+            p.line = []
+        }
+    }
+}
+
+/// Collects whatever was typed since last time. Never waits.
+fn poll_input(mut p: Proc, mut con: Con, mut keys: Keys) needs { Hw, std.Unsafe } {
+    if p.raw && Hw.info(14) == 1 {
+        // A terminal on the serial line already speaks the program's language: pass its bytes through.
+        for _ in 0..64 {
+            if Hw.inb(0x3FD) & 1 == 0 { break }
+            p.typed.push(Hw.inb(0x3F8))
+        }
+    }
+    feed_key(mut p, mut con, poll_key(mut keys))
+}
+
+// ---- Clock ----
+
+fn cmos(reg: u8) -> u64 needs { Hw } {
+    Hw.outb(0x70, reg)
+    let v = Hw.inb(0x71).to_u64()
+    (v / 16) * 10 + v % 16
+}
+
+/// Seconds since 1970, from the battery-backed clock.
+fn wall_clock() -> u64 needs { Hw } {
+    let y = 2000 + cmos(9)
+    let m = cmos(8)
+    let yy = if m <= 2 { y - 1 } else { y }
+    let mm = if m <= 2 { m + 9 } else { m - 3 }
+    let days = yy * 365 + yy / 4 - yy / 100 + yy / 400 + (mm * 153 + 2) / 5 + cmos(7) - 1 - 719468
+    days * 86400 + cmos(4) * 3600 + cmos(2) * 60 + cmos(0)
+}
+
+fn now_ns(p: Proc, wall: bool) -> u64 needs { Hw } {
+    let up = Hw.info(12) * 1000000
+    if wall { p.boot_time * 1000000000 + up } else { up }
+}
+
+// ---- Files ----
+
+fn fd_ok(p: Proc, fd: u64) -> bool {
+    if fd >= p.fds.len() { return false }
+    match p.fds[fd].kind { .Closed => false, _ => true }
+}
+
+fn new_fd(mut p: Proc, from: u64, move f: Fd) -> u64 {
+    let i = from
+    while fd_ok(p, i) { i += 1 }
+    while p.fds.len() <= i { p.fds.push(Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "" }) }
+    p.fds[i] = move f
+    i
+}
+
+fn copy_fd(p: Proc, fd: u64) -> Fd {
+    Fd { kind: p.fds[fd].kind, node: p.fds[fd].node, pos: p.fds[fd].pos, flags: p.fds[fd].flags, text: p.fds[fd].text.clone() }
+}
+
+fn open(mut p: Proc, raw: str, how: u64) -> u64 needs { Hw } {
+    let path = resolve(p, raw, true)
+    if path == "/dev/tty" || path == "/dev/stdin" || path == "/dev/stdout" {
+        return new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: how, text: "" })
+    }
+    if path == "/dev/null" { return new_fd(mut p, 0, Fd { kind: .Sink, node: 0, pos: 0, flags: how, text: "" }) }
+    if made_up(p, path) is .Some(text) {
+        let kind: Kind = if how & 3 == 0 { .Text } else { .Sink }
+        return new_fd(mut p, 0, Fd { kind, node: 0, pos: 0, flags: how, text })
+    }
+    match p.index.lookup(path) {
+        .Some(n) => {
+            if how & 3 != 0 { return fault_code(EROFS) }
+            let kind: Kind = if p.nodes[n].mode & 0xF000 == 0x4000 { .Dir } else { .File }
+            new_fd(mut p, 0, Fd { kind, node: n, pos: 0, flags: how, text: "" })
+        },
+        .None => fault_code(if how & 0x40 != 0 { EROFS } else { ENOENT }),
+    }
+}
+
+fn read_fd(mut p: Proc, fd: u64, at: u64, len: u64, from: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !fd_ok(p, fd) { return fault_code(EBADF) }
+    let pos = if from == NONE { p.fds[fd].pos } else { from }
+    let got = 0u64
+    match p.fds[fd].kind {
+        .File => {
+            let n = p.fds[fd].node
+            let size = p.nodes[n].size
+            got = if pos < size { least(len, size - pos) } else { 0 }
+            if !ready(mut p, at, got, true) { return fault_code(EFAULT) }
+            Hw.copy(at, p.nodes[n].data + pos, got)
+        },
+        .Text => {
+            let size = p.fds[fd].text.len()
+            got = if pos < size { least(len, size - pos) } else { 0 }
+            if !ready(mut p, at, got, true) { return fault_code(EFAULT) }
+            for i in 0..got { poke8(at + i, p.fds[fd].text.byte(pos + i)) }
+        },
+        .Console => {
+            if p.typed.is_empty() {
+                if p.eof {
+                    p.eof = false
+                    return 0
+                }
+                return if p.fds[fd].flags & 0x800 != 0 { fault_code(EAGAIN) } else { BLOCK }
+            }
+            let n = least(len, p.typed.len())
+            if !ready(mut p, at, n, true) { return fault_code(EFAULT) }
+            for i in 0..n { poke8(at + i, p.typed[i]) }
+            p.typed = p.typed.slice(n, p.typed.len())
+            return n
+        },
+        .Dir => return fault_code(21),
+        .Event => return fault_code(EAGAIN),
+        _ => {},
+    }
+    if from == NONE { p.fds[fd].pos = pos + got }
+    got
+}
+
+fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !fd_ok(p, fd) { return fault_code(EBADF) }
+    match p.fds[fd].kind {
+        .Console => {
+            if !ready(mut p, at, len, false) { return fault_code(EFAULT) }
+            for i in 0..len { emit(mut p, mut con, peek8(at + i).to_u8()) }
+            len
+        },
+        .Sink | .Event => len,
+        _ => fault_code(EBADF),
+    }
+}
+
+/// Fills in `struct stat`, or `struct statx` when `wide`.
+fn put_stat(mut p: Proc, at: u64, mode: u64, size: u64, ino: u64, wide: bool) -> u64 needs { Hw, std.Unsafe } {
+    if !zero(mut p, at, if wide { 256 } else { 144 }) { return fault_code(EFAULT) }
+    if wide {
+        poke32(at, 0x7FF)
+        poke32(at + 4, 4096)
+        poke32(at + 16, 1)
+        poke16(at + 28, mode.to_u16())
+        poke64(at + 32, ino)
+        poke64(at + 40, size)
+        poke64(at + 48, (size + 511) / 512)
+        for i in 0..4 { poke64(at + 64 + i * 16, p.boot_time) }
+        poke32(at + 140, 1)
+    } else {
+        poke64(at, 1)
+        poke64(at + 8, ino)
+        poke64(at + 16, 1)
+        poke32(at + 24, mode.to_u32())
+        poke64(at + 48, size)
+        poke64(at + 56, 4096)
+        poke64(at + 64, (size + 511) / 512)
+        for i in 0..3 { poke64(at + 72 + i * 16, p.boot_time) }
+    }
+    0
+}
+
+fn stat_path(mut p: Proc, raw: str, at: u64, follow: bool, wide: bool) -> u64 needs { Hw, std.Unsafe } {
+    let path = resolve(p, raw, follow)
+    if p.index.lookup(path) is .Some(n) { return put_stat(mut p, at, p.nodes[n].mode, p.nodes[n].size, n + 2, wide) }
+    if made_up(p, path) is .Some(_) { return put_stat(mut p, at, 0x8124, 0, 9000, wide) }
+    if path == "/dev/null" || path == "/dev/tty" { return put_stat(mut p, at, 0x21B6, 0, 9001, wide) }
+    fault_code(ENOENT)
+}
+
+fn stat_fd(mut p: Proc, fd: u64, at: u64, wide: bool) -> u64 needs { Hw, std.Unsafe } {
+    if !fd_ok(p, fd) { return fault_code(EBADF) }
+    match p.fds[fd].kind {
+        .File | .Dir => {
+            let n = p.fds[fd].node
+            put_stat(mut p, at, p.nodes[n].mode, p.nodes[n].size, n + 2, wide)
+        },
+        .Console | .Sink => put_stat(mut p, at, 0x21B6, 0, 9001, wide),
+        _ => put_stat(mut p, at, 0x8124, 0, 9000, wide),
+    }
+}
+
+fn list_dir(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !fd_ok(p, fd) { return fault_code(EBADF) }
+    let dir = p.nodes[p.fds[fd].node].path.clone()
+    let under = if dir == "/" { "/" } else { "$dir/" }
+    let used = 0u64
+    while p.fds[fd].pos < p.nodes.len() {
+        let i = p.fds[fd].pos
+        let path = p.nodes[i].path.clone()
+        let name = if path.len() > under.len() && path.starts_with(under) { path[under.len()..path.len()].clone() } else { "" }
+        if !name.is_empty() && !name.contains("/") {
+            let size = (19 + name.len() + 1 + 7) / 8 * 8
+            if used + size > len { break }
+            if !zero(mut p, at + used, size) { return fault_code(EFAULT) }
+            poke64(at + used, i + 2)
+            poke64(at + used + 8, i + 1)
+            poke16(at + used + 16, size.to_u16())
+            poke8(at + used + 18, (p.nodes[i].mode >> 12).to_u8())
+            let _ = store_text(mut p, at + used + 19, name)
+            used += size
+        }
+        p.fds[fd].pos = i + 1
+    }
+    used
+}
+
+fn terminal_ioctl(mut p: Proc, con: Con, fd: u64, what: u64, at: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !fd_ok(p, fd) { return fault_code(EBADF) }
+    match p.fds[fd].kind { .Console => {}, _ => return fault_code(ENOTTY) }
+    match what {
+        0x5401 => {
+            if !zero(mut p, at, 36) { return fault_code(EFAULT) }
+            poke32(at, 0x500)
+            poke32(at + 4, 5)
+            poke32(at + 8, 0xBF)
+            poke32(at + 12, if p.raw { 0 } else { 0x8A3B })
+            let _ = store_text(mut p, at + 17, "\x03\x1c\x7f\x15\x04\x00\x01")
+            0
+        },
+        0x5402 | 0x5403 | 0x5404 => {
+            if !ready(mut p, at, 36, false) { return fault_code(EFAULT) }
+            p.raw = peek32(at + 12) & 2 == 0
+            0
+        },
+        0x5413 => {
+            if !zero(mut p, at, 8) { return fault_code(EFAULT) }
+            poke16(at, con.rows.to_u16())
+            poke16(at + 2, con.cols.to_u16())
+            0
+        },
+        0x540F => if store32(mut p, at, 100) { 0 } else { fault_code(EFAULT) },
+        0x5410 => 0,
+        _ => fault_code(ENOTTY),
+    }
+}
+
+// ---- System calls ----
+
+fn at_path(mut p: Proc, dir: u64, at: u64) -> str needs { Hw, std.Unsafe } {
+    let path = load_text(mut p, at)
+    let fd = dir & 0xFFFFFFFF
+    if path.starts_with("/") || fd == 0xFFFFFF9C || !fd_ok(p, fd) { return path }
+    "${p.nodes[p.fds[fd].node].path}/$path"
+}
+
+fn put_time(mut p: Proc, at: u64, ns: u64, unit: u64) -> u64 needs { Hw, std.Unsafe } {
+    if store(mut p, at, ns / 1000000000) && store(mut p, at + 8, ns % 1000000000 / unit) { 0 } else { fault_code(EFAULT) }
+}
+
+/// Parks the calling thread. `state` 1 waits for a futex wake on `addr`, 2 just sleeps; both end at `until`.
+fn park(mut p: Proc, state: u64, addr: u64, until: u64) -> u64 {
+    p.threads[p.cur].state = state
+    p.threads[p.cur].addr = addr
+    p.threads[p.cur].until = until
+    BLOCK
+}
+
+/// A `timespec` from the program, in milliseconds. NONE if it can't be read.
+fn load_ms(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !ready(mut p, at, 16, false) { return NONE }
+    let secs = peek64(at)
+    if secs > 4000000000 { return 4000000000000 }
+    secs * 1000 + (peek64(at + 8) + 999999) / 1000000
+}
+
+fn nap(mut p: Proc, at: u64, absolute: bool, wall: bool) -> u64 needs { Hw, std.Unsafe } {
+    let ms = load_ms(mut p, at)
+    if ms == NONE { return fault_code(EFAULT) }
+    let base = if wall { p.boot_time * 1000 } else { 0 }
+    let until = if !absolute { Hw.info(12) + ms } else if ms > base { ms - base } else { 0 }
+    park(mut p, 2, 0, until)
+}
+
+/// Wakes up to `count` threads waiting on the futex at `addr`.
+fn wake(mut p: Proc, addr: u64, count: u64) -> u64 needs { std.Unsafe } {
+    let woke = 0u64
+    for i in 0..p.threads.len() {
+        if woke == count { break }
+        if p.threads[i].state == 1 && p.threads[i].addr == addr {
+            p.threads[i].state = 0
+            poke64(p.threads[i].ctx, 0)
+            woke += 1
+        }
+    }
+    woke
+}
+
+fn futex(mut p: Proc, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 needs { Hw, std.Unsafe } {
+    let op = b & 127
+    if op == 0 || op == 9 {
+        if !ready(mut p, a, 4, false) { return fault_code(EFAULT) }
+        if peek32(a) != c & 0xFFFFFFFF { return fault_code(EAGAIN) }
+        let until = NONE
+        if d != 0 {
+            let ms = load_ms(mut p, d)
+            if ms == NONE { return fault_code(EFAULT) }
+            let base = if b & 256 != 0 { p.boot_time * 1000 } else { 0 }
+            until = if op == 0 { Hw.info(12) + ms } else if ms > base { ms - base } else { 0 }
+        }
+        return park(mut p, 1, a, until)
+    }
+    if op == 1 || op == 10 { return wake(mut p, a, c) }
+    if op == 3 || op == 4 {
+        if op == 4 {
+            if !ready(mut p, a, 4, false) { return fault_code(EFAULT) }
+            if peek32(a) != f & 0xFFFFFFFF { return fault_code(EAGAIN) }
+        }
+        let woke = wake(mut p, a, c)
+        let moved = 0u64
+        for i in 0..p.threads.len() {
+            if moved < d && p.threads[i].state == 1 && p.threads[i].addr == a {
+                p.threads[i].addr = e
+                moved += 1
+            }
+        }
+        return woke + (if op == 4 { moved } else { 0 })
+    }
+    fault_code(ENOSYS)
+}
+
+/// `clone` for threads: same memory and files, own registers and stack.
+fn spawn_thread(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> u64 needs { Hw, std.Unsafe } {
+    if how & 0x100 == 0 { return fault_code(ENOSYS) }
+    let ctx = Hw.pages(1)
+    if ctx == 0 { return fault_code(ENOMEM) }
+    Hw.copy(ctx, p.ctx, PAGE)
+    poke64(ctx, 0)
+    if stack != 0 { poke64(ctx + 56, stack) }
+    if how & 0x80000 != 0 { poke64(ctx + 144, tls) }
+    let tid = p.next_tid
+    p.next_tid += 1
+    if how & 0x100000 != 0 { let _ = store32(mut p, parent_tid, tid) }
+    if how & 0x1000000 != 0 { let _ = store32(mut p, child_tid, tid) }
+    let t = Thread { ctx, tid, state: 0, addr: 0, until: 0, clear_tid: if how & 0x200000 != 0 { child_tid } else { 0 } }
+    for i in 0..p.threads.len() {
+        if p.threads[i].state == 3 {
+            p.threads[i] = t
+            return tid
+        }
+    }
+    p.threads.push(t)
+    tid
+}
+
+fn end_thread(mut p: Proc, code: u64) needs { Hw, std.Unsafe } {
+    let at = p.threads[p.cur].clear_tid
+    if at != 0 && store32(mut p, at, 0) { let _ = wake(mut p, at, 1) }
+    Hw.free(p.threads[p.cur].ctx, 1)
+    p.threads[p.cur].ctx = 0
+    p.threads[p.cur].state = 3
+    for t in p.threads { if t.state != 3 { return } }
+    p.alive = false
+    p.code = code & 255
+}
+
+fn read_link(mut p: Proc, raw: str, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    let path = resolve(p, raw, false)
+    let link = if path == "/proc/self/exe" { p.exe.clone() } else {
+        match p.index.lookup(path) { .Some(n) => p.nodes[n].link.clone(), .None => return fault_code(ENOENT) }
+    }
+    if link.is_empty() { return fault_code(EINVAL) }
+    let n = least(len, link.len())
+    if store_text(mut p, at, link[0..n]) { n } else { fault_code(EFAULT) }
+}
+
+fn exists(p: Proc, raw: str) -> u64 needs { Hw } {
+    let path = resolve(p, raw, true)
+    if p.index.contains(path) || path == "/dev/null" || path == "/dev/tty" || made_up(p, path) is .Some(_) { 0 } else { fault_code(ENOENT) }
+}
+
+fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 needs { Hw, std.Unsafe } {
+    match n {
+        0 => read_fd(mut p, a, b, c, NONE),
+        1 | 18 => write_fd(mut p, mut con, a, b, c),
+        2 => {
+            let path = load_text(mut p, a)
+            open(mut p, path, b)
+        },
+        3 => {
+            if !fd_ok(p, a) { return fault_code(EBADF) }
+            p.fds[a] = Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "" }
+            0
+        },
+        4 | 6 => {
+            let path = load_text(mut p, a)
+            stat_path(mut p, path, b, n == 4, false)
+        },
+        5 => stat_fd(mut p, a, b, false),
+        7 | 271 => {
+            // poll and ppoll: only the keyboard ever makes anyone wait here.
+            let hot = 0u64
+            for i in 0..b {
+                let at = a + i * 8
+                if !ready(mut p, at, 8, true) { return fault_code(EFAULT) }
+                let fd = peek32(at)
+                let want = peek16(at + 4)
+                let got = want & 4
+                if fd_ok(p, fd) && want & 1 != 0 {
+                    let has = match p.fds[fd].kind { .Console => !p.typed.is_empty() || p.eof, .Event => false, _ => true }
+                    if has { got = got | 1 }
+                }
+                poke16(at + 6, got.to_u16())
+                if got != 0 { hot += 1 }
+            }
+            if hot > 0 { return hot }
+            let first = p.threads[p.cur].state != 4
+            let ms = if n == 7 { if c & 0x80000000 != 0 { NONE } else { c & 0xFFFFFFFF } } else if c == 0 { NONE } else { load_ms(mut p, c) }
+            if first { p.threads[p.cur].until = if ms == NONE { NONE } else { Hw.info(12) + ms } }
+            if p.threads[p.cur].until != NONE && Hw.info(12) >= p.threads[p.cur].until { return 0 }
+            BLOCK
+        },
+        8 => {
+            if !fd_ok(p, a) { return fault_code(EBADF) }
+            let base = match p.fds[a].kind {
+                .File => if c == 0 { 0 } else if c == 1 { p.fds[a].pos } else { p.nodes[p.fds[a].node].size },
+                .Dir | .Text => if c == 1 { p.fds[a].pos } else { 0 },
+                _ => return fault_code(29),
+            }
+            let to = if b >> 63 == 1 {
+                let back = fault_code(b)
+                if back > base { return fault_code(EINVAL) }
+                base - back
+            } else { base + b }
+            p.fds[a].pos = to
+            to
+        },
+        9 => {
+            if d & 0x20 != 0 { return map(mut p, a, b, c & 7, d, NONE, 0) }
+            let fd = e & 0xFFFFFFFF
+            if !fd_ok(p, fd) { return fault_code(EBADF) }
+            match p.fds[fd].kind { .File => {}, _ => return fault_code(19) }
+            map(mut p, a, b, c & 7, d, p.fds[fd].node, f)
+        },
+        10 => {
+            protect(mut p, a, page_up(a + b), c & 7)
+            0
+        },
+        11 => {
+            if a + b > KBASE { return fault_code(EINVAL) }
+            unmap(mut p, a, page_up(a + b))
+            0
+        },
+        12 => {
+            if a >= p.brk_base && a < p.brk_base + 0x40000000 {
+                let old = page_up(p.brk)
+                let new = page_up(a)
+                if new > old { let _ = map(mut p, old, new - old, 3, 0x10, NONE, 0) }
+                if new < old { unmap(mut p, new, old) }
+                p.brk = a
+            }
+            p.brk
+        },
+        13 => { if c != 0 && !zero(mut p, c, 32) { fault_code(EFAULT) } else { 0 } },
+        14 => { if c != 0 && !zero(mut p, c, 8) { fault_code(EFAULT) } else { 0 } },
+        16 => terminal_ioctl(mut p, con, a, b & 0xFFFFFFFF, c),
+        17 => read_fd(mut p, a, b, c, d),
+        19 | 20 | 295 | 296 | 327 | 328 => {
+            let writing = n == 20 || n == 296 || n == 328
+            let pos = if n == 19 || n == 20 || d == NONE { NONE } else { d }
+            let total = 0u64
+            for i in 0..c {
+                if !ready(mut p, b + i * 16, 16, false) { return fault_code(EFAULT) }
+                let at = peek64(b + i * 16)
+                let len = peek64(b + i * 16 + 8)
+                if len == 0 { continue }
+                let got = if writing { write_fd(mut p, mut con, a, at, len) } else { read_fd(mut p, a, at, len, pos) }
+                if got >> 63 == 1 { return if total > 0 { total } else { got } }
+                total += got
+                if pos != NONE { pos += got }
+                if got < len { break }
+            }
+            total
+        },
+        21 => {
+            let path = load_text(mut p, a)
+            exists(p, path)
+        },
+        26 | 27 => {
+            // msync and mincore: programs use these to ask "is anything mapped here?"
+            let va = page_down(a)
+            while va < a + b {
+                if vma_at(p, va) == NONE { return fault_code(ENOMEM) }
+                va += PAGE
+            }
+            if n == 27 {
+                let pages = page_up(b) / PAGE
+                if !ready(mut p, c, pages, true) { return fault_code(EFAULT) }
+                for i in 0..pages {
+                    let s = slot(page_down(a) + i * PAGE, false)
+                    poke8(c + i, if s != 0 && peek64(s) & 1 != 0 { 1 } else { 0 })
+                }
+            }
+            0
+        },
+        28 => {
+            if c == 4 { sweep(a, page_up(a + b), NONE) }
+            0
+        },
+        32 | 33 | 292 => {
+            if !fd_ok(p, a) { return fault_code(EBADF) }
+            let f2 = copy_fd(p, a)
+            if n == 32 { return new_fd(mut p, 0, move f2) }
+            if fd_ok(p, b) { p.fds[b] = Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "" } }
+            new_fd(mut p, b, move f2)
+        },
+        35 => nap(mut p, a, false, false),
+        230 => nap(mut p, c, b & 1 != 0, a == 0),
+        39 => 100,
+        186 => p.threads[p.cur].tid,
+        218 => {
+            p.threads[p.cur].clear_tid = a
+            p.threads[p.cur].tid
+        },
+        24 => {
+            p.yielded = true
+            0
+        },
+        56 => spawn_thread(mut p, a, b, c, d, e),
+        435 => {
+            if b < 64 || !ready(mut p, a, 64, false) { return fault_code(EINVAL) }
+            spawn_thread(mut p, peek64(a), peek64(a + 40) + peek64(a + 48), peek64(a + 24), peek64(a + 16), peek64(a + 56))
+        },
+        110 => 1,
+        60 => {
+            end_thread(mut p, a)
+            BLOCK
+        },
+        231 => {
+            p.alive = false
+            p.code = a & 255
+            0
+        },
+        63 => {
+            if !zero(mut p, a, 390) { return fault_code(EFAULT) }
+            let _ = store_text(mut p, a, "Linux")
+            let _ = store_text(mut p, a + 65, "bloodos")
+            let _ = store_text(mut p, a + 130, "6.8.0-blood")
+            let _ = store_text(mut p, a + 195, "#1 BloodOS")
+            let _ = store_text(mut p, a + 260, "x86_64")
+            0
+        },
+        72 => {
+            if !fd_ok(p, a) { return fault_code(EBADF) }
+            match b {
+                0 | 1030 => {
+                    let f2 = copy_fd(p, a)
+                    new_fd(mut p, c, move f2)
+                },
+                3 => p.fds[a].flags,
+                _ => 0,
+            }
+        },
+        77 | 131 | 157 | 273 | 95 => 0,
+        79 => {
+            let s = "${p.cwd}\x00"
+            if store_text(mut p, a, s) { s.len() } else { fault_code(EFAULT) }
+        },
+        80 => {
+            let path = load_text(mut p, a)
+            let to = resolve(p, path, true)
+            let .Some(i) = p.index.lookup(to) else { return fault_code(ENOENT) }
+            if p.nodes[i].mode & 0xF000 != 0x4000 { return fault_code(ENOTDIR) }
+            p.cwd = to
+            0
+        },
+        89 => {
+            let path = load_text(mut p, a)
+            read_link(mut p, path, b, c)
+        },
+        267 => {
+            let path = at_path(mut p, a, b)
+            read_link(mut p, path, c, d)
+        },
+        96 => put_time(mut p, a, now_ns(p, true), 1000),
+        98 => if zero(mut p, b, 144) { 0 } else { fault_code(EFAULT) },
+        99 => {
+            if !zero(mut p, a, 112) { return fault_code(EFAULT) }
+            poke64(a, Hw.info(12) / 1000)
+            poke64(a + 32, Hw.info(6))
+            poke64(a + 40, Hw.info(6) - Hw.info(7))
+            poke16(a + 80, 1)
+            poke32(a + 104, 1)
+            0
+        },
+        102 | 104 | 107 | 108 | 109 | 112 | 62 | 200 | 234 => 0,
+        111 | 121 | 124 => 100,
+        158 => {
+            if a != 0x1002 { return fault_code(EINVAL) }
+            poke64(p.ctx + 144, b)
+            0
+        },
+        201 => {
+            let t = now_ns(p, true) / 1000000000
+            if a != 0 { let _ = store(mut p, a, t) }
+            t
+        },
+        202 => futex(mut p, a, b, c, d, e, f),
+        204 => {
+            if !zero(mut p, c, 8) { return fault_code(EFAULT) }
+            poke64(c, 1)
+            8
+        },
+        217 => list_dir(mut p, a, b, c),
+        228 => put_time(mut p, b, now_ns(p, a == 0 || a == 5), 1),
+        229 => if b == 0 { 0 } else { put_time(mut p, b, 1000000, 1) },
+        257 => {
+            let path = at_path(mut p, a, b)
+            open(mut p, path, c)
+        },
+        262 => {
+            if d & 0x1000 != 0 {
+                let path = load_text(mut p, b)
+                if path.is_empty() { return stat_fd(mut p, a, c, false) }
+            }
+            let path = at_path(mut p, a, b)
+            stat_path(mut p, path, c, d & 0x100 == 0, false)
+        },
+        332 => {
+            let path = at_path(mut p, a, b)
+            if c & 0x1000 != 0 && load_text(mut p, b).is_empty() { return stat_fd(mut p, a, e, true) }
+            stat_path(mut p, path, e, c & 0x100 == 0, true)
+        },
+        269 | 439 => {
+            let path = at_path(mut p, a, b)
+            exists(p, path)
+        },
+        290 | 291 => new_fd(mut p, 0, Fd { kind: .Event, node: 0, pos: 0, flags: 0, text: "" }),
+        233 | 436 => 0,
+        302 => {
+            if d == 0 { return 0 }
+            let cur = match b { 3 => STACK_SIZE, 7 => 20000, _ => NONE }
+            if store(mut p, d, cur) && store(mut p, d + 8, if b == 7 { 20000 } else { NONE }) { 0 } else { fault_code(EFAULT) }
+        },
+        318 => {
+            if !ready(mut p, a, b, true) { return fault_code(EFAULT) }
+            let r = 0u64
+            for i in 0..b {
+                if i % 8 == 0 { r = Hw.random() }
+                poke8(a + i, ((r >> (i % 8 * 8)) & 255).to_u8())
+            }
+            b
+        },
+        _ => fault_code(ENOSYS),
+    }
+}
+
+/// Frees the page tables themselves once a program is gone.
+fn free_tables(table: u64, level: u64) needs { Hw, std.Unsafe } {
+    let n: u64 = if level == 0 { 192 } else { 512 }
+    for i in 0..n {
+        let e = peek64(table + i * 8)
+        if e & 1 == 0 { continue }
+        let below = KBASE + (e & FRAME)
+        if level < 2 { free_tables(below, level + 1) }
+        Hw.free(below, 1)
+        poke64(table + i * 8, 0)
+    }
+}
+
+/// Runs a Linux program from the disk image and returns its exit code.
+fn run_linux(mut con: Con, mut keys: Keys, args: Vec<str>, trace: bool) -> u64 needs { Hw, std.Unsafe } {
+    let nodes = read_image()
+    let index: Map<str, u64> = Map.new()
+    for i in 0..nodes.len() { index.insert(nodes[i].path.clone(), i) }
+    let p = Proc {
+        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], nodes: move nodes, index: move index, exe: "", cwd: "/root",
+        brk_base: 0, brk: 0, top: 0x500000000000, alive: true, code: 0, trace, raw: false, escape: 0, typed: [],
+        calls: 0, faults: 0, boot_time: 0,
+    }
+    p.boot_time = wall_clock() - Hw.info(12) / 1000
+    for _ in 0..3 { let _ = new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: 2, text: "" }) }
+    let path = if args[0].contains("/") { args[0].clone() } else { "/bin/${args[0]}" }
+    let bad = exec(mut p, path, args, ["HOME=/root", "PATH=/bin", "TERM=xterm-256color", "LANG=C.UTF-8", "TZ=UTC", "USER=root"])
+    if !bad.is_empty() {
+        print(mut con, "$bad\n")
+        p.alive = false
+        p.code = 127
+    }
+    p.threads.push(Thread { ctx: p.ctx, tid: 100, state: 0, addr: 0, until: 0, clear_tid: 0 })
+    let start = 0u64
+    let stuck = 0u64
+    while p.alive {
+        // Round robin: the next thread that can run, or whose wait just ended.
+        let now = Hw.info(12)
+        let count = p.threads.len()
+        let i = NONE
+        for k in 0..count {
+            let j = (start + k) % count
+            let s = p.threads[j].state
+            let due = p.threads[j].until != NONE && now >= p.threads[j].until
+            if (s == 1 || s == 2) && due {
+                p.threads[j].state = 0
+                poke64(p.threads[j].ctx, if s == 1 { fault_code(ETIMEDOUT) } else { 0 })
+            }
+            if p.threads[j].state == 0 || p.threads[j].state == 4 {
+                i = j
+                break
+            }
+        }
+        if i == NONE || stuck >= count {
+            // Everyone is waiting: sleep until the next tick.
+            stuck = 0
+            start = 0
+            poll_input(mut p, mut con, mut keys)
+            Hw.idle()
+            continue
+        }
+        p.cur = i
+        p.ctx = p.threads[i].ctx
+        let again = p.threads[i].state == 4
+        let why = if again { 256 } else { Hw.enter(p.ctx) }
+        if why == 32 {
+            poll_input(mut p, mut con, mut keys)
+            start = i + 1
+            stuck = 0
+            continue
+        }
+        if why == 256 {
+            if !again { p.calls += 1 }
+            let n = peek64(p.ctx)
+            let a = peek64(p.ctx + 40)
+            let b = peek64(p.ctx + 32)
+            let c = peek64(p.ctx + 24)
+            let d = peek64(p.ctx + 80)
+            let r = syscall(mut p, mut con, n, a, b, c, d, peek64(p.ctx + 64), peek64(p.ctx + 72))
+            if r == BLOCK {
+                if p.threads[i].state == 0 { p.threads[i].state = 4 }
+                if p.threads[i].state == 4 { stuck += 1 } else { stuck = 0 }
+                start = i + 1
+                continue
+            }
+            stuck = 0
+            p.threads[i].state = 0
+            let quiet = n == 334
+            if p.trace || (r == fault_code(ENOSYS) && !quiet) {
+                let shown = if r >> 63 == 1 { "-${fault_code(r)}" } else { hex(r) }
+                paint(mut con, DIM, "[linux] ${p.threads[i].tid}: call $n(${hex(a)}, ${hex(b)}, ${hex(c)}, ${hex(d)}) = $shown\n")
+            }
+            poke64(p.ctx, r)
+            start = if p.yielded { i + 1 } else { i }
+            p.yielded = false
+            continue
+        }
+        stuck = 0
+        let addr = peek64(p.ctx + 168)
+        let err = peek64(p.ctx + 160)
+        if why == 14 && addr < KBASE {
+            p.faults += 1
+            if touch(mut p, addr, err & 2 != 0) { continue }
+        }
+        paint(mut con, RED, "\n[linux] ${p.exe} crashed: fault $why at ${hex(addr)}, code ${hex(peek64(p.ctx + 128))}, error $err\n")
+        p.code = 139
+        break
+    }
+    if p.trace { paint(mut con, DIM, "[linux] exit ${p.code}, ${p.calls} system calls, ${p.faults} page faults\n") }
+    sweep(0, KBASE, NONE)
+    free_tables(Hw.info(19), 0)
+    Hw.flush(0)
+    for t in p.threads { if t.ctx != 0 { Hw.free(t.ctx, 1) } }
+    if p.threads.is_empty() { Hw.free(p.ctx, 1) }
+    p.code
+}

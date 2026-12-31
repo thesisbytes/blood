@@ -1,0 +1,540 @@
+/// BloodOS: console, keyboard, shell and files, in Blood, with no operating system underneath.
+namespace bloodos
+
+/// The only things Blood can't do itself: port I/O, sleeping the CPU, and boot facts.
+extern service Hw {
+    fn outb(port: u16, value: u8) = "hw_outb"
+    fn inb(port: u16) -> u8 = "hw_inb"
+    fn idle() = "hw_idle"
+    fn halt() = "hw_halt"
+    fn reboot() = "hw_reboot"
+    fn fault() = "hw_fault"
+    fn info(what: u32) -> u64 = "hw_info"
+    fn enter(ctx: u64) -> u64 = "hw_enter"
+    fn pages(n: u64) -> u64 = "hw_pages"
+    fn free(at: u64, n: u64) = "hw_free"
+    fn copy(to: u64, from: u64, n: u64) = "hw_copy"
+    fn zero(at: u64, n: u64) = "hw_zero"
+    fn flush(at: u64) = "hw_flush"
+    fn random() -> u64 = "hw_random"
+}
+
+const RED: u64 = 0x0C
+const DIM: u64 = 0x04
+const TEXT: u64 = 0x07
+const BRIGHT: u64 = 0x0F
+const BAR: u64 = 0x4F
+const KEY_UP: u64 = 256
+const KEY_DOWN: u64 = 257
+
+// ---- Raw memory ----
+
+fn peek8(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read().to_u64() }
+fn peek32(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(at).read().to_u64() }
+fn poke16(at: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(at).write(v) }
+fn poke32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(v) }
+
+// ---- Screen: a grid of cells, drawn as VGA text or as pixels ----
+
+struct Con {
+    base: u64
+    pitch: u64
+    pixels: bool
+    cols: u64
+    rows: u64
+    scale: u64
+    font: u64
+    x: u64
+    y: u64
+    attr: u64
+    cells: Vec<u64>
+}
+
+fn open_console() -> Con needs { Hw, std.Unsafe } {
+    let pixels = Hw.info(4) == 1
+    let w = Hw.info(2)
+    let h = Hw.info(3)
+    let scale = if w >= 1800 { 2 } else { 1 }
+    let cols = if pixels { w / (8 * scale) } else { w }
+    let rows = if pixels { h / (16 * scale) } else { h }
+    let psf = Hw.info(5)
+    let font = if peek8(psf) == 0x72 { psf + peek32(psf + 8) } else { psf + 4 }
+    Con {
+        base: Hw.info(0), pitch: Hw.info(1), pixels, cols, rows, scale, font,
+        x: 0, y: 1, attr: TEXT, cells: Vec.filled(cols * rows, 0xFFFF),
+    }
+}
+
+fn rgb(c: u64) -> u32 {
+    match c {
+        0 => 0x0A0506, 1 => 0x3050A0, 2 => 0x40A060, 3 => 0x40A0A0,
+        4 => 0x8A0C14, 5 => 0x904080, 6 => 0xA07030, 7 => 0xD8CCCC,
+        8 => 0x5A4A4A, 9 => 0x6090F0, 10 => 0x70D090, 11 => 0x70D0D0,
+        12 => 0xF0303C, 13 => 0xE070C0, 14 => 0xF0D070, _ => 0xFFFFFF,
+    }
+}
+
+/// Draws one cell if it changed. Every visible byte on screen goes through here.
+fn cell(mut con: Con, x: u64, y: u64, ch: u64, attr: u64) needs { std.Unsafe } {
+    let want = attr * 256 + ch
+    let i = y * con.cols + x
+    if con.cells[i] == want { return }
+    con.cells[i] = want
+    if !con.pixels {
+        poke16(con.base + i * 2, want.to_u16())
+        return
+    }
+    let fg = rgb(attr % 16)
+    let bg = rgb(attr / 16)
+    let glyph = con.font + ch * 16
+    for r in 0..16 * con.scale {
+        let bits = peek8(glyph + r / con.scale)
+        let line = con.base + (y * 16 * con.scale + r) * con.pitch + x * 8 * con.scale * 4
+        for c in 0..8 * con.scale {
+            let on = (bits >> (7 - c / con.scale)) & 1 == 1
+            poke32(line + c * 4, if on { fg } else { bg })
+        }
+    }
+}
+
+fn clear(mut con: Con) needs { std.Unsafe } {
+    for y in 1..con.rows { for x in 0..con.cols { cell(mut con, x, y, 32, con.attr) } }
+    con.x = 0
+    con.y = 1
+}
+
+fn newline(mut con: Con) needs { std.Unsafe } {
+    con.x = 0
+    if con.y + 1 < con.rows {
+        con.y += 1
+        return
+    }
+    for y in 1..con.rows - 1 {
+        for x in 0..con.cols {
+            let below = con.cells[(y + 1) * con.cols + x]
+            cell(mut con, x, y, below % 256, below / 256)
+        }
+    }
+    for x in 0..con.cols { cell(mut con, x, con.rows - 1, 32, TEXT) }
+}
+
+fn serial(b: u8) needs { Hw } {
+    if Hw.info(14) == 0 { return }
+    while Hw.inb(0x3FD) & 0x20 == 0 {}
+    Hw.outb(0x3F8, b)
+}
+
+fn serial_text(s: str) needs { Hw } {
+    for i in 0..s.len() { serial(s.byte(i)) }
+}
+
+/// The terminal color that matches a screen color, for whoever is on the serial line.
+fn ansi(attr: u64) -> str {
+    match attr {
+        0x0C => "\x1b[91m", 0x04 => "\x1b[31m", 0x0F => "\x1b[1;97m",
+        0xC0 => "\x1b[101m", 0x40 => "\x1b[41m", _ => "\x1b[0m",
+    }
+}
+
+fn put(mut con: Con, b: u8) needs { Hw, std.Unsafe } {
+    if b == '\n' {
+        serial(13)
+        serial(10)
+        newline(mut con)
+        return
+    }
+    if b == 8 {
+        serial_text("\x08 \x08")
+        if con.x > 0 { con.x -= 1 }
+        cell(mut con, con.x, con.y, 32, con.attr)
+        return
+    }
+    serial(b)
+    cell(mut con, con.x, con.y, if b >= 32 && b < 127 { b.to_u64() } else { 63 }, con.attr)
+    con.x += 1
+    if con.x == con.cols { newline(mut con) }
+}
+
+fn print(mut con: Con, s: str) needs { Hw, std.Unsafe } {
+    for i in 0..s.len() { put(mut con, s.byte(i)) }
+}
+
+fn paint(mut con: Con, attr: u64, s: str) needs { Hw, std.Unsafe } {
+    let old = con.attr
+    con.attr = attr
+    serial_text(ansi(attr))
+    print(mut con, s)
+    serial_text("\x1b[0m")
+    con.attr = old
+}
+
+fn status(mut con: Con) needs { Hw, std.Unsafe } {
+    let secs = Hw.info(12) / 1000
+    let s = " BLOOD OS   up ${secs / 60}m ${secs % 60}s   heap ${Hw.info(7) / 1024} KiB of ${Hw.info(6) / 1048576} MiB   clots ${Hw.info(8)}"
+    for x in 0..con.cols { cell(mut con, x, 0, if x < s.len() { s.byte(x).to_u64() } else { 32 }, BAR) }
+}
+
+// ---- Boot art ----
+
+fn banner(mut con: Con) needs { Hw, std.Unsafe } {
+    let art = [
+        "####  #     ###   ###  ####      ###   ### ",
+        "#   # #    #   # #   # #   #    #   # #    ",
+        "####  #    #   # #   # #   #    #   #  ### ",
+        "#   # #    #   # #   # #   #    #   #     #",
+        "####  ####  ###   ###  ####      ###   ### ",
+        "#  #  #     #      #   #  #      #      #  ",
+        "#     #            #      #             #  ",
+        "      #                   #                ",
+    ]
+    print(mut con, "\n")
+    for row in 0..art.len() {
+        let line = art[row]
+        for i in 0..line.len() {
+            let on = line.byte(i) == '#'
+            let color: u64 = if row < 4 { 0xC0 } else { 0x40 }
+            paint(mut con, if on { color } else { TEXT }, " ")
+        }
+        print(mut con, "\n")
+    }
+    paint(mut con, BRIGHT, "\nA kernel written in Blood.")
+    paint(mut con, DIM, "  Type help.\n\n")
+}
+
+// ---- Keyboard: PS/2 scancodes, or bytes from the serial port ----
+
+struct Keys { shift: bool, caps: bool, ctrl: bool, extended: bool, escape: u64 }
+
+const PLAIN: str = "??1234567890-=??qwertyuiop[]??asdfghjkl;'`?\\zxcvbnm,./?*? "
+const SHIFTED: str = "??!@#$$%^&*()_+??QWERTYUIOP{}??ASDFGHJKL:\"~?|ZXCVBNM<>??*? "
+
+/// The next key pressed, or 0. Never waits.
+fn poll_key(mut keys: Keys) -> u64 needs { Hw } {
+    if Hw.info(14) == 1 && Hw.inb(0x3FD) & 1 == 1 {
+        let b = Hw.inb(0x3F8).to_u64()
+        if keys.escape == 1 && b == '[' {
+            keys.escape = 2
+            return 0
+        }
+        if keys.escape == 2 {
+            keys.escape = 0
+            return if b == 'A' { KEY_UP } else if b == 'B' { KEY_DOWN } else { 0 }
+        }
+        keys.escape = if b == 27 { 1 } else { 0 }
+        return if b == 13 { 10 } else if b == 127 { 8 } else if b == 27 { 0 } else { b }
+    }
+    let st = Hw.inb(0x64)
+    if st == 0xFF || st & 1 == 0 { return 0 }
+    let code = Hw.inb(0x60).to_u64()
+    if st & 0x20 != 0 { return 0 }
+    if code == 0xE0 {
+        keys.extended = true
+        return 0
+    }
+    let ext = keys.extended
+    keys.extended = false
+    let up = code >= 128
+    let k = code % 128
+    if k == 0x2A || k == 0x36 {
+        if !ext { keys.shift = !up }
+        return 0
+    }
+    if k == 0x1D {
+        keys.ctrl = !up
+        return 0
+    }
+    if up { return 0 }
+    if ext { return if k == 0x48 { KEY_UP } else if k == 0x50 { KEY_DOWN } else if k == 0x1C { 10 } else { 0 } }
+    if k == 0x3A {
+        keys.caps = !keys.caps
+        return 0
+    }
+    if k == 0x1C { return 10 }
+    if k == 0x0E { return 8 }
+    if k < 2 || k >= PLAIN.len() || k == 0x0F || k == 0x2A || k == 0x38 { return 0 }
+    let c = PLAIN.byte(k)
+    let letter = std.text.is_ascii_lower(c)
+    let big = if letter { keys.shift != keys.caps } else { keys.shift }
+    let out = if big { SHIFTED.byte(k) } else { c }
+    if keys.ctrl && letter { return c.to_u64() - 96 }
+    out.to_u64()
+}
+
+fn pause_ms(ms: u64) needs { Hw } {
+    let until = Hw.info(12) + ms
+    while Hw.info(12) < until { Hw.idle() }
+}
+
+// ---- Shell ----
+
+struct Shell { files: std.OrderedMap<str, str>, history: Vec<str> }
+
+fn help(mut con: Con) needs { Hw, std.Unsafe } {
+    let rows = [
+        ("about", "what is this thing"), ("ls", "list files (kept in memory)"),
+        ("write F TEXT", "save TEXT to file F"), ("cat F", "show file F"), ("rm F", "delete file F"),
+        ("programs", "list Linux programs you can run"), ("trace PROGRAM", "run one, showing its system calls"),
+        ("echo TEXT", "say it back"), ("mem", "memory use"), ("cpu", "processor"),
+        ("primes N", "count primes below N"), ("drip", "blood runs down the screen"),
+        ("selftest", "check Blood's runtime on bare metal"), ("trap", "crash on purpose, and recover"),
+        ("clear", "wipe the screen"), ("reboot", "restart the machine"), ("halt", "stop the machine"),
+    ]
+    for (name, what) in rows {
+        paint(mut con, RED, "  $name")
+        for _ in name.len()..16 { print(mut con, " ") }
+        print(mut con, "$what\n")
+    }
+}
+
+fn count_primes(n: u64) -> u64 {
+    let composite: Vec<bool> = Vec.filled(n + 1, false)
+    let found = 0u64
+    for i in 2..n {
+        if composite[i] { continue }
+        found += 1
+        let j = i * i
+        while j < n {
+            composite[j] = true
+            j += i
+        }
+    }
+    found
+}
+
+fn selftest() -> str {
+    let v: Vec<u64> = []
+    let seed = 1u64
+    for _ in 0..5000 {
+        seed = (seed * 48271) % 2147483647
+        v.push(seed)
+    }
+    v.sort()
+    for i in 1..v.len() { if v[i - 1] > v[i] { return "FAIL sort" } }
+    let m: Map<str, u64> = Map.new()
+    for i in 0..1000 { m.insert("key$i", i * i) }
+    for i in 0..1000 { if (m.lookup("key$i") ?? 0) != i * i { return "FAIL map" } }
+    if count_primes(10000) != 1229 { return "FAIL primes" }
+    if std.text.join("b,l,o,o,d".split(","), "") != "blood" { return "FAIL text" }
+    "PASS"
+}
+
+fn drip(mut con: Con, mut keys: Keys) needs { Hw, std.Unsafe } {
+    let depth: Vec<u64> = Vec.filled(con.cols, 1)
+    let seed = Hw.info(12) + 7
+    let done = 0u64
+    while done < con.cols {
+        for _ in 0..con.cols / 3 {
+            seed = (seed * 48271 + 11) % 2147483647
+            let x = seed % con.cols
+            let y = depth[x]
+            if y < con.rows {
+                cell(mut con, x, y, 32, 0x40)
+                if y + 1 < con.rows { cell(mut con, x, y + 1, 32, 0xC0) }
+                depth[x] = y + 1
+                if y + 1 == con.rows { done += 1 }
+            }
+        }
+        if poll_key(mut keys) != 0 { break }
+        pause_ms(20)
+    }
+    pause_ms(400)
+    clear(mut con)
+}
+
+/// Splits a command line into words. Quotes keep spaces together.
+fn split_words(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    let quote = 0u8
+    let quoted = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 } else { word.push_byte(b) }
+        } else if b == '"' || b == 39 {
+            quote = b
+            quoted = true
+        } else if b == ' ' {
+            if quoted || !word.is_empty() { words.push(word.clone()) }
+            word = ""
+            quoted = false
+        } else {
+            word.push_byte(b)
+        }
+    }
+    if quoted || !word.is_empty() { words.push(word) }
+    words
+}
+
+fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.Unsafe } {
+    let at = line.find(" ") ?? line.len()
+    let cmd = line[0..at].clone()
+    let rest = if at < line.len() { line[at + 1..line.len()].trim() } else { "" }
+    let on_disk = false
+    for n in read_image() { if n.path == "/bin/$cmd" { on_disk = true } }
+    if on_disk && !cmd.contains("/") {
+        let words = split_words(line)
+        if Hw.info(20) == 0 { return print(mut con, "this CPU is too old to run Linux programs\n") }
+        let _ = run_linux(mut con, mut keys, words, false)
+        if con.x != 0 { print(mut con, "\n") }
+        return
+    }
+    match cmd {
+        "help" => help(mut con),
+        "about" => {
+            print(mut con, "BloodOS boots on bare x86-64. The screen, keyboard, shell and Linux program loader are\n")
+            print(mut con, "Blood, running on Blood's real runtime. Under it: some assembly and a tiny C libc called clot.\n")
+        },
+        "echo" => print(mut con, "$rest\n"),
+        "clear" => {
+            clear(mut con)
+            serial_text("\x1b[2J\x1b[H")
+        },
+        "ls" => {
+            if sh.files.is_empty() { print(mut con, "no files yet. try: write hello.txt hi there\n") }
+            let names = sh.files.keys()
+            for name in names {
+                let size = (sh.files.get_cloned(name) ?? "").len()
+                print(mut con, "  $name  ($size bytes)\n")
+            }
+        },
+        "write" => {
+            let cut = rest.find(" ") ?? rest.len()
+            if cut == 0 || cut == rest.len() {
+                print(mut con, "usage: write FILE TEXT\n")
+            } else {
+                sh.files.insert(rest[0..cut].clone(), rest[cut + 1..rest.len()].clone())
+            }
+        },
+        "cat" => {
+            match sh.files.get_cloned(rest) {
+                .Some(text) => print(mut con, "$text\n"),
+                .None => print(mut con, "no such file: $rest\n"),
+            }
+        },
+        "rm" => { if sh.files.remove(rest) is .None { print(mut con, "no such file: $rest\n") } },
+        "mem" => print(mut con, "heap: ${Hw.info(7) / 1024} KiB used of ${Hw.info(6) / 1048576} MiB\n"),
+        "cpu" => {
+            let name = ""
+            for i in 0..48 {
+                let b = peek8(Hw.info(11) + i)
+                if b >= 32 && b < 127 { name.push_byte(b.to_u8()) }
+            }
+            print(mut con, "${name.trim()} (${Hw.info(13) / 1000000} MHz clock)\n")
+        },
+        "primes" => {
+            let n = std.num.parse_u64(rest) catch { _ => 0 }
+            if n < 2 || n > 50000000 {
+                print(mut con, "usage: primes N, with N from 2 to 50000000\n")
+            } else {
+                let t = Hw.info(12)
+                let found = count_primes(n)
+                print(mut con, "$found primes below $n, in ${Hw.info(12) - t} ms\n")
+            }
+        },
+        "drip" => drip(mut con, mut keys),
+        "selftest" => print(mut con, "SELFTEST ${selftest()}\n"),
+        "trap" => {
+            let v: Vec<u64> = [1, 2, 3]
+            print(mut con, "reading past the end of a list...\n")
+            print(mut con, "${v[at + rest.len()]}\n")
+        },
+        "fault" => Hw.fault(),
+        "reboot" => Hw.reboot(),
+        "halt" => {
+            print(mut con, "Safe to power off.\n")
+            Hw.halt()
+        },
+        "programs" => {
+            for n in read_image() { if n.path.starts_with("/bin/") { print(mut con, "  ${n.path[5..n.path.len()]}\n") } }
+        },
+        _ => {
+            // Anything else is a Linux program from the disk image. `trace` in front shows its system calls.
+            let words = split_words(line)
+            let trace = cmd == "trace" && words.len() > 1
+            if trace { words = words.slice(1, words.len()) }
+            let name = words[0].clone()
+            let path = if name.contains("/") { name.clone() } else { "/bin/$name" }
+            let known = false
+            for n in read_image() { if n.path == path { known = true } }
+            if !known {
+                print(mut con, "$name: not a command. Try help.\n")
+            } else if Hw.info(20) == 0 {
+                print(mut con, "this CPU is too old to run Linux programs\n")
+            } else {
+                let _ = run_linux(mut con, mut keys, words, trace)
+                if con.x != 0 { print(mut con, "\n") }
+            }
+        },
+    }
+}
+
+fn prompt(mut con: Con) needs { Hw, std.Unsafe } { paint(mut con, RED, "blood> ") }
+
+/// Never returns by choice. If Blood traps, the boot code starts it again.
+@export("kmain")
+pub fn kmain() {
+    provide { std.Unsafe, Hw } {
+        let con = open_console()
+        let keys = Keys { shift: false, caps: false, ctrl: false, extended: false, escape: 0 }
+        let sh = Shell { files: std.OrderedMap.new(), history: [] }
+        clear(mut con)
+        if Hw.info(8) == 0 {
+            banner(mut con)
+        } else {
+            paint(mut con, RED, "\nThe kernel trapped, clotted, and restarted. Blood said:\n")
+            for i in 0..Hw.info(10) { put(mut con, peek8(Hw.info(9) + i).to_u8()) }
+            let _ = Hw.info(16)
+            print(mut con, "\n")
+        }
+        status(mut con)
+        prompt(mut con)
+        let line = ""
+        let recall = 0u64
+        let shown = 0u64
+        while true {
+            let k = poll_key(mut keys)
+            if k == 0 {
+                let now = Hw.info(12) / 250
+                if now != shown {
+                    shown = now
+                    status(mut con)
+                    cell(mut con, con.x, con.y, 32, if now % 2 == 0 { 0xC0 } else { TEXT })
+                }
+                Hw.idle()
+                continue
+            }
+            cell(mut con, con.x, con.y, 32, TEXT)
+            if k == 10 {
+                print(mut con, "\n")
+                let entered = line.trim()
+                if !entered.is_empty() {
+                    sh.history.push(entered.clone())
+                    run(mut con, mut keys, mut sh, entered)
+                }
+                recall = sh.history.len()
+                line = ""
+                prompt(mut con)
+            } else if k == KEY_UP || k == KEY_DOWN {
+                if k == KEY_UP && recall > 0 { recall -= 1 }
+                if k == KEY_DOWN && recall < sh.history.len() { recall += 1 }
+                for _ in 0..line.len() { put(mut con, 8) }
+                line = if recall < sh.history.len() { sh.history[recall].clone() } else { "" }
+                print(mut con, line)
+            } else if k == 8 {
+                if line.len() > 0 {
+                    line = line[0..line.len() - 1].clone()
+                    put(mut con, 8)
+                }
+            } else if k == 12 {
+                clear(mut con)
+                serial_text("\x1b[2J\x1b[H")
+                prompt(mut con)
+                print(mut con, line)
+            } else if k >= 32 && k < 127 && line.len() + 10 < con.cols {
+                line.push_byte(k.to_u8())
+                put(mut con, k.to_u8())
+            }
+        }
+    }
+}
