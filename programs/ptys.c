@@ -28,7 +28,21 @@ static long get(int fd, char *b, long want) {
     b[n > 0 ? n : 0] = 0; return n;
 }
 
-int main(void) {
+// `ptys console`: the console itself, with someone typing "tmu" each time it says "type:".
+static int console(void) {
+    int good = 0, st; const char *n[] = {"now", "drain", "flush"}; int how[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
+    for (int i = 0; i < 3; i++) {
+        struct termios t, o; char b[64] = {0}; int k = 0, r; struct pollfd q = {0, POLLIN, 0};
+        printf("type:%s\n", n[i]); fflush(stdout); usleep(1500000); tcgetattr(0, &t); o = t; t.c_lflag &= ~(ICANON | ECHO); tcsetattr(0, how[i], &t);
+        while (k < 60 && poll(&q, 1, 300) > 0 && (r = read(0, b + k, 60 - k)) > 0) k += r;
+        tcsetattr(0, TCSANOW, &o); int y = !strcmp(b, i == 2 ? "" : "tmu"); good += y; if (!y) printf("console: WRONG: %s left '%s'\n", n[i], b);
+    }
+    pid_t k = fork(); if (!k) { setsid(); int g = getpid(); _exit(ioctl(0, TIOCSPGRP, &g) == -1 && errno == ENOTTY ? 0 : 1); }
+    waitpid(k, &st, 0); good += st == 0; if (st) printf("console: WRONG: another session took Ctrl-C\n");
+    printf("console: %d of 4 right\n", good); return good != 4;
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "console")) return console();
     setvbuf(stdout, 0, _IONBF, 0);
     char b[256]; int st;
     int m = posix_openpt(O_RDWR | O_NOCTTY);

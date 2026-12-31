@@ -494,6 +494,10 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             if parts.len() == 2 {
                 sh.p.rows = std.num.parse_u64(parts[0]) catch { _ => 0 }
                 sh.p.cols = std.num.parse_u64(parts[1]) catch { _ => 0 }
+                if sh.p.rows < 2 || sh.p.cols < 2 || sh.p.rows > 9999 || sh.p.cols > 9999 {
+                    sh.p.rows = 0
+                    sh.p.cols = 0
+                }
             } else {
                 ask_size(mut sh.p, true)
                 sh.p.typed = []

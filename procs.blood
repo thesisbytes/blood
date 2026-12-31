@@ -175,7 +175,8 @@ fn entry_in(table: u64, va: u64) -> u64 needs { std.Unsafe } {
 fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64, share: bool, wait: bool) -> u64 needs { Hw, std.Unsafe } {
     let live = 0u64
     for t in p.tasks { if t.used { live += 1 } }
-    if live >= MAX_TASKS { return fault_code(EAGAIN) }
+    // A few places are kept for the prompt, so there is a way out when a background program fills the rest.
+    if live >= MAX_TASKS - 4 { return fault_code(EAGAIN) }
     if stack >= KBASE || (how & 0x80000 != 0 && tls >= KBASE) { return fault_code(EINVAL) }
     let ctx = Hw.pages(1)
     if ctx == 0 { return fault_code(ENOMEM) }
