@@ -476,6 +476,7 @@ fn prompt(mut con: Con) needs { Hw, std.Unsafe } { paint(mut con, RED, "blood> "
 pub fn kmain() {
     provide { std.Unsafe, Hw } {
         let con = open_console()
+        reset_programs()
         let keys = Keys { shift: false, caps: false, ctrl: false, extended: false, escape: 0 }
         let sh = Shell { files: std.OrderedMap.new(), history: [] }
         clear(mut con)

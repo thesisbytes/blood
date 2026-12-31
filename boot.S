@@ -173,9 +173,12 @@ enter_user:
     mov $7, %eax
     xor %edx, %edx
     xrstor64 1024(%rdi)
+    mov 136(%rdi), %rax             # only the harmless flags; interrupts always on
+    and $0x200CD5, %rax
+    or $0x202, %rax
     push $0x2B
     push 56(%rdi)
-    push 136(%rdi)
+    push %rax
     push $0x33
     push 128(%rdi)
     mov 0(%rdi), %rax

@@ -182,7 +182,7 @@ static void user_init(void){ u32 r[4]; cpuid(1,r); pml4[0]=0;
   if(!(r[2]>>26&1)) return;                                   // no XSAVE: shell only
   __asm__ volatile("mov %%cr4,%%rax; or $0x40000,%%rax; mov %%rax,%%cr4":::"rax");
   u32 m=(r[2]>>28&1)?7:3; __asm__ volatile("xsetbv"::"c"(0),"a"(m),"d"(0));
-  wrmsr(0xC0000081,(u64)8<<32); wrmsr(0xC0000082,(u64)syscall_entry); wrmsr(0xC0000084,0x40700); can_run=1; }
+  wrmsr(0xC0000081,(u64)8<<32); wrmsr(0xC0000082,(u64)syscall_entry); wrmsr(0xC0000084,0x44700); can_run=1; }
 u64 hw_enter(u64 ctx){ return enter_user((u64*)ctx); }
 u64 hw_pages(u64 n){ void*p=mmap(0,n*4096,3,0x22,-1,0); return p==(void*)-1?0:(u64)p; }
 void hw_free(u64 p,u64 n){ munmap((void*)p,n*4096); }

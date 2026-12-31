@@ -350,15 +350,26 @@ fn overlaps(p: Proc, from: u64, to: u64) -> bool {
 fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u64) -> u64 needs { Hw, std.Unsafe } {
     if len == 0 { return fault_code(EINVAL) }
     if len > KBASE { return fault_code(ENOMEM) }
+    if p.vmas.len() >= 65536 { return fault_code(ENOMEM) }
     let size = page_up(len)
-    let at = page_down(hint)
-    if how & 0x10 != 0 {
+    let fixed = how & 0x10 != 0
+    if hint >= KBASE && fixed { return fault_code(ENOMEM) }
+    let at = if hint >= KBASE { 0 } else { page_down(hint) }
+    if fixed {
         if at < PAGE { return fault_code(EPERM) }
         if at + size > KBASE { return fault_code(ENOMEM) }
         unmap(mut p, at, at + size)
     } else if at < PAGE || at + size > STACK_TOP - STACK_SIZE || overlaps(p, at, at + size) {
-        at = p.top - size
-        while overlaps(p, at, at + size) { at -= size }
+        at = p.top
+        let found = false
+        while at >= size + 0x10000 {
+            at -= size
+            if !overlaps(p, at, at + size) {
+                found = true
+                break
+            }
+        }
+        if !found { return fault_code(ENOMEM) }
         p.top = at
     }
     p.vmas.push(Vma { start: at, end: at + size, prot, node, off })
@@ -597,6 +608,7 @@ fn fd_ok(p: Proc, fd: u64) -> bool {
 fn new_fd(mut p: Proc, from: u64, move f: Fd) -> u64 {
     let i = from
     while fd_ok(p, i) { i += 1 }
+    if i >= 4096 { return fault_code(24) }
     while p.fds.len() <= i { p.fds.push(Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "" }) }
     p.fds[i] = move f
     i
@@ -776,6 +788,12 @@ fn terminal_ioctl(mut p: Proc, con: Con, fd: u64, what: u64, at: u64) -> u64 nee
         },
         0x540F => if store32(mut p, at, 100) { 0 } else { fault_code(EFAULT) },
         0x5410 => 0,
+        0x5421 => {
+            if !ready(mut p, at, 4, false) { return fault_code(EFAULT) }
+            let rest = p.fds[fd].flags - (p.fds[fd].flags & 0x800)
+            p.fds[fd].flags = if peek32(at) != 0 { rest | 0x800 } else { rest }
+            0
+        },
         _ => fault_code(ENOTTY),
     }
 }
@@ -805,13 +823,14 @@ fn park(mut p: Proc, state: u64, addr: u64, until: u64) -> u64 {
 fn load_ms(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
     if !ready(mut p, at, 16, false) { return NONE }
     let secs = peek64(at)
+    if peek64(at + 8) > 999999999 { return NONE }
     if secs > 4000000000 { return 4000000000000 }
     secs * 1000 + (peek64(at + 8) + 999999) / 1000000
 }
 
 fn nap(mut p: Proc, at: u64, absolute: bool, wall: bool) -> u64 needs { Hw, std.Unsafe } {
     let ms = load_ms(mut p, at)
-    if ms == NONE { return fault_code(EFAULT) }
+    if ms == NONE { return fault_code(EINVAL) }
     let base = if wall { p.boot_time * 1000 } else { 0 }
     let until = if !absolute { Hw.info(12) + ms } else if ms > base { ms - base } else { 0 }
     park(mut p, 2, 0, until)
@@ -867,6 +886,10 @@ fn futex(mut p: Proc, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 nee
 /// `clone` for threads: same memory and files, own registers and stack.
 fn spawn_thread(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> u64 needs { Hw, std.Unsafe } {
     if how & 0x100 == 0 { return fault_code(ENOSYS) }
+    if stack >= KBASE || (how & 0x80000 != 0 && tls >= KBASE) { return fault_code(EINVAL) }
+    let live = 0u64
+    for t in p.threads { if t.state != 3 { live += 1 } }
+    if live >= 1024 { return fault_code(EAGAIN) }
     let ctx = Hw.pages(1)
     if ctx == 0 { return fault_code(ENOMEM) }
     Hw.copy(ctx, p.ctx, PAGE)
@@ -975,14 +998,16 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             let fd = e & 0xFFFFFFFF
             if !fd_ok(p, fd) { return fault_code(EBADF) }
             match p.fds[fd].kind { .File => {}, _ => return fault_code(19) }
+            if f % PAGE != 0 || f > 0x10000000000 { return fault_code(EINVAL) }
             map(mut p, a, b, c & 7, d, p.fds[fd].node, f)
         },
         10 => {
+            if a >= KBASE || b > KBASE - a { return fault_code(ENOMEM) }
             protect(mut p, a, page_up(a + b), c & 7)
             0
         },
         11 => {
-            if a + b > KBASE { return fault_code(EINVAL) }
+            if a >= KBASE || b > KBASE - a { return fault_code(EINVAL) }
             unmap(mut p, a, page_up(a + b))
             0
         },
@@ -1023,6 +1048,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         26 | 27 => {
             // msync and mincore: programs use these to ask "is anything mapped here?"
+            if a >= KBASE || b > KBASE - a { return fault_code(ENOMEM) }
             let va = page_down(a)
             while va < a + b {
                 if vma_at(p, va) == NONE { return fault_code(ENOMEM) }
@@ -1039,6 +1065,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             0
         },
         28 => {
+            if a >= KBASE || b > KBASE - a { return fault_code(EINVAL) }
             if c == 4 { sweep(a, page_up(a + b), NONE) }
             0
         },
@@ -1046,6 +1073,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if !fd_ok(p, a) { return fault_code(EBADF) }
             let f2 = copy_fd(p, a)
             if n == 32 { return new_fd(mut p, 0, move f2) }
+            if b >= 4096 { return fault_code(EBADF) }
             if fd_ok(p, b) { p.fds[b] = Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "" } }
             new_fd(mut p, b, move f2)
         },
@@ -1064,6 +1092,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         56 => spawn_thread(mut p, a, b, c, d, e),
         435 => {
             if b < 64 || !ready(mut p, a, 64, false) { return fault_code(EINVAL) }
+            if peek64(a + 40) >= KBASE || peek64(a + 48) >= KBASE { return fault_code(EINVAL) }
             spawn_thread(mut p, peek64(a), peek64(a + 40) + peek64(a + 48), peek64(a + 24), peek64(a + 16), peek64(a + 56))
         },
         110 => 1,
@@ -1093,12 +1122,17 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                     new_fd(mut p, c, move f2)
                 },
                 3 => p.fds[a].flags,
+                4 => {
+                    p.fds[a].flags = (p.fds[a].flags & 3) | (c - (c & 3))
+                    0
+                },
                 _ => 0,
             }
         },
         77 | 131 | 157 | 273 | 95 => 0,
         79 => {
             let s = "${p.cwd}\x00"
+            if b < s.len() { return fault_code(34) }
             if store_text(mut p, a, s) { s.len() } else { fault_code(EFAULT) }
         },
         80 => {
@@ -1132,6 +1166,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         111 | 121 | 124 => 100,
         158 => {
             if a != 0x1002 { return fault_code(EINVAL) }
+            if b >= KBASE { return fault_code(EPERM) }
             poke64(p.ctx + 144, b)
             0
         },
@@ -1188,6 +1223,19 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         _ => fault_code(ENOSYS),
     }
+}
+
+/// Whether these registers are safe to load: code, stack and thread pointer all inside the program's half.
+fn sane(ctx: u64) -> bool needs { std.Unsafe } {
+    peek64(ctx + 128) < KBASE && peek64(ctx + 56) < KBASE && peek64(ctx + 144) < KBASE
+}
+
+/// Takes back every page a program had. Also run at kernel start, in case a trap cut a program short.
+fn reset_programs() needs { Hw, std.Unsafe } {
+    if Hw.info(20) == 0 { return }
+    sweep(0, KBASE, NONE)
+    free_tables(Hw.info(19), 0)
+    Hw.flush(0)
 }
 
 /// Frees the page tables themselves once a program is gone.
@@ -1254,7 +1302,7 @@ fn run_linux(mut con: Con, mut keys: Keys, args: Vec<str>, trace: bool) -> u64 n
         p.cur = i
         p.ctx = p.threads[i].ctx
         let again = p.threads[i].state == 4
-        let why = if again { 256 } else { Hw.enter(p.ctx) }
+        let why = if again { 256 } else if sane(p.ctx) { Hw.enter(p.ctx) } else { 13 }
         if why == 32 {
             poll_input(mut p, mut con, mut keys)
             start = i + 1
@@ -1299,9 +1347,7 @@ fn run_linux(mut con: Con, mut keys: Keys, args: Vec<str>, trace: bool) -> u64 n
         break
     }
     if p.trace { paint(mut con, DIM, "[linux] exit ${p.code}, ${p.calls} system calls, ${p.faults} page faults\n") }
-    sweep(0, KBASE, NONE)
-    free_tables(Hw.info(19), 0)
-    Hw.flush(0)
+    reset_programs()
     for t in p.threads { if t.ctx != 0 { Hw.free(t.ctx, 1) } }
     if p.threads.is_empty() { Hw.free(p.ctx, 1) }
     p.code

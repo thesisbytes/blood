@@ -11,7 +11,7 @@ Linux programs, including the real Claude Code binary (`claude --version` and `c
 | `boot.S`, `linker.ld` | From the bootloader to 64-bit mode, and in and out of programs |
 | `build.sh` | Builds `build/bloodos.bin` and `build/bloodos.iso` |
 | `mkdisk.sh`, `mkimage.py` | Build `disk.img`, the Linux programs BloodOS can run |
-| `programs/` | Two small Linux test programs |
+| `programs/` | Small Linux test programs, one of them deliberately hostile |
 | `test.py`, `run.py` | Boot it in QEMU and test it, or type commands at it |
 | `upgrade.sh` | Moves to a newer Blood release, only if the tests pass |
 | `remote/` | tmux tabs over SSH, with BloodOS in one |
@@ -19,8 +19,11 @@ Linux programs, including the real Claude Code binary (`claude --version` and `c
 
 ## Run it in tmux on a remote Linux machine
 
-    ./remote/setup.sh       # SSH logins land in tmux: Claude, Codex, BloodOS, shell
+    ./remote/setup.sh       # optional: SSH logins land in tmux tabs (Claude, Codex, BloodOS, shell)
     ./mkdisk.sh             # optional: disk.img with busybox and Claude Code for BloodOS
+
+Skip `setup.sh` if you already have your own tmux setup: it adds a hook to your shell startup that takes
+over SSH logins. `./remote/blood-vm` alone runs BloodOS in any terminal.
 
 The `blood` tab runs BloodOS in QEMU and boots the newest build and `disk.img`. Try `programs`,
 `claude --version`, `claude --help`, `sh`, `ls -la /bin`, `threads`. `trace PROGRAM` shows every system
@@ -58,7 +61,8 @@ then run `sudo update-grub`. If /boot is its own partition, drop `/boot` from th
 ## Build it (Ubuntu or Debian)
 
     sudo apt install clang lld binutils grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools qemu-system-x86 ovmf python3 git curl gcc
-    ./upgrade.sh          # newest Blood, or: sh install.sh --version $(cat BLOOD_VERSION), then ./build.sh
+    ./upgrade.sh          # installs the Blood compiler, builds, and tests; later, moves to newer Blood releases
+    ACCEL=kvm ./test.py   # the same tests with hardware acceleration
 
 If a new Blood needs a libc function that `clot.c` lacks, the link step names it. Add it there.
 

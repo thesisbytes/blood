@@ -2,11 +2,13 @@
 """Boots BloodOS in QEMU three ways (BIOS, UEFI, with a disk of Linux programs), types at the shell, checks the answers."""
 import subprocess, sys, time, os, socket, tempfile
 PROMPT = b"blood> \x1b[0m"
+# ACCEL=kvm ./test.py runs everything with hardware acceleration instead of plain emulation.
+ACCEL = ["-accel", "kvm", "-cpu", "host"] if os.environ.get("ACCEL") == "kvm" else ["-cpu", "max"]
 
 def boot(name, args, mem, steps, shots=None, keyboard=False):
     print(name)
     d = tempfile.mkdtemp(); s = d + "/ser"; m = d + "/mon"
-    p = subprocess.Popen(["qemu-system-x86_64", "-cpu", "max", "-m", mem, "-display", "none", "-no-reboot",
+    p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-m", mem, "-display", "none", "-no-reboot",
                           "-serial", f"unix:{s},server=on,wait=off", "-monitor", f"unix:{m},server=on,wait=off"] + args, stderr=subprocess.DEVNULL)
     def conn(path):
         for _ in range(100):
@@ -46,14 +48,15 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-for prog in ("hello", "threads"):
+for prog in ("hello", "threads", "hostile"):
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
             specs.append(f"/bin/{prog}=build/t/{prog}"); break
-if len(specs) == 2:
+if len(specs) == 3:
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("threads", b"counter=1200000 (want 1200000) joined=15"),
+                  ("hostile", b"hostile: 14/14 refused"), ("hello", b"hello from a Linux program!"),
                   ("selftest", b"SELFTEST PASS"), ("mem", b"heap: 1")])
 else:
     print("LINUX\n   skipped: no C compiler")
