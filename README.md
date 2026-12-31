@@ -44,7 +44,8 @@ A program that crashes is stopped and the shell carries on.
 
 Programs can start other programs: fork, vfork, clone and posix_spawn, execve (also `#!` scripts), wait4,
 pipes between them, SIGCHLD and SIGPIPE, kill by process or group, process groups and sessions,
-close-on-exec, shared anonymous memory (up to 64 MiB per mapping), select. So `bash` pipelines and
+close-on-exec, shared anonymous memory (up to 64 MiB per mapping, futexes in it work across processes),
+select, waitid, alarm and setitimer (real time only). So `bash` pipelines and
 `git init/add/commit/log` work, when `mkdisk.sh` finds bash and git on your machine.
 Each process has its own memory; fork copies it at once rather than on first write, so forking a large
 program is slow. Everything a program started is ended when it returns to the `blood>` prompt.
@@ -53,8 +54,9 @@ Stopping and resuming jobs (Ctrl-Z, `bg`, `fg`) is not there, and `link` (hard l
 Ctrl-C stops a program, or reaches it as SIGINT or as a key if it asks for that. Ctrl-C three times within
 a second always stops it, whatever it does with the key.
 
-Not yet: timers that send signals (alarm), listening sockets, IPv6. The `blood>` prompt takes lines only
-as long as the screen is wide. `errors PROGRAM` shows the system calls that failed, and every socket call.
+Not yet: listening sockets, IPv6, sendfile (refused, so programs fall back to read and write). The `blood>`
+prompt takes lines up to 4000 characters, several `NAME=value` in front, and `#!` scripts by path.
+`errors PROGRAM` shows the system calls that failed, and every socket call.
 `trace:41,42 PROGRAM` shows only those call numbers. A missing system call prints once as
 `[linux] ... call N(...) = -38`.
 

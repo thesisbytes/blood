@@ -31,6 +31,10 @@ if [ -z "$CL" ] && command -v npm >/dev/null; then
   echo "fetching Claude Code with npm..."
   (cd $W && rm -rf package && npm pack @anthropic-ai/claude-code-linux-x64 >/dev/null 2>&1 && tar xzf anthropic-ai-claude-code-linux-x64-*.tgz) && CL=$W/package/claude
 fi
+# git's templates for a new repository, so `git init` has nothing to warn about.
+if [ -d /usr/share/git-core/templates ]; then
+  for f in $(find /usr/share/git-core/templates -type f ! -name '* *'); do set -- "$@" "$f=$f"; done
+fi
 # The certificate authorities this machine trusts, in case a program wants them for TLS.
 [ -f /etc/ssl/certs/ca-certificates.crt ] && set -- "$@" /etc/ssl/certs/ca-certificates.crt=/etc/ssl/certs/ca-certificates.crt
 if [ -n "$CL" ] && is_elf "$CL"; then set -- "$@" /bin/claude="$CL"; else echo "no Claude Code binary found, skipping it"; fi

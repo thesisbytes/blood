@@ -69,8 +69,8 @@ if len(specs) == 11:
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
                   ("hostile storm", b"hostile: storm survived"), ("hello", b"hello from a Linux program!"),
-                  ("procs", b"procs: 22/22 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
-                  ("procs", b"procs: 22/22 passed"), ("hello", b"hello from a Linux program!"),
+                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
+                  ("procs", b"procs: 26/26 passed"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
                   ("trap", b"clotted, and restarted"), ("df", b"disk: 0 KiB used of"), ("files make", b"files: made"), ("files check", b"files: persisted and removed"),
@@ -113,7 +113,9 @@ else:
     print("LINUX\n   skipped: no C compiler")
 if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(1 << 16):
     good &= boot("CLAUDE", ["-kernel", "build/bloodos.bin", "-initrd", "disk.img"], "2G",
-                 [("bash -c 'for w in a b c; do echo $w; done | wc -l'", b"\n3\r\n"), ("bash -c 'cd /tmp; git init -q r; cd r; echo hi >a; git add a'", b""),
+                 [("bash -c 'for w in a b c; do echo $w; done | wc -l'", b"\n3\r\n"),
+                  ("bash -c 'echo %s | wc -c'" % ("x" * 150), b"\n151\r\n"), ("A=1 B=2 bash -c 'echo $A$B'", b"\n12\r\n"),
+                  ("write s.sh #!/bin/echo scripted", b""), ("/root/s.sh", b"scripted /root/s.sh"), ("rm s.sh", b""), ("bash -c 'cd /tmp; git init -q r; cd r; echo hi >a; git add a'", b""),
                   ("bash -c 'cd /tmp/r; git config user.name t'", b""), ("bash -c 'cd /tmp/r; git config user.email t@example.com'", b""),
                   ("bash -c 'cd /tmp/r; git commit -qm one; git log --oneline | cat'", b" one\r\n"),
                   ("claude --version", b"(Claude Code)"), ("claude --help", b"Usage: claude"), ("claude auth status", b'"loggedIn": false')], shots)

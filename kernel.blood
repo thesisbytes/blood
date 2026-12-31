@@ -529,6 +529,17 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
 
 fn prompt(mut con: Con) needs { Hw, std.Unsafe } { paint(mut con, RED, "blood> ") }
 
+/// The longest line the prompt takes.
+const MAX_LINE: u64 = 4000
+
+/// Starts over on a fresh row with the prompt and the line typed so far. Long lines simply wrap; this is
+/// for the moments when wiping what is on screen would mean climbing back over a wrap.
+fn fresh_line(mut con: Con, line: str) needs { Hw, std.Unsafe } {
+    print(mut con, "\n")
+    prompt(mut con)
+    print(mut con, line)
+}
+
 /// Never returns by choice. If Blood traps, the boot code starts it again.
 @export("kmain")
 pub fn kmain() {
@@ -579,20 +590,21 @@ pub fn kmain() {
             } else if k == KEY_UP || k == KEY_DOWN {
                 if k == KEY_UP && recall > 0 { recall -= 1 }
                 if k == KEY_DOWN && recall < sh.history.len() { recall += 1 }
-                for _ in 0..line.len() { put(mut con, 8) }
+                let wrapped = line.len() + 7 >= con.cols
+                if !wrapped { for _ in 0..line.len() { put(mut con, 8) } }
                 line = if recall < sh.history.len() { sh.history[recall].clone() } else { "" }
-                print(mut con, line)
+                if wrapped { fresh_line(mut con, line) } else { print(mut con, line) }
             } else if k == 8 {
                 if line.len() > 0 {
                     line = line[0..line.len() - 1].clone()
-                    put(mut con, 8)
+                    if con.x == 0 { fresh_line(mut con, line) } else { put(mut con, 8) }
                 }
             } else if k == 12 {
                 clear(mut con)
                 serial_text("\x1b[2J\x1b[H")
                 prompt(mut con)
                 print(mut con, line)
-            } else if k >= 32 && k < 127 && line.len() + 10 < con.cols {
+            } else if k >= 32 && k < 127 && line.len() < MAX_LINE {
                 line.push_byte(k.to_u8())
                 put(mut con, k.to_u8())
             }

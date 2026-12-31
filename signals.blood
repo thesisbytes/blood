@@ -29,7 +29,7 @@ fn sig_kill(mut p: Proc, mut con: Con, sig: u64, why: str) needs { Hw, std.Unsaf
 
 /// Whether a system call is started again after a handler that asked for that, rather than failing with EINTR.
 fn restartable(call: u64) -> bool {
-    match call { 0 | 1 | 17 | 18 | 19 | 20 | 44 | 45 | 46 | 47 | 61 | 202 => true, _ => false }
+    match call { 0 | 1 | 17 | 18 | 19 | 20 | 44 | 45 | 46 | 47 | 61 | 202 | 247 => true, _ => false }
 }
 
 /// Makes thread `j` run its handler for `sig` next. `addr`, `trap` and `err` describe a fault, or are 0.

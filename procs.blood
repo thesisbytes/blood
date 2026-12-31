@@ -27,6 +27,9 @@ struct Task {
     zombie: bool
     status: u64
     waker: u64
+    /// When SIGALRM is next due, in milliseconds since boot (0: never), and how often it repeats (0: once).
+    alarm: u64
+    every: u64
 }
 
 fn closed_fd() -> Fd { Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "", cell: NONE, cloexec: false } }
@@ -202,7 +205,7 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     for a in p.acts { acts.push(a) }
     let child = Task {
         used: true, pid, ppid: p.tasks[me].pid, pgid: p.tasks[me].pgid, sid: p.tasks[me].sid, space: s, fds: move fds,
-        exe: p.exe.clone(), cwd: p.cwd.clone(), acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE },
+        exe: p.exe.clone(), cwd: p.cwd.clone(), acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0,
     }
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && k == NONE { k = i } }
@@ -260,6 +263,7 @@ fn task_exit(mut p: Proc, mut con: Con, status: u64) needs { Hw, std.Unsafe } {
         p.space = NONE
     }
     p.tasks[k].zombie = true
+    p.tasks[k].alarm = 0
     p.tasks[k].status = status
     let waker = p.tasks[k].waker
     if waker != NONE && p.threads[waker].state == 6 { p.threads[waker].state = 0 }
@@ -305,6 +309,53 @@ fn wait4(mut p: Proc, which: u64, status_at: u64, options: u64) -> u64 needs { H
     }
     if !any { return fault_code(ECHILD) }
     if options & 1 != 0 { 0 } else { BLOCK }
+}
+
+/// waitid: like wait4, but answers in a siginfo, and can look without collecting (WNOWAIT).
+fn waitid(mut p: Proc, kind: u64, id: u64, info: u64, options: u64) -> u64 needs { Hw, std.Unsafe } {
+    // Only children that ended can be waited for: there is no stopping and continuing.
+    if options & 4 == 0 || kind > 2 { return fault_code(EINVAL) }
+    if info != 0 && !zero(mut p, info, 128) { return fault_code(EFAULT) }
+    let me = p.tasks[p.task].pid
+    let group = if id == 0 { p.tasks[p.task].pgid } else { id }
+    let any = false
+    for i in 0..p.tasks.len() {
+        if !p.tasks[i].used || p.tasks[i].ppid != me { continue }
+        let wanted = kind == 0 || (kind == 1 && p.tasks[i].pid == id) || (kind == 2 && p.tasks[i].pgid == group)
+        if !wanted { continue }
+        any = true
+        if !p.tasks[i].zombie { continue }
+        if info != 0 {
+            let status = p.tasks[i].status
+            let killed = status & 127 != 0
+            poke32(info, 17)
+            poke32(info + 8, if killed { 2 } else { 1 })
+            poke32(info + 16, p.tasks[i].pid.to_u32())
+            poke32(info + 24, (if killed { status & 127 } else { (status >> 8) & 255 }).to_u32())
+        }
+        if options & 0x1000000 == 0 { p.tasks[i].used = false }
+        return 0
+    }
+    if !any { return fault_code(ECHILD) }
+    if options & 1 != 0 { 0 } else { BLOCK }
+}
+
+/// The time left on the caller's alarm and its repeat, written as an itimerval at `at`.
+fn timer_left(mut p: Proc, at: u64) -> bool needs { Hw, std.Unsafe } {
+    let now = Hw.info(12)
+    let due = p.tasks[p.task].alarm
+    let left = if due == 0 { 0 } else if due > now { due - now } else { 1 }
+    let every = p.tasks[p.task].every
+    store(mut p, at, every / 1000) && store(mut p, at + 8, every % 1000 * 1000) && store(mut p, at + 16, left / 1000) && store(mut p, at + 24, left % 1000 * 1000)
+}
+
+/// Sends SIGALRM to every process whose alarm has come due.
+fn ring_alarms(mut p: Proc, now: u64) {
+    for k in 0..p.tasks.len() {
+        if !p.tasks[k].used || p.tasks[k].alarm == 0 || now < p.tasks[k].alarm { continue }
+        p.tasks[k].alarm = if p.tasks[k].every != 0 { now + p.tasks[k].every } else { 0 }
+        let _ = signal_to(mut p, p.tasks[k].pid, 0, 14, true)
+    }
 }
 
 /// Reads a NULL-ended array of string pointers, as execve gets for arguments and environment.

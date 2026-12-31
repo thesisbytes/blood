@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/epoll.h>
 #include <sys/utsname.h>
 #include <sys/syscall.h>
@@ -164,6 +165,32 @@ int main(int argc, char **argv) {
     waitpid(c, &st, 0); write(p[1], "x", 1);
     check("epoll still watches after a child closed its copy", epoll_wait(ep, &out, 1, 1000) == 1 && out.data.u32 == 77);
     close(ep); close(p[0]); close(p[1]);
+
+    // A futex in shared memory wakes a waiter in another process.
+    int *word = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); *word = 0; c = fork();
+    if (c == 0) { struct timespec t = {5, 0}; while (*word == 0) if (syscall(SYS_futex, word, 0 /* wait */, 0, &t, 0, 0) == -1 && errno == ETIMEDOUT) _exit(1); _exit(0); }
+    usleep(100000); *word = 1; syscall(SYS_futex, word, 1 /* wake */, 1, 0, 0, 0);
+    check("a futex in shared memory wakes another process", waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    // waitid can look at a finished child without collecting it.
+    c = fork(); if (c == 0) _exit(9);
+    siginfo_t si = {0}; int look = waitid(P_PID, c, &si, WEXITED | WNOWAIT);
+    check("waitid looks without collecting", look == 0 && si.si_pid == c && si.si_code == CLD_EXITED && si.si_status == 9 && waitpid(c, &st, 0) == c && WEXITSTATUS(st) == 9);
+
+    // alarm and a repeating timer.
+    sa.sa_handler = on_chld; sigaction(SIGALRM, &sa, 0); chld = 0; alarm(1);
+    int early = alarm(1); pause();
+    struct itimerval tick = {{0, 20000}, {0, 20000}}, off = {{0, 0}, {0, 0}}; setitimer(ITIMER_REAL, &tick, 0);
+    while (chld < 4) pause();
+    setitimer(ITIMER_REAL, &off, 0);
+    check("alarm and a repeating timer", early == 1 && chld >= 4);
+
+    // Sessions and groups have rules.
+    c = fork();
+    if (c == 0) { int first = setsid() == getpid(), again = setsid() == -1 && errno == EPERM; _exit(first && again ? 0 : 1); }
+    waitpid(c, &st, 0); int rules = WEXITSTATUS(st) == 0;
+    c = fork(); if (c == 0) _exit(setpgid(0, 54321) == -1 && errno == EPERM ? 0 : 1);
+    waitpid(c, &st, 0); check("session and group rules", rules && WEXITSTATUS(st) == 0);
 
     // Many short-lived children, to catch leaks: 300 by vfork and exec.
     int okc = 0;

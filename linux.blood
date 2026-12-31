@@ -1055,12 +1055,31 @@ fn nap(mut p: Proc, at: u64, absolute: bool, wall: bool) -> u64 needs { Hw, std.
     park(mut p, 2, 0, until)
 }
 
+/// What a futex at `addr` is known by. In memory shared between processes it is the physical page (top bit
+/// set), so a wake in one process finds a waiter in another; anywhere else it is the address itself.
+fn futex_key(mut p: Proc, addr: u64) -> u64 needs { Hw, std.Unsafe } {
+    for v in p.vmas {
+        if !v.shared || addr < v.start || addr >= v.end { continue }
+        if !ready(mut p, addr, 1, false) { return addr }
+        let at = slot(page_down(addr), false)
+        if at == 0 || peek64(at) & 1 == 0 { return addr }
+        return 0x8000000000000000 | (peek64(at) & FRAME) | (addr & 4095)
+    }
+    addr
+}
+
+/// Whether thread `i` waits on the futex `key`: the same key, and for a private one the same memory.
+fn waits_on(p: Proc, i: u64, key: u64) -> bool {
+    p.threads[i].state == 1 && p.threads[i].addr == key && (key >> 63 == 1 || p.tasks[p.threads[i].task].space == p.space)
+}
+
 /// Wakes up to `count` threads waiting on the futex at `addr`.
-fn wake(mut p: Proc, addr: u64, count: u64) -> u64 needs { std.Unsafe } {
+fn wake(mut p: Proc, addr: u64, count: u64) -> u64 needs { Hw, std.Unsafe } {
     let woke = 0u64
+    let key = futex_key(mut p, addr)
     for i in 0..p.threads.len() {
         if woke == count { break }
-        if p.threads[i].state == 1 && p.threads[i].addr == addr && p.tasks[p.threads[i].task].space == p.space {
+        if waits_on(p, i, key) {
             p.threads[i].state = 0
             poke64(p.threads[i].ctx, 0)
             woke += 1
@@ -1081,7 +1100,8 @@ fn futex(mut p: Proc, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 nee
             let base = if b & 256 != 0 { p.boot_time * 1000 } else { 0 }
             until = if op == 0 { Hw.info(12) + ms } else if ms > base { ms - base } else { 0 }
         }
-        return park(mut p, 1, a, until)
+        let key = futex_key(mut p, a)
+        return park(mut p, 1, key, until)
     }
     if op == 1 || op == 10 { return wake(mut p, a, c) }
     if op == 3 || op == 4 {
@@ -1091,9 +1111,11 @@ fn futex(mut p: Proc, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 nee
         }
         let woke = wake(mut p, a, c)
         let moved = 0u64
+        let from = futex_key(mut p, a)
+        let to = futex_key(mut p, e)
         for i in 0..p.threads.len() {
-            if moved < d && p.threads[i].state == 1 && p.threads[i].addr == a && p.tasks[p.threads[i].task].space == p.space {
-                p.threads[i].addr = e
+            if moved < d && waits_on(p, i, from) {
+                p.threads[i].addr = to
                 moved += 1
             }
         }
@@ -1628,7 +1650,13 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             let who = if a == 0 { p.tasks[p.task].pid } else { a }
             for k in 0..p.tasks.len() {
                 if p.tasks[k].used && p.tasks[k].pid == who {
-                    p.tasks[k].pgid = if b == 0 { who } else { b }
+                    // Only the caller or its child, and only into its own new group or one that exists in its session.
+                    if k != p.task && p.tasks[k].ppid != p.tasks[p.task].pid { return fault_code(ESRCH) }
+                    let group = if b == 0 { who } else { b & 0xFFFFFFFF }
+                    let found = group == who
+                    for t in p.tasks { if t.used && !t.zombie && t.pgid == group && t.sid == p.tasks[k].sid { found = true } }
+                    if !found || p.tasks[k].sid == who { return fault_code(EPERM) }
+                    p.tasks[k].pgid = group
                     return 0
                 }
             }
@@ -1636,6 +1664,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         112 => {
             let me = p.task
+            // A process that already leads a group may not start a session.
+            for t in p.tasks { if t.used && t.pgid == p.tasks[me].pid { return fault_code(EPERM) } }
             p.tasks[me].sid = p.tasks[me].pid
             p.tasks[me].pgid = p.tasks[me].pid
             p.tasks[me].pid
@@ -1643,7 +1673,44 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         57 => fork(mut p, 0, 0, 0, 0, 0, false, false),
         58 => fork(mut p, 0, 0, 0, 0, 0, true, true),
         59 => execve(mut p, mut con, a, b, c),
-        61 => wait4(mut p, if a & 0xFFFFFFFF == 0xFFFFFFFF { NONE } else if a & 0x80000000 != 0 { a | 0xFFFFFFFF00000000 } else { a & 0xFFFFFFFF }, b, c),
+        61 => {
+            // The resource report is all zeros: nothing is measured.
+            if d != 0 && !zero(mut p, d, 144) { return fault_code(EFAULT) }
+            wait4(mut p, if a & 0xFFFFFFFF == 0xFFFFFFFF { NONE } else if a & 0x80000000 != 0 { a | 0xFFFFFFFF00000000 } else { a & 0xFFFFFFFF }, b, c)
+        },
+        247 => {
+            if e != 0 && !zero(mut p, e, 144) { return fault_code(EFAULT) }
+            waitid(mut p, a & 0xFFFFFFFF, b & 0xFFFFFFFF, c, d)
+        },
+        37 => {
+            // alarm: SIGALRM after this many seconds; 0 cancels. Answers with the seconds the old one had left.
+            let now = Hw.info(12)
+            let due = p.tasks[p.task].alarm
+            let left = if due == 0 { 0 } else if due > now { (due - now + 999) / 1000 } else { 1 }
+            let secs = a & 0xFFFFFFFF
+            p.tasks[p.task].alarm = if secs == 0 { 0 } else { now + secs * 1000 }
+            p.tasks[p.task].every = 0
+            left
+        },
+        36 => {
+            if a != 0 { return fault_code(EINVAL) }
+            if timer_left(mut p, b) { 0 } else { fault_code(EFAULT) }
+        },
+        38 => {
+            // setitimer, for the real-time timer only: SIGALRM after a while, and perhaps again and again.
+            if a != 0 { return fault_code(EINVAL) }
+            if b != 0 && !ready(mut p, b, 32, false) { return fault_code(EFAULT) }
+            if c != 0 && !timer_left(mut p, c) { return fault_code(EFAULT) }
+            if b == 0 { return 0 }
+            if peek64(b + 8) > 999999 || peek64(b + 24) > 999999 || peek64(b) > 4000000000 || peek64(b + 16) > 4000000000 { return fault_code(EINVAL) }
+            let every = peek64(b) * 1000 + (peek64(b + 8) + 999) / 1000
+            let first = peek64(b + 16) * 1000 + (peek64(b + 24) + 999) / 1000
+            p.tasks[p.task].alarm = if first == 0 { 0 } else { Hw.info(12) + first }
+            p.tasks[p.task].every = if first == 0 { 0 } else { every }
+            0
+        },
+        // sendfile: refused the way Linux refuses a file it can't send from, so programs fall back to read and write.
+        40 => fault_code(EINVAL),
         97 => {
             let cur = match a { 3 => STACK_SIZE, 7 => 20000, _ => NONE }
             if store(mut p, b, cur) && store(mut p, b + 8, if a == 7 { 20000 } else { NONE }) { 0 } else { fault_code(EFAULT) }
@@ -1876,12 +1943,37 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: 
     p.boot_time = p.disk.boot
     // The first process and its address space, which is the one the CPU's tables start out as.
     p.spaces.push(Space { used: true, refs: 1, table: Hw.pages(1), vmas: [], brk_base: 0, brk: 0, top: 0x500000000000 })
-    p.tasks.push(Task { used: true, pid: 100, ppid: 1, pgid: 100, sid: 100, space: 0, fds: [], exe: "", cwd: "", acts: [], zombie: false, status: 0, waker: NONE })
+    p.tasks.push(Task { used: true, pid: 100, ppid: 1, pgid: 100, sid: 100, space: 0, fds: [], exe: "", cwd: "", acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0 })
     for _ in 0..3 { let _ = new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: 2, text: "", cell: NONE, cloexec: false }) }
     let path = if args[0].contains("/") { args[0].clone() } else { "/bin/${args[0]}" }
     let env: Vec<str> = ["HOME=/root", "PATH=/bin", "TERM=xterm-256color", "LANG=C.UTF-8", "TZ=UTC", "USER=root"]
     for e in extra { env.push(e.clone()) }
-    let bad = exec(mut p, path, args, env)
+    // A script names the program that runs it on its first line; that program gets the script as its argument.
+    let argv: Vec<str> = []
+    for a in args { argv.push(a.clone()) }
+    for _ in 0..4 {
+        let .Some(node) = p.disk.index.lookup(resolve(p, path, true)) else { break }
+        let data = p.disk.nodes[node].data
+        let size = p.disk.nodes[node].size
+        if size < 2 || peek8(data) != '#' || peek8(data + 1) != '!' { break }
+        let raw: Vec<u8> = []
+        for i in 2..least(size, 256) {
+            let b = peek8(data + i)
+            if b == '\n' { break }
+            raw.push(b.to_u8())
+        }
+        let line = raw.into_str_lossy()
+        let words = line.trim()
+        let cut = words.find(" ") ?? words.len()
+        let next: Vec<str> = [words[0..cut].clone()]
+        if cut < words.len() { next.push(words[cut..words.len()].trim()) }
+        next.push(resolve(p, path, true))
+        for i in 1..argv.len() { next.push(argv[i].clone()) }
+        if next[0].is_empty() { break }
+        path = next[0].clone()
+        argv = next
+    }
+    let bad = exec(mut p, path, argv, env)
     if !bad.is_empty() {
         print(mut con, "$bad\n")
         p.alive = false
@@ -1896,6 +1988,7 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: 
         net_poll(mut p.net)
         // Round robin: the next thread that can run, or whose wait just ended.
         let now = Hw.info(12)
+        ring_alarms(mut p, now)
         let count = p.threads.len()
         let i = NONE
         for k in 0..count {
