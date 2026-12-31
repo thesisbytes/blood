@@ -4,7 +4,7 @@ namespace bloodos
 const EPIPE: u64 = 32
 const EAFNOSUPPORT: u64 = 97
 const PIPE_ROOM: u64 = 65536
-const MAX_OBJS: u64 = 1024
+const MAX_OBJS: u64 = 512
 const EDGE: u64 = 0x80000000
 const ONESHOT: u64 = 0x40000000
 
@@ -70,6 +70,8 @@ fn dup_fd(mut p: Proc, fd: u64, from: u64) -> u64 {
     let kind = copy.kind
     let o = copy.node
     let made = new_fd(mut p, from, move copy)
+    let net = match kind { .Net => true, _ => false }
+    if made >> 63 == 0 && net { p.net.socks[o].refs += 1 }
     if made >> 63 == 0 && has_obj(kind) {
         let write_end = match kind { .PipeW => true, _ => false }
         if write_end { p.objs[o].writers += 1 } else { p.objs[o].readers += 1 }
@@ -88,6 +90,7 @@ fn close_fd(mut p: Proc, fd: u64) needs { Hw, std.Unsafe } {
         for w in p.objs[i].watch { if w.fd != fd { keep.push(w) } }
         if keep.len() != p.objs[i].watch.len() { p.objs[i].watch = keep }
     }
+    match kind { .Net => sock_close(mut p.net, o), _ => {} }
     if has_obj(kind) {
         p.objs[o].gen += 1
         match kind {
@@ -147,6 +150,7 @@ fn events_of(mut p: Proc, fd: u64) -> u64 needs { Hw } {
             let bits = if waiting(p, o) > 0 || hung || p.objs[o].closed { 1 } else { 0 }
             if hung { bits | 0x2010 } else if waiting(p, peer) < PIPE_ROOM { bits | 4 } else { bits }
         },
+        .Net => sock_events(p.net, o),
         .Epoll | .Notify => 0,
         _ => 5,
     }
@@ -156,6 +160,7 @@ fn gen_of(p: Proc, fd: u64) -> u64 {
     match p.fds[fd].kind {
         .Console => p.tty_gen,
         .Event | .Timer | .PipeR | .PipeW | .Sock => p.objs[p.fds[fd].node].gen,
+        .Net => p.net.socks[p.fds[fd].node].gen,
         _ => 0,
     }
 }
@@ -340,4 +345,101 @@ fn timer_set(mut p: Proc, fd: u64, how: u64, new: u64, old: u64) -> u64 needs { 
     p.objs[o].until = if first == 0 { NONE } else if how & 1 == 0 { Hw.info(12) + first } else if first > base { first - base } else { 0 }
     p.objs[o].gen += 1
     0
+}
+
+// ---- Network sockets ----
+
+/// Reads a `sockaddr_in`. False if it is not an IPv4 address.
+fn load_addr(mut p: Proc, at: u64, len: u64, mut ip: u64, mut port: u64) -> bool needs { Hw, std.Unsafe } {
+    if len < 16 || !ready(mut p, at, 16, false) || peek16(at) != 2 { return false }
+    port = peek8(at + 2) * 256 + peek8(at + 3)
+    ip = peek8(at + 4) * 0x1000000 + peek8(at + 5) * 0x10000 + peek8(at + 6) * 256 + peek8(at + 7)
+    true
+}
+
+/// Writes a `sockaddr_in` where the program asked for one.
+fn store_addr(mut p: Proc, at: u64, len_at: u64, ip: u64, port: u64) -> bool needs { Hw, std.Unsafe } {
+    if at == 0 || len_at == 0 { return true }
+    if !ready(mut p, len_at, 4, true) { return false }
+    let room = least(peek32(len_at), 16)
+    if !zero(mut p, at, room) { return false }
+    let bytes: Vec<u8> = [2, 0]
+    push16(mut bytes, port)
+    push32(mut bytes, ip)
+    for i in 0..least(room, 8) { poke8(at + i, bytes[i]) }
+    poke32(len_at, 16)
+    true
+}
+
+fn net_fd(p: Proc, fd: u64) -> u64 {
+    if !fd_ok(p, fd) { return fault_code(EBADF) }
+    match p.fds[fd].kind { .Net => p.fds[fd].node, _ => fault_code(88) }
+}
+
+/// `flags`: the MSG_ bits of this one call. 0x40 means do not wait.
+fn net_write(mut p: Proc, fd: u64, at: u64, len: u64, flags: u64, to: u64, to_len: u64) -> u64 needs { Hw, std.Unsafe } {
+    let i = net_fd(p, fd)
+    if i >> 63 == 1 { return i }
+    let ip = 0u64
+    let port = 0u64
+    if to != 0 && !p.net.socks[i].tcp && !load_addr(mut p, to, to_len, mut ip, mut port) { return fault_code(EAFNOSUPPORT) }
+    let some = least(len, 1048576)
+    if !ready(mut p, at, some, false) { return fault_code(EFAULT) }
+    let wait = p.fds[fd].flags & 0x800 == 0 && flags & 0x40 == 0
+    sock_send(mut p.net, i, at, some, ip, port, wait)
+}
+
+fn net_read(mut p: Proc, fd: u64, at: u64, len: u64, flags: u64, from: u64, from_len: u64) -> u64 needs { Hw, std.Unsafe } {
+    let i = net_fd(p, fd)
+    if i >> 63 == 1 { return i }
+    let some = least(len, 1048576)
+    if !ready(mut p, at, some, true) { return fault_code(EFAULT) }
+    let wait = p.fds[fd].flags & 0x800 == 0 && flags & 0x40 == 0
+    let ip = 0u64
+    let port = 0u64
+    let got = sock_recv(mut p.net, i, at, some, wait, mut ip, mut port)
+    if got >> 63 == 0 && !store_addr(mut p, from, from_len, ip, port) { return fault_code(EFAULT) }
+    got
+}
+
+fn net_socket(mut p: Proc, family: u64, kind: u64) -> u64 needs { Hw } {
+    let what = kind & 15
+    if family != 2 || (what != 1 && what != 2) { return fault_code(EAFNOSUPPORT) }
+    let i = sock_new(mut p.net, what == 1)
+    if i == NONE { return fault_code(if p.net.on { 24 } else { EAFNOSUPPORT }) }
+    let fd = new_fd(mut p, 0, Fd { kind: .Net, node: i, pos: 0, flags: 2 | (kind & 0x800), text: "" })
+    if fd >> 63 == 1 { p.net.socks[i] = empty_sock() }
+    fd
+}
+
+fn net_connect(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    let i = net_fd(p, fd)
+    if i >> 63 == 1 { return i }
+    let ip = 0u64
+    let port = 0u64
+    if !load_addr(mut p, at, len, mut ip, mut port) { return fault_code(EAFNOSUPPORT) }
+    // A waiting connect is asked again until the connection is up or has failed.
+    let wait = p.fds[fd].flags & 0x800 == 0
+    sock_connect(mut p.net, i, ip, port, wait)
+}
+
+fn net_bind(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    let i = net_fd(p, fd)
+    if i >> 63 == 1 { return i }
+    let ip = 0u64
+    let port = 0u64
+    if !load_addr(mut p, at, len, mut ip, mut port) { return fault_code(EAFNOSUPPORT) }
+    if port != 0 && port_taken(p.net, port, p.net.socks[i].tcp) { return fault_code(98) }
+    if port == 0 { sock_port(mut p.net, i) } else { p.net.socks[i].lport = port }
+    0
+}
+
+/// getsockname and getpeername.
+fn net_name(mut p: Proc, fd: u64, at: u64, len_at: u64, peer: bool) -> u64 needs { Hw, std.Unsafe } {
+    let i = net_fd(p, fd)
+    if i >> 63 == 1 { return i }
+    if peer && p.net.socks[i].rport == 0 { return fault_code(ENOTCONN) }
+    let ip = if peer { p.net.socks[i].rip } else { p.net.ip }
+    let port = if peer { p.net.socks[i].rport } else { p.net.socks[i].lport }
+    if store_addr(mut p, at, len_at, ip, port) { 0 } else { fault_code(EFAULT) }
 }

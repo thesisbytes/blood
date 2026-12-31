@@ -5,6 +5,10 @@ namespace bloodos
 extern service Hw {
     fn outb(port: u16, value: u8) = "hw_outb"
     fn inb(port: u16) -> u8 = "hw_inb"
+    fn outw(port: u16, value: u16) = "hw_outw"
+    fn outl(port: u16, value: u32) = "hw_outl"
+    fn inw(port: u16) -> u16 = "hw_inw"
+    fn inl(port: u16) -> u32 = "hw_inl"
     fn idle() = "hw_idle"
     fn halt() = "hw_halt"
     fn reboot() = "hw_reboot"
@@ -269,7 +273,7 @@ fn pause_ms(ms: u64) needs { Hw } {
 
 // ---- Shell ----
 
-struct Shell { disk: Disk, history: Vec<str> }
+struct Shell { disk: Disk, net: Net, env: Vec<str>, history: Vec<str> }
 
 /// Where the shell's own file commands look: your home folder, unless the name is a full path.
 fn home_path(name: str) -> str { if name.starts_with("/") { name.clone() } else { "/root/$name" } }
@@ -279,7 +283,7 @@ fn help(mut con: Con) needs { Hw, std.Unsafe } {
         ("about", "what is this thing"), ("ls", "list files in your home folder (kept in memory)"),
         ("write F TEXT", "save TEXT to file F"), ("cat F", "show file F"), ("rm F", "delete file F"),
         ("programs", "list Linux programs you can run"), ("trace PROGRAM", "run one, showing its system calls"), ("errors PROGRAM", "run one, showing only the calls that failed"),
-        ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("cpu", "processor"),
+        ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("net", "network card and address"), ("cpu", "processor"),
         ("primes N", "count primes below N"), ("drip", "blood runs down the screen"),
         ("selftest", "check Blood's runtime on bare metal"), ("trap", "crash on purpose, and recover"),
         ("clear", "wipe the screen"), ("reboot", "restart the machine"), ("halt", "stop the machine"),
@@ -375,10 +379,18 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
     let at = line.find(" ") ?? line.len()
     let cmd = line[0..at].clone()
     let rest = if at < line.len() { line[at + 1..line.len()].trim() } else { "" }
+    if cmd.contains("=") && !cmd.starts_with("=") {
+        // NAME=value in front of a command sets that variable for the program, as in a Unix shell.
+        if rest.is_empty() { return print(mut con, "usage: NAME=value PROGRAM\n") }
+        sh.env.push(cmd.clone())
+        run(mut con, mut keys, mut sh, rest)
+        let _ = sh.env.pop() ?? ""
+        return
+    }
     if !cmd.contains("/") && sh.disk.index.contains("/bin/$cmd") {
         let words = split_words(line)
         if Hw.info(20) == 0 { return print(mut con, "this CPU is too old to run Linux programs\n") }
-        let _ = run_linux(mut con, mut keys, mut sh.disk, words, 0)
+        let _ = run_linux(mut con, mut keys, mut sh.disk, mut sh.net, sh.env, words, 0, [])
         if con.x != 0 { print(mut con, "\n") }
         return
     }
@@ -433,6 +445,13 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
                 disk_reap(mut sh.disk, n)
             }
         },
+        "net" => {
+            if sh.net.on {
+                print(mut con, "net: virtio card, address ${ip_text(sh.net.ip)}, gateway ${ip_text(sh.net.gw)}, DNS ${ip_text(sh.net.dns)}, ${sh.net.sent} packets sent, ${sh.net.got} received\n")
+            } else {
+                print(mut con, "net: no network card found (BloodOS knows virtio-net only)\n")
+            }
+        },
         "df" => print(mut con, "disk: ${sh.disk.used / 1024} KiB used of ${sh.disk.limit / 1048576} MiB, ${sh.disk.made} files made\n"),
         "mem" => print(mut con, "heap: ${Hw.info(7) / 1024} KiB used of ${Hw.info(6) / 1048576} MiB\n"),
         "cpu" => {
@@ -475,8 +494,14 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         _ => {
             // Anything else is a Linux program from the disk image. `trace` in front shows its system calls.
             let words = split_words(line)
+            // `trace:1,2,3 PROGRAM` shows only those system call numbers.
+            let only: Vec<u64> = []
+            if cmd.starts_with("trace:") && words.len() > 1 {
+                let list = cmd[6..cmd.len()].clone()
+                for part in list.split(",") { only.push(std.num.parse_u64(part) catch { _ => NONE }) }
+            }
             let trace: u64 = if words.len() < 2 { 0 } else if cmd == "trace" { 1 } else if cmd == "errors" { 2 } else { 0 }
-            if trace != 0 { words = words.slice(1, words.len()) }
+            if trace != 0 || !only.is_empty() { words = words.slice(1, words.len()) }
             let name = words[0].clone()
             let path = if name.contains("/") { name.clone() } else { "/bin/$name" }
             if !sh.disk.index.contains(path) {
@@ -484,7 +509,7 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             } else if Hw.info(20) == 0 {
                 print(mut con, "this CPU is too old to run Linux programs\n")
             } else {
-                let _ = run_linux(mut con, mut keys, mut sh.disk, words, trace)
+                let _ = run_linux(mut con, mut keys, mut sh.disk, mut sh.net, sh.env, words, trace, only)
                 if con.x != 0 { print(mut con, "\n") }
             }
         },
@@ -499,9 +524,10 @@ pub fn kmain() {
     provide { std.Unsafe, Hw } {
         let con = open_console()
         reset_programs()
+        let card = net_find()
         Hw.reset_files()
         let keys = Keys { shift: false, caps: false, ctrl: false, extended: false, escape: 0 }
-        let sh = Shell { disk: new_disk(), history: [] }
+        let sh = Shell { disk: new_disk(), net: net_start(card), env: [], history: [] }
         clear(mut con)
         if Hw.info(8) == 0 {
             banner(mut con)

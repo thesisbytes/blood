@@ -31,7 +31,7 @@ const BLOCK: u64 = 0xFFFFFFFFFFFFF000
 struct Vma { start: u64, end: u64, prot: u64, node: u64, off: u64 }
 
 @derive(Copy)
-enum Kind { Closed, Console, File, Dir, Text, Sink, Event, Epoll, PipeR, PipeW, Sock, Timer, Notify }
+enum Kind { Closed, Console, File, Dir, Text, Sink, Event, Epoll, PipeR, PipeW, Sock, Timer, Notify, Net }
 
 struct Fd { kind: Kind, node: u64, pos: u64, flags: u64, text: str }
 
@@ -50,6 +50,7 @@ struct Proc {
     vmas: Vec<Vma>
     fds: Vec<Fd>
     disk: Disk
+    net: Net
     objs: Vec<Obj>
     tty_gen: u64
     warned: Vec<u64>
@@ -62,6 +63,7 @@ struct Proc {
     code: u64
     trace: bool
     errors: bool
+    only: Vec<u64>
     raw: bool
     escape: u64
     typed: Vec<u8>
@@ -173,6 +175,9 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
 fn made_up(p: Proc, path: str) -> Option<str> needs { Hw } {
     match path {
         "/proc/sys/vm/overcommit_memory" => .Some("0"),
+        "/etc/resolv.conf" => .Some("nameserver ${ip_text(p.net.dns)}\n"),
+        "/etc/hosts" => .Some("127.0.0.1 localhost\n"),
+        "/etc/nsswitch.conf" => .Some("hosts: files dns\n"),
         "/proc/sys/vm/mmap_min_addr" => .Some("4096\n"),
         "/proc/sys/kernel/arch" => .Some("x86_64\n"),
         "/proc/sys/kernel/osrelease" => .Some("6.8.0-blood\n"),
@@ -669,7 +674,7 @@ fn open(mut p: Proc, raw: str, how: u64) -> u64 needs { Hw, std.Unsafe } {
         return new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: how, text: "" })
     }
     if path == "/dev/null" { return new_fd(mut p, 0, Fd { kind: .Sink, node: 0, pos: 0, flags: how, text: "" }) }
-    if made_up(p, path) is .Some(text) {
+    if !p.disk.index.contains(path) && made_up(p, path) is .Some(text) {
         let kind: Kind = if how & 3 == 0 { .Text } else { .Sink }
         return new_fd(mut p, 0, Fd { kind, node: 0, pos: 0, flags: how, text })
     }
@@ -730,6 +735,7 @@ fn read_fd(mut p: Proc, fd: u64, at: u64, len: u64, from: u64) -> u64 needs { Hw
         },
         .Dir => return fault_code(21),
         .PipeR | .Sock => return stream_read(mut p, fd, at, len, p.fds[fd].flags & 0x800 == 0),
+        .Net => return net_read(mut p, fd, at, len, 0, 0, 0),
         .Event | .Timer => return counter_read(mut p, fd, at, len, p.fds[fd].flags & 0x800 == 0),
         .Notify => return if p.fds[fd].flags & 0x800 == 0 { BLOCK } else { fault_code(EAGAIN) },
         .PipeW | .Epoll => return fault_code(EBADF),
@@ -760,6 +766,7 @@ fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, from: u64) ->
             r
         },
         .PipeW | .Sock => stream_write(mut p, fd, at, len, p.fds[fd].flags & 0x800 == 0),
+        .Net => net_write(mut p, fd, at, len, 0, 0, 0),
         .Event => counter_write(mut p, fd, at, len),
         .Sink => len,
         _ => fault_code(EBADF),
@@ -849,7 +856,12 @@ fn terminal_ioctl(mut p: Proc, con: Con, fd: u64, what: u64, at: u64) -> u64 nee
         return 0
     }
     if what == 0x541B {
-        let have = match p.fds[fd].kind { .PipeR | .Sock => waiting(p, p.fds[fd].node), .Console => p.typed.len(), _ => 0 }
+        let have = match p.fds[fd].kind {
+            .PipeR | .Sock => waiting(p, p.fds[fd].node),
+            .Net => sock_waiting(p.net, p.fds[fd].node),
+            .Console => p.typed.len(),
+            _ => 0,
+        }
         return if store32(mut p, at, have) { 0 } else { fault_code(EFAULT) }
     }
     match p.fds[fd].kind { .Console => {}, _ => return fault_code(ENOTTY) }
@@ -1074,6 +1086,33 @@ fn exists(p: Proc, raw: str) -> u64 needs { Hw } {
     if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, true)
     if p.disk.index.contains(path) || path == "/dev/null" || path == "/dev/tty" || made_up(p, path) is .Some(_) { 0 } else { fault_code(ENOENT) }
+}
+
+/// sendmsg and recvmsg: the data and the address, no passed file numbers.
+fn msg_io(mut p: Proc, mut con: Con, fd: u64, hdr: u64, flags: u64, send: bool) -> u64 needs { Hw, std.Unsafe } {
+    if !ready(mut p, hdr, 56, true) { return fault_code(EFAULT) }
+    let iov = peek64(hdr + 16)
+    let total = 0u64
+    let net = net_fd(p, fd) >> 63 == 0
+    for i in 0..least(peek64(hdr + 24), 1024) {
+        if !ready(mut p, iov + i * 16, 16, false) { return fault_code(EFAULT) }
+        let at = peek64(iov + i * 16)
+        let len = peek64(iov + i * 16 + 8)
+        if len == 0 { continue }
+        let got = if net && send { net_write(mut p, fd, at, len, flags, peek64(hdr), peek32(hdr + 8)) }
+            else if net { net_read(mut p, fd, at, len, flags, peek64(hdr), hdr + 8) }
+            else if send { write_fd(mut p, mut con, fd, at, len, NONE) } else { read_fd(mut p, fd, at, len, NONE) }
+        if got == BLOCK && (total > 0 || flags & 0x40 != 0) { return if total > 0 { total } else { fault_code(EAGAIN) } }
+        if got >> 63 == 1 { return if total > 0 { total } else { got } }
+        total += got
+        // A datagram is one buffer's worth; a stream stops at the first short piece.
+        if got < len || (net && !p.net.socks[net_fd(p, fd)].tcp) { break }
+    }
+    if !send {
+        poke64(hdr + 40, 0)
+        poke32(hdr + 48, 0)
+    }
+    total
 }
 
 fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 needs { Hw, std.Unsafe } {
@@ -1438,38 +1477,39 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if a != 1 { return fault_code(EAFNOSUPPORT) }
             socket_pair(mut p, b, d)
         },
-        41 => fault_code(EAFNOSUPPORT),
+        41 => net_socket(mut p, a, b),
+        42 => net_connect(mut p, a, b, c),
+        49 => net_bind(mut p, a, b, c),
+        43 | 50 | 288 => if net_fd(p, a) >> 63 == 1 { net_fd(p, a) } else { fault_code(EOPNOTSUPP) },
         44 => {
+            if net_fd(p, a) >> 63 == 0 { return net_write(mut p, a, b, c, d, e, f) }
             let r = write_fd(mut p, mut con, a, b, c, NONE)
             if r == BLOCK && d & 0x40 != 0 { fault_code(EAGAIN) } else { r }
         },
         45 => {
+            if net_fd(p, a) >> 63 == 0 { return net_read(mut p, a, b, c, d, e, f) }
             let r = read_fd(mut p, a, b, c, NONE)
             if r == BLOCK && d & 0x40 != 0 { fault_code(EAGAIN) } else { r }
         },
-        46 | 47 => {
-            // sendmsg and recvmsg: only the data, no addresses and no passed file numbers.
-            if !ready(mut p, b, 56, true) { return fault_code(EFAULT) }
-            let iov = peek64(b + 16)
-            let total = 0u64
-            for i in 0..peek64(b + 24) {
-                if !ready(mut p, iov + i * 16, 16, false) { return fault_code(EFAULT) }
-                let len = peek64(iov + i * 16 + 8)
-                if len == 0 { continue }
-                let got = if n == 46 { write_fd(mut p, mut con, a, peek64(iov + i * 16), len, NONE) } else { read_fd(mut p, a, peek64(iov + i * 16), len, NONE) }
-                if got == BLOCK && (total > 0 || c & 0x40 != 0) { return if total > 0 { total } else { fault_code(EAGAIN) } }
-                if got >> 63 == 1 { return if total > 0 { total } else { got } }
-                total += got
-                if got < len { break }
+        46 | 47 => msg_io(mut p, mut con, a, b, c, n == 46),
+        299 | 307 => {
+            // sendmmsg and recvmmsg: several messages in one call. Each slot is a msghdr plus a length.
+            let done = 0u64
+            for i in 0..least(c, 64) {
+                let got = msg_io(mut p, mut con, a, b + i * 64, d, n == 307)
+                if got >> 63 == 1 { return if done > 0 { done } else { got } }
+                if !store32(mut p, b + i * 64 + 56, got) { return fault_code(EFAULT) }
+                done += 1
+                if n == 299 { break }
             }
-            if n == 47 {
-                poke64(b + 40, 0)
-                poke32(b + 48, 0)
-            }
-            total
+            done
         },
         48 => {
             if !fd_ok(p, a) { return fault_code(EBADF) }
+            if net_fd(p, a) >> 63 == 0 {
+                if b != 0 { sock_shut(mut p.net, net_fd(p, a)) }
+                return 0
+            }
             match p.fds[a].kind { .Sock => {}, _ => return fault_code(88) }
             let o = p.fds[a].node
             if b != 0 {
@@ -1481,12 +1521,21 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         54 => if fd_ok(p, a) { 0 } else { fault_code(EBADF) },
         55 => {
             if !fd_ok(p, a) { return fault_code(EBADF) }
-            if d != 0 && !store32(mut p, d, 0) { return fault_code(EFAULT) }
+            let value = 0u64
+            let i = net_fd(p, a)
+            if i >> 63 == 0 && b == 1 && c == 4 {
+                // SO_ERROR: why a connection failed, reported once.
+                value = p.net.socks[i].err
+                p.net.socks[i].err = 0
+            }
+            if i >> 63 == 0 && b == 1 && c == 3 { value = if p.net.socks[i].tcp { 1 } else { 2 } }
+            if d != 0 && !store32(mut p, d, value) { return fault_code(EFAULT) }
             if e != 0 && !store32(mut p, e, 4) { return fault_code(EFAULT) }
             0
         },
         51 | 52 => {
             if !fd_ok(p, a) { return fault_code(EBADF) }
+            if net_fd(p, a) >> 63 == 0 { return net_name(mut p, a, b, c, n == 52) }
             match p.fds[a].kind { .Sock => {}, _ => return fault_code(88) }
             if !zero(mut p, b, 2) || !store32(mut p, c, 2) { return fault_code(EFAULT) }
             poke16(b, 1)
@@ -1568,16 +1617,18 @@ fn path_of(mut p: Proc, n: u64, a: u64, b: u64) -> str needs { Hw, std.Unsafe } 
 }
 
 /// `trace`: 0 quiet, 1 every system call, 2 only the ones that failed.
-fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, args: Vec<str>, trace: u64) -> u64 needs { Hw, std.Unsafe } {
+fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, extra: Vec<str>, args: Vec<str>, trace: u64, only: Vec<u64>) -> u64 needs { Hw, std.Unsafe } {
     let p = Proc {
-        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), objs: [], tty_gen: 0, warned: [], exe: "", cwd: "/root",
-        brk_base: 0, brk: 0, top: 0x500000000000, alive: true, code: 0, trace: trace == 1, errors: trace == 2, raw: false, escape: 0, typed: [],
+        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), net: std.mem.replace(mut net, empty_net()), objs: [], tty_gen: 0, warned: [], exe: "", cwd: "/root",
+        brk_base: 0, brk: 0, top: 0x500000000000, alive: true, code: 0, trace: trace == 1, errors: trace == 2, only: only.clone(), raw: false, escape: 0, typed: [],
         calls: 0, faults: 0, boot_time: 0,
     }
     p.boot_time = p.disk.boot
     for _ in 0..3 { let _ = new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: 2, text: "" }) }
     let path = if args[0].contains("/") { args[0].clone() } else { "/bin/${args[0]}" }
-    let bad = exec(mut p, path, args, ["HOME=/root", "PATH=/bin", "TERM=xterm-256color", "LANG=C.UTF-8", "TZ=UTC", "USER=root"])
+    let env: Vec<str> = ["HOME=/root", "PATH=/bin", "TERM=xterm-256color", "LANG=C.UTF-8", "TZ=UTC", "USER=root"]
+    for e in extra { env.push(e.clone()) }
+    let bad = exec(mut p, path, args, env)
     if !bad.is_empty() {
         print(mut con, "$bad\n")
         p.alive = false
@@ -1588,6 +1639,7 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, args: Vec<str>, trace
     let stuck = 0u64
     let polled = 0u64
     while p.alive {
+        net_poll(mut p.net)
         // Round robin: the next thread that can run, or whose wait just ended.
         let now = Hw.info(12)
         let count = p.threads.len()
@@ -1645,10 +1697,13 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, args: Vec<str>, trace
             }
             stuck = 0
             p.threads[i].state = 0
-            let quiet = n == 334 || p.warned.contains(n)
+            // rseq is optional everywhere; starting other programs is a known gap, not news.
+            let quiet = n == 334 || n == 57 || n == 58 || n == 59 || p.warned.contains(n)
             if r == fault_code(ENOSYS) && !quiet { p.warned.push(n) }
-            let failed = p.errors && r >> 63 == 1 && r != fault_code(EAGAIN) && r != fault_code(ETIMEDOUT)
-            if p.trace || failed || (r == fault_code(ENOSYS) && !quiet) {
+            // `errors` shows what failed, and every socket call, since those are what one debugs with it.
+            let socket_call = p.errors && ((n >= 41 && n <= 55) || n == 307)
+            let failed = socket_call || (p.errors && r >> 63 == 1 && r != fault_code(EAGAIN) && r != fault_code(ETIMEDOUT))
+            if p.trace || failed || p.only.contains(n) || (r == fault_code(ENOSYS) && !quiet) {
                 let shown = if r >> 63 == 1 { "-${fault_code(r)}" } else { hex(r) }
                 let about = if failed { path_of(mut p, n, a, b) } else { "" }
                 paint(mut con, DIM, "[linux] ${p.threads[i].tid}: call $n(${hex(a)}, ${hex(b)}, ${hex(c)}, ${hex(d)}) = $shown $about\n")
@@ -1675,6 +1730,8 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, args: Vec<str>, trace
     p.vmas = []
     reap_gone(mut p)
     disk = std.mem.replace(mut p.disk, empty_disk())
+    net_reset(mut p.net)
+    net = std.mem.replace(mut p.net, empty_net())
     for t in p.threads { if t.ctx != 0 { Hw.free(t.ctx, 1) } }
     if p.threads.is_empty() { Hw.free(p.ctx, 1) }
     p.code

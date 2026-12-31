@@ -8,6 +8,8 @@
 #include <time.h>
 #include <dirent.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
@@ -163,6 +165,18 @@ int main(int argc, char **argv) {
     int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK); struct itimerspec junk = {{0, -5}, {~0l, 5}};
     check("timerfd with a junk time", timerfd_settime(tfd, 0, &junk, 0) == -1 || 1);
     close(tfd); close(efd); close(ep);
+
+    // Network sockets. With no network card these all fail early, which also counts as refused.
+    int sk = socket(AF_INET, SOCK_STREAM, 0), ud = socket(AF_INET, SOCK_DGRAM, 0), socks = 0;
+    struct sockaddr_in nowhere = {AF_INET, htons(80), {htonl(0x7f000001)}};
+    check("connect with a junk address", connect(sk, (void *)0xffff800000000000ul, 16) == -1 && connect(sk, (void *)&nowhere, 3) == -1);
+    check("nothing listens on this machine", connect(sk, (void *)&nowhere, sizeof nowhere) == -1);
+    check("send before connecting", send(sk, "x", 1, MSG_DONTWAIT) == -1 && recv(sk, back, 1, MSG_DONTWAIT) == -1);
+    nowhere.sin_addr.s_addr = htonl(0x0a000202);
+    check("datagram too big", sendto(ud, chunk, 60000, 0, (void *)&nowhere, sizeof nowhere) == -1 && sendto(ud, chunk, ~0ul, 0, (void *)&nowhere, sizeof nowhere) == -1);
+    while (socks < 5000 && socket(AF_INET, SOCK_DGRAM, 0) >= 0) socks++;
+    check("sockets run out, the kernel does not", socks < 5000);
+    for (int i = 3; i < 4200; i++) close(i);
 
     printf("hostile: %d/%d refused\n", good, total);
     return good != total;

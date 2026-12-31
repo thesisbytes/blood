@@ -52,19 +52,51 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-for prog in ("hello", "threads", "hostile", "files", "flood", "events"):
+for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch"):
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
             specs.append(f"/bin/{prog}=build/t/{prog}"); break
-if len(specs) == 6:
+if len(specs) == 7:
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
-                  ("hostile", b"hostile: 35/35 refused"), ("hostile jump", b"crashed: fault 14"), ("hello", b"hello from a Linux program!"),
+                  ("hostile", b"hostile: 40/40 refused"), ("hostile jump", b"crashed: fault 14"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
                   ("trap", b"clotted, and restarted"), ("df", b"disk: 0 KiB used of"), ("files make", b"files: made"), ("files check", b"files: persisted and removed"),
                   ("flood", b"yyyy", 1.5), ("sleep-forever", b"not a command"), ("selftest", b"SELFTEST PASS"), ("mem", b"heap: ")])
+    # Network: a web server on this machine, reached from BloodOS through QEMU's user network as 10.0.2.2.
+    import http.server, threading, functools
+    os.makedirs("build/www", exist_ok=True); big = os.urandom(3000000); want = 0
+    open("build/www/small.txt", "w").write("hello from the host\n"); open("build/www/big.bin", "wb").write(big)
+    for b in big: want = (want * 31 + b) & 0xFFFFFFFFFFFFFFFF
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a): pass
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory="build/www")); port = web.server_address[1]
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    steps = [("net", b"net: virtio card, address 10.0.2.15"), (f"fetch 10.0.2.2 {port} /small.txt", b"200 OK, body 20 bytes"),
+             (f"fetch 10.0.2.2 {port} /big.bin", f"body 3000000 bytes, sum {want:x}".encode()), ("fetch 10.0.2.2 9 /", b"connect failed, errno 111"),
+             ("fetch localhost 80", b"localhost is 127.0.0.1"), ("hostile", b"hostile: 40/40 refused"), (f"fetch 10.0.2.2 {port} /small.txt", b"200 OK, body 20 bytes")]
+    # Name lookups need something answering DNS on port 53 of this machine, which only root may open.
+    dns = None
+    try:
+        import socket as so, struct
+        dns = so.socket(so.AF_INET, so.SOCK_DGRAM); dns.bind(("127.0.0.1", 53))
+        def answer():
+            while True:
+                q, who = dns.recvfrom(2048); i = 12
+                while i < len(q) and q[i]: i += q[i] + 1
+                kind = q[i + 1:i + 3]; ask = q[12:i + 5]
+                if kind == b"\x00\x01": dns.sendto(q[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + ask + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + so.inet_aton("10.0.2.2"), who)
+                else: dns.sendto(q[:2] + b"\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00" + ask, who)
+        threading.Thread(target=answer, daemon=True).start()
+        open("build/t/resolv.conf", "w").write("nameserver 10.0.2.2\n"); specs.append("/etc/resolv.conf=build/t/resolv.conf")
+        steps.append((f"fetch made.up.name.test {port} /small.txt", b"made.up.name.test is 10.0.2.2"))
+    except OSError:
+        dns = None
+    subprocess.run(["./mkimage.py", "build/test-net.img", *specs], check=True, stdout=subprocess.DEVNULL)
+    good &= boot("NET", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-net.img", "-nic", "user,model=virtio-net-pci"], "512", steps)
+    if dns is None: print("   skipped: name lookup (needs root, to answer DNS on port 53)")
 else:
     print("LINUX\n   skipped: no C compiler")
 if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(1 << 16):

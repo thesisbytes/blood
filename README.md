@@ -1,14 +1,15 @@
 # BloodOS
 
 A small x86-64 kernel written in Blood. It boots from USB on BIOS and UEFI PCs, and it runs unmodified
-Linux programs, including the real Claude Code binary (`claude --version` and `claude --help` so far).
+Linux programs, including the real Claude Code binary, up to its sign-in screen. In QEMU it has a network.
 
 | File | What it is |
 | --- | --- |
 | `kernel.blood` | The OS: screen, keyboard, shell |
 | `linux.blood` | Runs Linux programs: loader, memory, threads, system calls |
 | `fs.blood` | Files, all in memory |
-| `events.blood` | Pipes, socket pairs, eventfd, timers, epoll |
+| `events.blood` | Pipes, socket pairs, eventfd, timers, epoll, and the socket calls |
+| `net.blood` | Network: virtio-net driver, ARP, IPv4, UDP, TCP |
 | `clot.c` | Tiny libc for Blood's runtime, plus hardware hooks |
 | `boot.S`, `linker.ld` | From the bootloader to 64-bit mode, and in and out of programs |
 | `build.sh` | Builds `build/bloodos.bin` and `build/bloodos.iso` |
@@ -34,14 +35,41 @@ call a program makes. Undo the tmux setup with `./remote/setup.sh --undo`.
 ## What Linux programs can do so far
 
 Works: static and dynamically linked programs, threads, the keyboard, files and folders (create, write,
-truncate, rename, delete, symbolic links), pipes, socket pairs, eventfd, timerfd, epoll and poll, clocks
-and sleeping, Ctrl-C. A program that crashes is
-stopped and the shell carries on.
+truncate, rename, delete, symbolic links), pipes, socket pairs, eventfd, timerfd, epoll and poll, outgoing
+TCP and UDP sockets, name lookups, clocks and sleeping, Ctrl-C. `NAME=value PROGRAM` sets a variable.
+A program that crashes is stopped and the shell carries on.
 
-Not yet: starting other programs (fork and exec), signals, and network sockets. `claude auth status`
-works. Interactive `claude` draws its welcome screen, then stops because it cannot reach the network.
-`sh` can only run its built-in commands. `errors PROGRAM` shows the system calls that failed.
-A missing system call prints as `[linux] ... call N(...) = -38`.
+Not yet: starting other programs (fork and exec), signals, listening sockets, IPv6. `sh` can only run its
+built-in commands. `errors PROGRAM` shows the system calls that failed, and every socket call.
+`trace:41,42 PROGRAM` shows only those call numbers. A missing system call prints once as
+`[linux] ... call N(...) = -38`.
+
+## Network
+
+In QEMU only, with a virtio network card: `-nic user,model=virtio-net-pci`. `remote/blood-vm` adds it,
+so BloodOS can reach the internet and your local network; nothing can connect in to it.
+`BLOODOS_NET=none ./remote/blood-vm` starts it with no network. `net` shows the card and its counters.
+
+- The address is fixed at QEMU's user-network defaults: 10.0.2.15, gateway 10.0.2.2, DNS 10.0.2.3.
+  There is no DHCP, so it will not work on another kind of network yet.
+- IPv4 only. Outgoing connections only. The card is polled once a millisecond.
+- TCP is simple: no congestion control, no window scaling, no selective acknowledgement. Fine through
+  QEMU, untested on a lossy link.
+- `fetch HOST PORT [PATH]` does a plain HTTP GET, to try it.
+
+## Signing in to Claude Code
+
+    ./mkdisk.sh && ./remote/blood-vm        # then, at the blood> prompt:
+    claude
+
+Pick a text style, pick a login method, open the link it shows in a browser on another device, and paste
+the code back. Use the terminal QEMU runs in (the tmux tab): BloodOS's own screen does not understand
+terminal escape codes yet, so full-screen programs are unreadable there.
+
+Checked so far, against a stand-in server: name lookup, TLS, Claude's requests, the welcome screen, the
+text-style and login-method screens taking keys, and the sign-in link with its "Paste code here" prompt.
+Not checked: Anthropic's real servers, and exchanging the pasted code.
+The login is saved in files, which are in memory: it is gone when BloodOS restarts.
 
 ## Files
 
@@ -86,6 +114,6 @@ If a new Blood needs a libc function that `clot.c` lacks, the link step names it
 
 ## Limits
 
-One CPU, no USB driver, no storage driver, no network. One Linux program at a time.
+One CPU, no USB driver, no storage driver, no driver for a real network card. One Linux program at a time.
 Keyboards must be PS/2 (most laptops' built-in ones) or emulated as PS/2 by the firmware.
 Tested in QEMU only, without hardware acceleration. The font is Terminus (SIL Open Font License).

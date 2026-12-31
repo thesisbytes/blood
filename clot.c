@@ -147,11 +147,11 @@ static void irq_init(void){
   struct { u16 l; u64 b; } __attribute__((packed)) r={sizeof idt-1,(u64)idt}; __asm__ volatile("lidt %0"::"m"(r));
   outb(0x20,0x11); outb(0xA0,0x11); outb(0x21,32); outb(0xA1,40); outb(0x21,4); outb(0xA1,2); outb(0x21,1); outb(0xA1,1);
   outb(0x21,0xFE); outb(0xA1,0xFF);                    // timer only; the keyboard is polled
-  outb(0x43,0x34); outb(0x40,11932&255); outb(0x40,11932>>8);   // PIT at 100 Hz
+  outb(0x43,0x34); outb(0x40,1193&255); outb(0x40,1193>>8);     // PIT at 1000 Hz
   __asm__ volatile("sti");
   // Measure the TSC against the PIT. Some new laptops gate the PIT off; then guess and never hlt.
   u64 t=ticks,g=rdtsc(); while(ticks==t&&rdtsc()-g<1000000000ull) __asm__ volatile("pause");
-  if(ticks!=t){ have_timer=1; t=ticks; g=rdtsc(); while(ticks-t<10) __asm__ volatile("pause"); tsc_hz=(rdtsc()-g)*10; }
+  if(ticks!=t){ have_timer=1; t=ticks; g=rdtsc(); while(ticks-t<100) __asm__ volatile("pause"); tsc_hz=(rdtsc()-g)*1193182/119300; }
   else { u32 r2[4]; cpuid(0,r2); if(r2[0]>=0x16){ cpuid(0x16,r2); if(r2[0]) tsc_hz=(u64)(r2[0]&0xFFFF)*1000000; } else tsc_hz=2000000000; }
   tsc0=rdtsc();
 }
@@ -160,6 +160,10 @@ static void irq_init(void){
 static u64 restarts; static char brand[49];
 void hw_outb(u16 p,u8 v){ outb(p,v); }
 u8 hw_inb(u16 p){ return inb(p); }
+void hw_outw(u16 p,u16 v){ __asm__ volatile("outw %0,%1"::"a"(v),"Nd"(p)); }
+void hw_outl(u16 p,u32 v){ __asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p)); }
+u16 hw_inw(u16 p){ u16 v; __asm__ volatile("inw %1,%0":"=a"(v):"Nd"(p)); return v; }
+u32 hw_inl(u16 p){ u32 v; __asm__ volatile("inl %1,%0":"=a"(v):"Nd"(p)); return v; }
 void hw_idle(void){ if(have_timer) __asm__ volatile("sti;hlt"); else __asm__ volatile("pause"); }
 void hw_halt(void){ outb(0x604,0); __asm__ volatile("outw %0,%1"::"a"((u16)0x2000),"Nd"((u16)0x604)); for(;;) __asm__ volatile("cli;hlt"); }
 void hw_reboot(void){ for(int i=0;i<100000&&(inb(0x64)&2);i++); outb(0x64,0xFE); outb(0xCF9,2); outb(0xCF9,6);

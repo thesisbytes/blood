@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")"
 W=build/disk; mkdir -p $W
 set --
-for p in hello threads hostile files flood events; do
+for p in hello threads hostile files flood events fetch; do
   if cc -O2 -static programs/$p.c -o $W/$p -lpthread -lm 2>/dev/null || cc -O2 programs/$p.c -o $W/$p -lpthread -lm; then set -- "$@" /bin/$p=$W/$p; fi
 done
 BB=$(command -v busybox || true)
@@ -25,5 +25,7 @@ if [ -z "$CL" ] && command -v npm >/dev/null; then
   echo "fetching Claude Code with npm..."
   (cd $W && rm -rf package && npm pack @anthropic-ai/claude-code-linux-x64 >/dev/null 2>&1 && tar xzf anthropic-ai-claude-code-linux-x64-*.tgz) && CL=$W/package/claude
 fi
+# The certificate authorities this machine trusts, in case a program wants them for TLS.
+[ -f /etc/ssl/certs/ca-certificates.crt ] && set -- "$@" /etc/ssl/certs/ca-certificates.crt=/etc/ssl/certs/ca-certificates.crt
 if [ -n "$CL" ] && is_elf "$CL"; then set -- "$@" /bin/claude="$CL"; else echo "no Claude Code binary found, skipping it"; fi
 ./mkimage.py disk.img "$@"

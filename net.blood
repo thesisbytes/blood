@@ -1,0 +1,699 @@
+/// Network: a virtio-net driver, then ARP, IPv4, ICMP echo, UDP and TCP. Enough for a program to look up a
+/// name and hold a TLS connection. The card is polled, never interrupts. Addresses are fixed at QEMU's
+/// user-network defaults (10.0.2.15, gateway 10.0.2.2, DNS 10.0.2.3). No IPv6, no listening sockets.
+namespace bloodos
+
+const ECONNRESET: u64 = 104
+const EISCONN: u64 = 106
+const ENOTCONN: u64 = 107
+const ECONNREFUSED: u64 = 111
+const EALREADY: u64 = 114
+const EINPROGRESS: u64 = 115
+const EOPNOTSUPP: u64 = 95
+const MSS: u64 = 1460
+/// Bytes a socket may hold in each direction. With MAX_SOCKS this bounds the kernel memory sockets can take.
+const NET_ROOM: u64 = 65536
+const MAX_SOCKS: u64 = 128
+const NET_BUFS: u64 = 64
+const BROADCAST: u64 = 0xFFFFFFFF
+
+struct Dgram { ip: u64, port: u64, data: Vec<u8> }
+
+/// A packet waiting for the hardware address of its next hop.
+struct Held { hop: u64, kind: u64, body: Vec<u8> }
+
+/// `state`: 0 new, 1 connecting, 2 open, 7 failed. `out` holds bytes not yet acknowledged, the first `sent`
+/// of them already on the wire. Sequence numbers are kept modulo 2^32.
+struct NetSock {
+    used: bool
+    tcp: bool
+    refs: u64
+    gen: u64
+    err: u64
+    state: u64
+    lport: u64
+    rip: u64
+    rport: u64
+    rx: Vec<u8>
+    head: u64
+    peer_fin: bool
+    out: Vec<u8>
+    sent: u64
+    fin_wanted: bool
+    fin_sent: bool
+    fin_acked: bool
+    una: u64
+    rcv: u64
+    wnd: u64
+    mss: u64
+    rto: u64
+    rto_at: u64
+    tries: u64
+    drop_at: u64
+    dgrams: Vec<Dgram>
+}
+
+struct Net {
+    on: bool
+    io: u64
+    mac: u64
+    ip: u64
+    gw: u64
+    mask: u64
+    dns: u64
+    rx_ring: u64
+    rx_size: u64
+    rx_seen: u64
+    rx_bufs: u64
+    tx_ring: u64
+    tx_size: u64
+    tx_seen: u64
+    tx_bufs: u64
+    tx_free: Vec<u64>
+    arp: Map<u64, u64>
+    held: Vec<Held>
+    socks: Vec<NetSock>
+    next_port: u64
+    ident: u64
+    ticked: u64
+    sent: u64
+    got: u64
+}
+
+fn empty_net() -> Net {
+    Net {
+        on: false, io: 0, mac: 0, ip: 0x0A00020F, gw: 0x0A000202, mask: 0xFFFFFF00, dns: 0x0A000203,
+        rx_ring: 0, rx_size: 0, rx_seen: 0, rx_bufs: 0, tx_ring: 0, tx_size: 0, tx_seen: 0, tx_bufs: 0, tx_free: [],
+        arp: Map.new(), held: [], socks: [], next_port: 49152, ident: 1, ticked: 0, sent: 0, got: 0,
+    }
+}
+
+fn empty_sock() -> NetSock {
+    NetSock {
+        used: false, tcp: false, refs: 0, gen: 0, err: 0, state: 0, lport: 0, rip: 0, rport: 0, rx: [], head: 0, peer_fin: false,
+        out: [], sent: 0, fin_wanted: false, fin_sent: false, fin_acked: false, una: 0, rcv: 0, wnd: 0, mss: MSS,
+        rto: 300, rto_at: NONE, tries: 0, drop_at: NONE, dgrams: [],
+    }
+}
+
+// ---- The card: legacy virtio-net over PCI port I/O ----
+
+fn pci_read(dev: u64, off: u64) -> u64 needs { Hw } {
+    Hw.outl(0xCF8, (0x80000000 | (dev << 11) | off).to_u32())
+    Hw.inl(0xCFC).to_u64()
+}
+
+/// Finds the card on PCI bus 0 and resets it. Returns its I/O port base, or 0 if there is none.
+fn net_find() -> u64 needs { Hw } {
+    for dev in 0..32 {
+        if pci_read(dev, 0) != 0x10001AF4 { continue }
+        let bar = pci_read(dev, 0x10)
+        if bar & 1 == 0 { continue }
+        let command = pci_read(dev, 4)
+        Hw.outl(0xCF8, (0x80000000 | (dev << 11) | 4).to_u32())
+        Hw.outw(0xCFC, ((command & 0xFFFF) | 0x405).to_u16())
+        let io = bar & 0xFFFC
+        Hw.outb(io.to_u16() + 0x12, 0)
+        return io
+    }
+    0
+}
+
+/// Sets up one virtqueue and returns the address of its ring.
+fn net_queue(io: u64, which: u16, mut size: u64) -> u64 needs { Hw, std.Unsafe } {
+    Hw.outw(io.to_u16() + 0xE, which)
+    size = Hw.inw(io.to_u16() + 0xC).to_u64()
+    if size == 0 { return 0 }
+    let ring = Hw.file_pages((page_up(size * 18 + 6) + page_up(size * 8 + 6)) / PAGE)
+    if ring != 0 { Hw.outl(io.to_u16() + 8, ((ring - KBASE) >> 12).to_u32()) }
+    ring
+}
+
+fn net_start(io: u64) -> Net needs { Hw, std.Unsafe } {
+    let n = empty_net()
+    if io == 0 { return n }
+    let port = io.to_u16()
+    Hw.outb(port + 0x12, 3)
+    Hw.outl(port + 4, 0x20)
+    n.io = io
+    n.rx_ring = net_queue(io, 0, mut n.rx_size)
+    n.tx_ring = net_queue(io, 1, mut n.tx_size)
+    n.rx_bufs = Hw.file_pages(NET_BUFS / 2)
+    n.tx_bufs = Hw.file_pages(NET_BUFS / 2)
+    if n.rx_ring == 0 || n.tx_ring == 0 || n.rx_bufs == 0 || n.tx_bufs == 0 || n.rx_size < NET_BUFS || n.tx_size < NET_BUFS { return n }
+    for i in 0..6 { n.mac = n.mac * 256 + Hw.inb(port + 0x14 + i.to_u16()).to_u64() }
+    // Hand the card empty buffers to receive into, and ask it never to interrupt.
+    for i in 0..NET_BUFS {
+        poke64(n.rx_ring + i * 16, n.rx_bufs + i * 2048 - KBASE)
+        poke32(n.rx_ring + i * 16 + 8, 2048)
+        poke16(n.rx_ring + i * 16 + 12, 2)
+        poke16(n.rx_ring + n.rx_size * 16 + 4 + i * 2, i.to_u16())
+        n.tx_free.push(i)
+    }
+    poke16(n.rx_ring + n.rx_size * 16, 1)
+    poke16(n.tx_ring + n.tx_size * 16, 1)
+    poke16(n.rx_ring + n.rx_size * 16 + 2, NET_BUFS.to_u16())
+    Hw.outb(port + 0x12, 7)
+    Hw.outw(port + 0x10, 0)
+    n.on = true
+    n.ident = Hw.random() & 0xFFFF
+    n.next_port = 49152 + Hw.random() % 8192
+    n
+}
+
+fn used_ring(ring: u64, size: u64) -> u64 { page_up(ring + size * 18 + 6) }
+
+/// Puts one Ethernet frame on the wire. Dropped if the card has no free buffer; TCP will send again.
+fn net_send(mut n: Net, frame: Vec<u8>) needs { Hw, std.Unsafe } {
+    let used = used_ring(n.tx_ring, n.tx_size)
+    while n.tx_seen != peek16(used + 2) {
+        n.tx_free.push(peek32(used + 4 + (n.tx_seen % n.tx_size) * 8))
+        n.tx_seen = (n.tx_seen + 1) & 0xFFFF
+    }
+    let id = n.tx_free.pop() ?? NONE
+    if id == NONE || frame.len() > 1514 { return }
+    let buf = n.tx_bufs + id * 2048
+    let len = if frame.len() < 60 { 60 } else { frame.len() }
+    Hw.zero(buf, 10 + len)
+    for i in 0..frame.len() { poke8(buf + 10 + i, frame[i]) }
+    poke64(n.tx_ring + id * 16, buf - KBASE)
+    poke32(n.tx_ring + id * 16 + 8, (10 + len).to_u32())
+    poke32(n.tx_ring + id * 16 + 12, 0)
+    let avail = n.tx_ring + n.tx_size * 16
+    let idx = peek16(avail + 2)
+    poke16(avail + 4 + (idx % n.tx_size) * 2, id.to_u16())
+    poke16(avail + 2, ((idx + 1) & 0xFFFF).to_u16())
+    Hw.outw(n.io.to_u16() + 0x10, 1)
+    n.sent += 1
+}
+
+// ---- Bytes ----
+
+fn be16(v: Vec<u8>, at: u64) -> u64 { v[at].to_u64() * 256 + v[at + 1].to_u64() }
+fn be32(v: Vec<u8>, at: u64) -> u64 { be16(v, at) * 65536 + be16(v, at + 2) }
+fn mac_at(v: Vec<u8>, at: u64) -> u64 { be16(v, at) * 0x100000000 + be32(v, at + 2) }
+fn push16(mut v: Vec<u8>, x: u64) {
+    v.push(((x >> 8) & 255).to_u8())
+    v.push((x & 255).to_u8())
+}
+fn push32(mut v: Vec<u8>, x: u64) {
+    push16(mut v, (x >> 16) & 0xFFFF)
+    push16(mut v, x & 0xFFFF)
+}
+fn push_mac(mut v: Vec<u8>, x: u64) {
+    push16(mut v, (x >> 32) & 0xFFFF)
+    push32(mut v, x & 0xFFFFFFFF)
+}
+
+/// The Internet checksum of `v`, on top of `start`.
+fn checksum(v: Vec<u8>, start: u64) -> u64 {
+    let sum = start
+    let i = 0u64
+    while i + 1 < v.len() {
+        sum += be16(v, i)
+        i += 2
+    }
+    if i < v.len() { sum += v[i].to_u64() * 256 }
+    while sum > 0xFFFF { sum = (sum & 0xFFFF) + (sum >> 16) }
+    0xFFFF - sum
+}
+
+fn seq_add(a: u64, b: u64) -> u64 { (a + b) & 0xFFFFFFFF }
+/// How far `a` is past `b`. Under 2^31 means at or after.
+fn seq_sub(a: u64, b: u64) -> u64 { (a + 0x100000000 - b) & 0xFFFFFFFF }
+
+// ---- Ethernet, ARP, IP ----
+
+fn eth_out(mut n: Net, to: u64, kind: u64, body: Vec<u8>) needs { Hw, std.Unsafe } {
+    let f: Vec<u8> = []
+    push_mac(mut f, to)
+    push_mac(mut f, n.mac)
+    push16(mut f, kind)
+    f.push_bytes(body)
+    net_send(mut n, f)
+}
+
+fn arp_out(mut n: Net, op: u64, to_mac: u64, to_ip: u64) needs { Hw, std.Unsafe } {
+    let a: Vec<u8> = [0, 1, 8, 0, 6, 4, 0]
+    a.push(op.to_u8())
+    push_mac(mut a, n.mac)
+    push32(mut a, n.ip)
+    push_mac(mut a, if op == 1 { 0 } else { to_mac })
+    push32(mut a, to_ip)
+    eth_out(mut n, if op == 1 { 0xFFFFFFFFFFFF } else { to_mac }, 0x0806, a)
+}
+
+/// Sends an IP packet body toward `dst`, asking for the next hop's hardware address first if need be.
+fn hop_out(mut n: Net, hop: u64, kind: u64, body: Vec<u8>) needs { Hw, std.Unsafe } {
+    if hop == BROADCAST { return eth_out(mut n, 0xFFFFFFFFFFFF, kind, body) }
+    match n.arp.lookup(hop) {
+        .Some(mac) => eth_out(mut n, mac, kind, body),
+        .None => {
+            if n.held.len() < 16 { n.held.push(Held { hop, kind, body: body.clone() }) }
+            arp_out(mut n, 1, 0, hop)
+        },
+    }
+}
+
+fn ip_out(mut n: Net, dst: u64, proto: u64, body: Vec<u8>) needs { Hw, std.Unsafe } {
+    let h: Vec<u8> = [0x45, 0]
+    push16(mut h, 20 + body.len())
+    push16(mut h, n.ident)
+    n.ident = (n.ident + 1) & 0xFFFF
+    push16(mut h, 0x4000)
+    h.push(64)
+    h.push(proto.to_u8())
+    push16(mut h, 0)
+    push32(mut h, n.ip)
+    push32(mut h, dst)
+    let sum = checksum(h, 0)
+    h[10] = (sum >> 8).to_u8()
+    h[11] = (sum & 255).to_u8()
+    h.push_bytes(body)
+    let local = dst == BROADCAST || (dst & n.mask) == (n.ip & n.mask)
+    hop_out(mut n, if local { dst } else { n.gw }, 0x0800, h)
+}
+
+// ---- TCP ----
+
+fn tcp_window(s: NetSock) -> u64 { least(65535, NET_ROOM - (s.rx.len() - s.head)) }
+
+/// Sends one segment for socket `i`. `flags`: 1 FIN, 2 SYN, 4 RST, 8 PSH, 16 ACK.
+fn tcp_out(mut n: Net, i: u64, flags: u64, seq: u64, from: u64, len: u64) needs { Hw, std.Unsafe } {
+    let syn = flags & 2 != 0
+    let t: Vec<u8> = []
+    push16(mut t, n.socks[i].lport)
+    push16(mut t, n.socks[i].rport)
+    push32(mut t, seq)
+    push32(mut t, if flags & 16 != 0 { n.socks[i].rcv } else { 0 })
+    t.push(if syn { 0x60 } else { 0x50 })
+    t.push(flags.to_u8())
+    push16(mut t, tcp_window(n.socks[i]))
+    push32(mut t, 0)
+    if syn { t.push_bytes([2, 4, 5, 0xB4]) }
+    for k in 0..len { t.push(n.socks[i].out[from + k]) }
+    let dst = n.socks[i].rip
+    let pseudo = (n.ip >> 16) + (n.ip & 0xFFFF) + (dst >> 16) + (dst & 0xFFFF) + 6 + t.len()
+    let sum = checksum(t, pseudo)
+    t[16] = (sum >> 8).to_u8()
+    t[17] = (sum & 255).to_u8()
+    ip_out(mut n, dst, 6, t)
+}
+
+/// Sends whatever the other side's window allows, then our FIN once everything before it has gone.
+fn tcp_push(mut n: Net, i: u64) needs { Hw, std.Unsafe } {
+    if n.socks[i].state != 2 { return }
+    let now = Hw.info(12)
+    while n.socks[i].sent < n.socks[i].out.len() {
+        let sent = n.socks[i].sent
+        if n.socks[i].wnd <= sent { break }
+        let len = least(least(n.socks[i].mss, n.socks[i].out.len() - sent), n.socks[i].wnd - sent)
+        tcp_out(mut n, i, 0x18, seq_add(n.socks[i].una, sent), sent, len)
+        n.socks[i].sent = sent + len
+        if n.socks[i].rto_at == NONE { n.socks[i].rto_at = now + n.socks[i].rto }
+    }
+    if n.socks[i].fin_wanted && !n.socks[i].fin_sent && n.socks[i].sent == n.socks[i].out.len() {
+        tcp_out(mut n, i, 0x11, seq_add(n.socks[i].una, n.socks[i].sent), 0, 0)
+        n.socks[i].fin_sent = true
+        if n.socks[i].rto_at == NONE { n.socks[i].rto_at = now + n.socks[i].rto }
+    }
+}
+
+fn tcp_in(mut n: Net, src: u64, t: Vec<u8>) needs { Hw, std.Unsafe } {
+    if t.len() < 20 { return }
+    let off = (t[12].to_u64() >> 4) * 4
+    if off < 20 || off > t.len() { return }
+    let sport = be16(t, 0)
+    let dport = be16(t, 2)
+    let seq = be32(t, 4)
+    let ack = be32(t, 8)
+    let flags = t[13].to_u64()
+    let len = t.len() - off
+    let i = NONE
+    for k in 0..n.socks.len() {
+        if n.socks[k].used && n.socks[k].tcp && n.socks[k].state != 0 && n.socks[k].lport == dport && n.socks[k].rip == src && n.socks[k].rport == sport { i = k }
+    }
+    if i == NONE { return }
+    if flags & 4 != 0 {
+        n.socks[i].err = if n.socks[i].state == 1 { ECONNREFUSED } else { ECONNRESET }
+        n.socks[i].state = 7
+        n.socks[i].rto_at = NONE
+        n.socks[i].gen += 1
+        return
+    }
+    if n.socks[i].state == 1 {
+        if flags & 0x12 != 0x12 || ack != seq_add(n.socks[i].una, 1) { return }
+        n.socks[i].rcv = seq_add(seq, 1)
+        n.socks[i].una = ack
+        n.socks[i].wnd = be16(t, 14)
+        // The other side's largest segment, if it says. Options: kind 2, length 4.
+        let o = 20u64
+        while o + 4 <= off {
+            if t[o] == 2 { n.socks[i].mss = least(MSS, be16(t, o + 2)) }
+            if t[o] < 2 { o += 1 } else if t[o + 1] < 2 { break } else { o += t[o + 1].to_u64() }
+        }
+        if n.socks[i].mss < 64 { n.socks[i].mss = 536 }
+        n.socks[i].state = 2
+        n.socks[i].tries = 0
+        n.socks[i].rto = 300
+        n.socks[i].rto_at = NONE
+        n.socks[i].gen += 1
+        tcp_out(mut n, i, 0x10, n.socks[i].una, 0, 0)
+        tcp_push(mut n, i)
+        return
+    }
+    if n.socks[i].state != 2 { return }
+    if flags & 0x10 != 0 {
+        let acked = seq_sub(ack, n.socks[i].una)
+        let fin_out = if n.socks[i].fin_sent && !n.socks[i].fin_acked { 1 } else { 0 }
+        if acked > 0 && acked <= n.socks[i].sent + fin_out {
+            let data = least(acked, n.socks[i].sent)
+            n.socks[i].out = n.socks[i].out.slice(data, n.socks[i].out.len())
+            n.socks[i].sent -= data
+            n.socks[i].una = ack
+            if acked > data { n.socks[i].fin_acked = true }
+            n.socks[i].tries = 0
+            n.socks[i].rto = 300
+            let more = n.socks[i].sent > 0 || (n.socks[i].fin_sent && !n.socks[i].fin_acked)
+            n.socks[i].rto_at = if more { Hw.info(12) + 300 } else { NONE }
+            n.socks[i].gen += 1
+        }
+        n.socks[i].wnd = be16(t, 14)
+    }
+    let reply = flags & 3 != 0
+    let ahead = seq_sub(n.socks[i].rcv, seq)
+    if len > 0 {
+        reply = true
+        if ahead < len {
+            // In order, or overlapping what we have: keep the new part, as much as there is room for.
+            let room = NET_ROOM - (n.socks[i].rx.len() - n.socks[i].head)
+            let take = least(len - ahead, room)
+            for k in 0..take { n.socks[i].rx.push(t[off + ahead + k]) }
+            n.socks[i].rcv = seq_add(n.socks[i].rcv, take)
+            if take > 0 { n.socks[i].gen += 1 }
+        }
+    }
+    if flags & 1 != 0 && !n.socks[i].peer_fin && seq_add(seq, len) == n.socks[i].rcv {
+        n.socks[i].rcv = seq_add(n.socks[i].rcv, 1)
+        n.socks[i].peer_fin = true
+        n.socks[i].gen += 1
+    }
+    if reply { tcp_out(mut n, i, 0x10, seq_add(n.socks[i].una, n.socks[i].sent), 0, 0) }
+    tcp_push(mut n, i)
+}
+
+/// Resends what has waited too long, gives up on dead connections, and frees closed sockets.
+fn tcp_timers(mut n: Net) needs { Hw, std.Unsafe } {
+    let now = Hw.info(12)
+    for i in 0..n.socks.len() {
+        if !n.socks[i].used || !n.socks[i].tcp { continue }
+        if n.socks[i].rto_at != NONE && now >= n.socks[i].rto_at {
+            n.socks[i].tries += 1
+            if n.socks[i].tries > 7 {
+                n.socks[i].err = ETIMEDOUT
+                n.socks[i].state = 7
+                n.socks[i].rto_at = NONE
+                n.socks[i].gen += 1
+            } else {
+                n.socks[i].rto = least(n.socks[i].rto * 2, 4000)
+                n.socks[i].rto_at = now + n.socks[i].rto
+                if n.socks[i].state == 1 {
+                    tcp_out(mut n, i, 2, n.socks[i].una, 0, 0)
+                } else {
+                    n.socks[i].sent = 0
+                    if !n.socks[i].fin_acked { n.socks[i].fin_sent = false }
+                    if n.socks[i].wnd == 0 { n.socks[i].wnd = n.socks[i].mss }
+                    tcp_push(mut n, i)
+                }
+            }
+        }
+        if n.socks[i].refs == 0 {
+            let finished = n.socks[i].state != 2 || (n.socks[i].fin_acked && n.socks[i].peer_fin)
+            if finished || now >= n.socks[i].drop_at {
+                if !finished { tcp_out(mut n, i, 0x14, seq_add(n.socks[i].una, n.socks[i].sent), 0, 0) }
+                n.socks[i] = empty_sock()
+            }
+        }
+    }
+}
+
+// ---- Arriving packets ----
+
+fn net_in(mut n: Net, f: Vec<u8>) needs { Hw, std.Unsafe } {
+    if f.len() < 34 { return }
+    let kind = be16(f, 12)
+    if kind == 0x0806 && f.len() >= 42 {
+        let who = be32(f, 28)
+        // Only neighbours on our own network are worth remembering, and only so many of them.
+        if (who & n.mask) != (n.ip & n.mask) { return }
+        if n.arp.len() >= 64 { n.arp = Map.new() }
+        n.arp.insert(who, mac_at(f, 22))
+        if be16(f, 20) == 1 && be32(f, 38) == n.ip { arp_out(mut n, 2, mac_at(f, 22), who) }
+        // Anything that was waiting for this address can go now.
+        let was = std.mem.replace(mut n.held, [])
+        for h in was {
+            if h.hop == who { hop_out(mut n, h.hop, h.kind, h.body) } else { n.held.push(Held { hop: h.hop, kind: h.kind, body: h.body.clone() }) }
+        }
+        return
+    }
+    if kind != 0x0800 || f[14] >> 4 != 4 { return }
+    let head = (f[14].to_u64() & 15) * 4
+    let total = be16(f, 16)
+    let dst = be32(f, 30)
+    if head < 20 || total < head || 14 + total > f.len() || (dst != n.ip && dst != BROADCAST) { return }
+    if be16(f, 20) & 0x3FFF != 0 { return }
+    let src = be32(f, 26)
+    let body = f.slice(14 + head, 14 + total)
+    match f[23] {
+        1 => {
+            // Answer pings.
+            if body.len() < 8 || body[0] != 8 { return }
+            body[0] = 0
+            body[2] = 0
+            body[3] = 0
+            let sum = checksum(body, 0)
+            body[2] = (sum >> 8).to_u8()
+            body[3] = (sum & 255).to_u8()
+            ip_out(mut n, src, 1, body)
+        },
+        6 => tcp_in(mut n, src, body),
+        17 => {
+            if body.len() < 8 { return }
+            let port = be16(body, 2)
+            for i in 0..n.socks.len() {
+                if !n.socks[i].used || n.socks[i].tcp || n.socks[i].lport != port || n.socks[i].dgrams.len() >= 32 { continue }
+                if n.socks[i].rport != 0 && (n.socks[i].rip != src || n.socks[i].rport != be16(body, 0)) { continue }
+                n.socks[i].dgrams.push(Dgram { ip: src, port: be16(body, 0), data: body.slice(8, body.len()) })
+                n.socks[i].gen += 1
+                break
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Takes in whatever the card has received and runs the timers. Called from the scheduler, often.
+fn net_poll(mut n: Net) needs { Hw, std.Unsafe } {
+    if !n.on { return }
+    let used = used_ring(n.rx_ring, n.rx_size)
+    let avail = n.rx_ring + n.rx_size * 16
+    let any = false
+    while n.rx_seen != peek16(used + 2) {
+        let at = used + 4 + (n.rx_seen % n.rx_size) * 8
+        let id = peek32(at)
+        let len = peek32(at + 4)
+        if id < NET_BUFS && len > 10 && len <= 2048 {
+            let f: Vec<u8> = []
+            for i in 10..len { f.push(peek8(n.rx_bufs + id * 2048 + i).to_u8()) }
+            n.got += 1
+            net_in(mut n, f)
+        }
+        let idx = peek16(avail + 2)
+        poke16(avail + 4 + (idx % n.rx_size) * 2, id.to_u16())
+        poke16(avail + 2, ((idx + 1) & 0xFFFF).to_u16())
+        n.rx_seen = (n.rx_seen + 1) & 0xFFFF
+        any = true
+    }
+    if any { Hw.outw(n.io.to_u16() + 0x10, 0) }
+    let now = Hw.info(12)
+    if now >= n.ticked + 10 {
+        n.ticked = now
+        tcp_timers(mut n)
+    }
+}
+
+// ---- Sockets, as programs see them ----
+
+fn sock_new(mut n: Net, tcp: bool) -> u64 {
+    if !n.on { return NONE }
+    let i = NONE
+    for k in 0..n.socks.len() { if !n.socks[k].used && i == NONE { i = k } }
+    if i == NONE {
+        if n.socks.len() >= MAX_SOCKS { return NONE }
+        i = n.socks.len()
+        n.socks.push(empty_sock())
+    }
+    n.socks[i] = empty_sock()
+    n.socks[i].used = true
+    n.socks[i].tcp = tcp
+    n.socks[i].refs = 1
+    i
+}
+
+fn port_taken(n: Net, port: u64, tcp: bool) -> bool {
+    for s in n.socks { if s.used && s.tcp == tcp && s.lport == port { return true } }
+    false
+}
+
+/// Gives a socket a local port if it has none.
+fn sock_port(mut n: Net, i: u64) {
+    if n.socks[i].lport != 0 { return }
+    for _ in 0..16384 {
+        n.next_port = if n.next_port >= 65535 { 49152 } else { n.next_port + 1 }
+        if !port_taken(n, n.next_port, n.socks[i].tcp) { break }
+    }
+    n.socks[i].lport = n.next_port
+}
+
+fn sock_connect(mut n: Net, i: u64, ip: u64, port: u64, wait: bool) -> u64 needs { Hw, std.Unsafe } {
+    if !n.socks[i].tcp {
+        sock_port(mut n, i)
+        n.socks[i].rip = ip
+        n.socks[i].rport = port
+        return 0
+    }
+    if n.socks[i].state == 7 {
+        let e = n.socks[i].err
+        n.socks[i].err = 0
+        return fault_code(if e == 0 { ECONNREFUSED } else { e })
+    }
+    if n.socks[i].state == 2 { return if wait { 0 } else { fault_code(EISCONN) } }
+    if n.socks[i].state == 1 { return if wait { BLOCK } else { fault_code(EALREADY) } }
+    // No listeners here, and nothing answers on this machine's own addresses.
+    if ip >> 24 == 127 || ip == n.ip || ip == 0 || port == 0 { return fault_code(ECONNREFUSED) }
+    sock_port(mut n, i)
+    n.socks[i].rip = ip
+    n.socks[i].rport = port
+    n.socks[i].una = Hw.random() & 0xFFFFFFFF
+    n.socks[i].state = 1
+    n.socks[i].rto = 1000
+    n.socks[i].rto_at = Hw.info(12) + 1000
+    tcp_out(mut n, i, 2, n.socks[i].una, 0, 0)
+    if wait { BLOCK } else { fault_code(EINPROGRESS) }
+}
+
+/// Queues bytes at `at` to send. For UDP, sends one datagram to `ip`:`port` (0 means the connected peer).
+fn sock_send(mut n: Net, i: u64, at: u64, len: u64, ip: u64, port: u64, wait: bool) -> u64 needs { Hw, std.Unsafe } {
+    if !n.socks[i].tcp {
+        let to = if ip != 0 { ip } else { n.socks[i].rip }
+        let to_port = if ip != 0 { port } else { n.socks[i].rport }
+        if to == 0 || to_port == 0 { return fault_code(89) }
+        if len > 1472 { return fault_code(90) }
+        sock_port(mut n, i)
+        let u: Vec<u8> = []
+        push16(mut u, n.socks[i].lport)
+        push16(mut u, to_port)
+        push16(mut u, 8 + len)
+        push16(mut u, 0)
+        for k in 0..len { u.push(peek8(at + k).to_u8()) }
+        ip_out(mut n, to, 17, u)
+        return len
+    }
+    if n.socks[i].state == 7 || n.socks[i].fin_wanted { return fault_code(if n.socks[i].err != 0 { n.socks[i].err } else { EPIPE }) }
+    if n.socks[i].state == 0 { return fault_code(ENOTCONN) }
+    if n.socks[i].state == 1 || n.socks[i].out.len() >= NET_ROOM { return if wait { BLOCK } else { fault_code(EAGAIN) } }
+    let take = least(len, NET_ROOM - n.socks[i].out.len())
+    for k in 0..take { n.socks[i].out.push(peek8(at + k).to_u8()) }
+    tcp_push(mut n, i)
+    take
+}
+
+/// Reads into `at`. `from_ip`/`from_port` report a datagram's sender.
+fn sock_recv(mut n: Net, i: u64, at: u64, len: u64, wait: bool, mut from_ip: u64, mut from_port: u64) -> u64 needs { Hw, std.Unsafe } {
+    let stay = if wait { BLOCK } else { fault_code(EAGAIN) }
+    if !n.socks[i].tcp {
+        if n.socks[i].dgrams.is_empty() { return stay }
+        let d = n.socks[i].dgrams.remove(0) ?? Dgram { ip: 0, port: 0, data: [] }
+        from_ip = d.ip
+        from_port = d.port
+        let take = least(len, d.data.len())
+        for k in 0..take { poke8(at + k, d.data[k]) }
+        return take
+    }
+    from_ip = n.socks[i].rip
+    from_port = n.socks[i].rport
+    let have = n.socks[i].rx.len() - n.socks[i].head
+    if have == 0 {
+        if n.socks[i].peer_fin { return 0 }
+        if n.socks[i].state == 7 {
+            let e = n.socks[i].err
+            n.socks[i].err = 0
+            return if e == 0 { 0 } else { fault_code(e) }
+        }
+        return if n.socks[i].state == 0 { fault_code(ENOTCONN) } else { stay }
+    }
+    let was = tcp_window(n.socks[i])
+    let take = least(len, have)
+    let head = n.socks[i].head
+    for k in 0..take { poke8(at + k, n.socks[i].rx[head + k]) }
+    if take == have {
+        n.socks[i].rx = []
+        n.socks[i].head = 0
+    } else if head + take > 65536 {
+        n.socks[i].rx = n.socks[i].rx.slice(head + take, n.socks[i].rx.len())
+        n.socks[i].head = 0
+    } else {
+        n.socks[i].head = head + take
+    }
+    // If the window had nearly closed, tell the other side there is room again.
+    if was < 2 * MSS && n.socks[i].state == 2 { tcp_out(mut n, i, 0x10, seq_add(n.socks[i].una, n.socks[i].sent), 0, 0) }
+    take
+}
+
+/// Bytes that the next read would return: all buffered bytes for TCP, the first datagram for UDP.
+fn sock_waiting(n: Net, i: u64) -> u64 {
+    if n.socks[i].tcp { return n.socks[i].rx.len() - n.socks[i].head }
+    if n.socks[i].dgrams.is_empty() { 0 } else { n.socks[i].dgrams[0].data.len() }
+}
+
+fn sock_events(n: Net, i: u64) -> u64 {
+    if !n.socks[i].tcp { return if n.socks[i].dgrams.is_empty() { 4 } else { 5 } }
+    if n.socks[i].state == 7 { return 0x1D }
+    if n.socks[i].state != 2 { return 0 }
+    let bits = 0u64
+    if n.socks[i].rx.len() > n.socks[i].head || n.socks[i].peer_fin { bits = bits | 1 }
+    if !n.socks[i].fin_wanted && n.socks[i].out.len() < NET_ROOM { bits = bits | 4 }
+    if n.socks[i].peer_fin { bits = bits | 0x2000 }
+    if n.socks[i].peer_fin && n.socks[i].fin_acked { bits = bits | 0x10 }
+    bits
+}
+
+/// The program is done sending. The connection closes once the other side has everything.
+fn sock_shut(mut n: Net, i: u64) needs { Hw, std.Unsafe } {
+    if !n.socks[i].tcp || n.socks[i].fin_wanted { return }
+    n.socks[i].fin_wanted = true
+    tcp_push(mut n, i)
+}
+
+fn sock_close(mut n: Net, i: u64) needs { Hw, std.Unsafe } {
+    n.socks[i].refs -= 1
+    if n.socks[i].refs > 0 { return }
+    if !n.socks[i].tcp || n.socks[i].state != 2 {
+        n.socks[i] = empty_sock()
+        return
+    }
+    // Let the goodbye finish in the background, for a while.
+    sock_shut(mut n, i)
+    n.socks[i].drop_at = Hw.info(12) + 5000
+}
+
+/// A program ended: cut whatever it left open.
+fn net_reset(mut n: Net) needs { Hw, std.Unsafe } {
+    for i in 0..n.socks.len() {
+        if n.socks[i].used && n.socks[i].tcp && n.socks[i].state == 2 { tcp_out(mut n, i, 0x14, seq_add(n.socks[i].una, n.socks[i].sent), 0, 0) }
+    }
+    n.socks = []
+    n.held = []
+}
+
+fn ip_text(ip: u64) -> str { "${ip >> 24}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}" }
