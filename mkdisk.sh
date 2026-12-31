@@ -12,7 +12,9 @@ done
 BB=$(command -v busybox || true)
 if [ -n "$BB" ]; then
   set -- "$@" /bin/busybox="$BB"
-  for a in sh ls cat uname date sleep head tail wc grep find env id pwd vi echo mkdir rm cp mv touch true false sed sort tr which; do set -- "$@" /bin/$a=@busybox; done
+  for a in sh ls cat uname date sleep head tail wc grep find env id pwd vi echo mkdir rm cp mv touch true false sed sort tr which \
+           seq basename dirname cut tee xargs awk diff du printf expr test yes more less nl od hexdump md5sum sha256sum tar gzip gunzip \
+           uniq rev tac stat ln chmod readlink realpath mktemp dd hostname whoami nproc rmdir cmp fold paste split tty; do set -- "$@" /bin/$a=@busybox; done
 else
   echo "no busybox here (sudo apt install busybox-static), skipping it"
 fi

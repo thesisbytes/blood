@@ -140,6 +140,7 @@ fn release(mut p: Proc, kind: Kind, o: u64, cell: u64) needs { Hw, std.Unsafe } 
         } else if last {
             p.objs[o] = empty_obj()
         }
+        match kind { .Sock => unix_gc(mut p), _ => {} }
     }
     reap_gone(mut p)
 }

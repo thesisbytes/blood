@@ -286,11 +286,12 @@ fn task_exit(mut p: Proc, mut con: Con, status: u64) needs { Hw, std.Unsafe } {
         }
         if p.tasks[i].pid == p.tasks[k].ppid && !p.tasks[i].zombie { parent = i }
     }
-    if k == 0 {
-        // The program the shell started. Everything it left running goes with it.
+    if k == p.main {
+        // The program in front: the prompt comes back. What it left running stays.
         p.alive = false
         p.code = if status & 127 != 0 { 128 + (status & 127) } else { (status >> 8) & 255 }
-    } else if parent == NONE {
+    }
+    if parent == NONE {
         p.tasks[k].used = false
     } else {
         // A parent that ignores SIGCHLD never asks about its children.

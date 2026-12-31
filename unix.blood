@@ -239,3 +239,38 @@ fn unix_msg(mut p: Proc, mut con: Con, fd: u64, hdr: u64, flags: u64, send: bool
     poke32(hdr + 48, cut.to_u32())
     total
 }
+
+/// Open files in flight can point at each other in a ring that no program holds any more (a socket sent
+/// over itself, then closed). Nothing would ever free those. This finds every socket, pipe and so on that
+/// some program can still reach, and drops what is in flight on the rest.
+fn unix_gc(mut p: Proc) needs { Hw, std.Unsafe } {
+    let n = p.objs.len()
+    let any = false
+    for o in 0..n { if p.objs[o].used && !p.objs[o].passed.is_empty() { any = true } }
+    if !any { return }
+    let flying: Vec<u64> = []
+    for _ in 0..n { flying.push(0) }
+    for o in 0..n {
+        if !p.objs[o].used { continue }
+        for f in p.objs[o].passed { if has_obj(f.kind) && f.node < n { flying[f.node] += 1 } }
+    }
+    // Reachable: held by a file number somewhere, or in flight toward something reachable.
+    let reach: Vec<bool> = []
+    for o in 0..n { reach.push(p.objs[o].used && p.objs[o].readers + p.objs[o].writers > flying[o]) }
+    let grew = true
+    while grew {
+        grew = false
+        for o in 0..n {
+            if !reach[o] || !p.objs[o].used { continue }
+            for f in p.objs[o].passed {
+                if has_obj(f.kind) && f.node < n && !reach[f.node] {
+                    reach[f.node] = true
+                    grew = true
+                }
+            }
+        }
+    }
+    for o in 0..n {
+        if o < p.objs.len() && p.objs[o].used && !reach[o] && !p.objs[o].passed.is_empty() { unix_drop_passed(mut p, o) }
+    }
+}

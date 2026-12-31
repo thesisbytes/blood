@@ -422,7 +422,9 @@ fn copy_read(mut k: Keep, mut d: Disk, which: u64, into: bool) -> u64 needs { Hw
         } else if kind == 0x8000 {
             let n = d.index.lookup(path) ?? NONE
             if n == NONE { n = disk_create(mut d, path, mode, "") }
-            if n >> 63 == 1 || is_dir(d, n) || disk_resize(mut d, n, 0) != 0 || disk_resize(mut d, n, size) != 0 {
+            if n >> 63 == 1 && n != fault_code(ENOSPC) {
+                result = 3
+            } else if n >> 63 == 1 || is_dir(d, n) || disk_resize(mut d, n, 0) != 0 || disk_resize(mut d, n, size) != 0 {
                 result = 2
             } else {
                 if size > 0 && !keep_rw(mut k, 0, sector, d.nodes[n].data, len) {

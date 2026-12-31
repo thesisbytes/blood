@@ -144,6 +144,19 @@ int main(void) {
     check("an open file crosses the socket, with its own message", sent == 1 && first == 3 && second == 1 && rb[0] == 'z' && rh.msg_controllen == 0 && passed >= 0 && write(passed, "via", 3) == 3 && get(pp[0], b, 3) == 3 && !strcmp(b, "via"));
     close(passed); check("and closing it there closes the pipe", read(pp[0], b, 1) == 0);
 
+    // Sockets sent over themselves and then closed are held by nobody; they must not pile up.
+    int rings = 0;
+    for (int i = 0; i < 400; i++) {
+        int q[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, q)) break;
+        char cb2[CMSG_SPACE(2 * sizeof(int))]; memset(cb2, 0, sizeof cb2);
+        struct iovec i2 = {"r", 1}; struct msghdr h2 = {0}; h2.msg_iov = &i2; h2.msg_iovlen = 1; h2.msg_control = cb2; h2.msg_controllen = sizeof cb2;
+        struct cmsghdr *c2 = CMSG_FIRSTHDR(&h2); c2->cmsg_level = SOL_SOCKET; c2->cmsg_type = SCM_RIGHTS; c2->cmsg_len = CMSG_LEN(2 * sizeof(int));
+        memcpy(CMSG_DATA(c2), q, 2 * sizeof(int));
+        if (sendmsg(q[0], &h2, 0) == 1) rings++;
+        close(q[0]); close(q[1]);
+    }
+    check("400 sockets sent over themselves and dropped leave room for more", rings == 400);
+
     close(sv); check("the far end closing is end of file", read(cl, b, 4) == 0);
     close(cl); close(ls);
     cl = socket(AF_UNIX, SOCK_STREAM, 0);

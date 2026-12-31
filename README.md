@@ -51,7 +51,10 @@ close-on-exec, shared anonymous memory (up to 64 MiB per mapping, futexes in it 
 select, waitid, alarm and setitimer (real time only). So `bash` pipelines and
 `git init/add/commit/log` work, when `mkdisk.sh` finds bash and git on your machine.
 Each process has its own memory; fork copies it at once rather than on first write, so forking a large
-program is slow. Everything a program started is ended when it returns to the `blood>` prompt.
+program is slow. What a program leaves running (a tmux server, a job put in the background) keeps running
+while the `blood>` prompt waits, and the prompt can start other programs beside it: `ps` lists them,
+`kill PID` stops one. When nothing is left running, all their memory goes back. Ctrl-C three times ends
+the program in front and its session, not what detached itself into the background.
 Stopping and resuming jobs (Ctrl-Z, `bg`, `fg`) is not there, and `link` (hard links) is refused.
 
 Virtual terminals work: `/dev/ptmx` and `/dev/pts/N`, line editing and echo, raw mode, window size with
@@ -59,6 +62,10 @@ SIGWINCH, Ctrl-C to the terminal's foreground group, SIGHUP when the terminal is
 terminal per session and `/dev/tty`. Named local sockets work too (bind, listen, accept, connect, and open
 files passed across). Together that is enough for `tmux`: sessions, windows, detach and attach; `mkdisk.sh`
 puts tmux, terminal descriptions and the C.UTF-8 locale on the disk when your machine has them.
+Detach from tmux (Ctrl-B d) and the prompt is back with tmux still running; `tmux attach` returns to it.
+On the serial line BloodOS asks the terminal its size at boot and when a program starts, so full-screen
+programs fit your window; `size` asks again (after resizing), `size ROWS COLS` sets it by hand.
+A system call a program asks for that is not there is no longer written on the screen: `missing` lists them.
 Not there: flow control (Ctrl-S), signalfd (so `script` does not start), flock does nothing, and a shared
 writable mapping of a file is refused (ENODEV) rather than silently being a private copy.
 
@@ -166,6 +173,6 @@ If a new Blood needs a libc function that `clot.c` lacks, the link step names it
 
 ## Limits
 
-One CPU, no USB driver, no storage driver, no driver for a real network card. One Linux program at the `blood>` prompt at a time (it may start others).
+One CPU, no USB driver, no storage driver, no driver for a real network card. One Linux program in front at the `blood>` prompt at a time; others keep running behind it.
 Keyboards must be PS/2 (most laptops' built-in ones) or emulated as PS/2 by the firmware.
 Tested in QEMU only, without hardware acceleration. The font is Terminus (SIL Open Font License).

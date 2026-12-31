@@ -23,7 +23,7 @@ fn sig_bit(sig: u64) -> u64 { 1 << (sig - 1) }
 
 fn sig_kill(mut p: Proc, mut con: Con, sig: u64, why: str) needs { Hw, std.Unsafe } {
     // A child stopped by SIGPIPE or by its parent is everyday shell business; only say so for the rest.
-    if p.task == 0 || p.trace || p.errors || !why.is_empty() || (sig != 13 && sig != 15 && sig != 9 && sig != 2 && sig != 1) { paint(mut con, RED, "\n[linux] ${p.exe} stopped by signal $sig$why\n") }
+    if p.task == p.main || p.trace || p.errors || !why.is_empty() || (sig != 13 && sig != 15 && sig != 9 && sig != 2 && sig != 1) { paint(mut con, RED, "\n[linux] ${p.exe} stopped by signal $sig$why\n") }
     task_exit(mut p, mut con, sig & 127)
 }
 
@@ -115,7 +115,7 @@ fn deliver(mut p: Proc, mut con: Con, j: u64, sig: u64, addr: u64, trap: u64, er
 fn take_signals(mut p: Proc, mut con: Con, j: u64) needs { Hw, std.Unsafe } {
     for _ in 0..64 {
         let waiting = p.threads[j].pending & (NONE - p.threads[j].mask)
-        if waiting == 0 || !p.alive { return }
+        if waiting == 0 || p.threads[j].state == 3 { return }
         let sig = 1u64
         while waiting & sig_bit(sig) == 0 { sig += 1 }
         p.threads[j].pending -= sig_bit(sig)
@@ -242,6 +242,7 @@ fn ctrl_c(mut p: Proc, mut con: Con) -> bool needs { Hw, std.Unsafe } {
     if p.breaks.len() < 3 || now - p.breaks[0] > 1000 { return false }
     paint(mut con, RED, "\n[linux] stopped: Ctrl-C three times\n")
     p.alive = false
+    p.escaped = true
     p.code = 130
     true
 }

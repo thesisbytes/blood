@@ -285,7 +285,7 @@ fn pause_ms(ms: u64) needs { Hw } {
 
 // ---- Shell ----
 
-struct Shell { disk: Disk, net: Net, keep: Keep, env: Vec<str>, history: Vec<str> }
+struct Shell { p: Proc, env: Vec<str>, history: Vec<str> }
 
 /// Where the shell's own file commands look: your home folder, unless the name is a full path.
 fn home_path(name: str) -> str { if name.starts_with("/") { name.clone() } else { "/root/$name" } }
@@ -295,7 +295,8 @@ fn help(mut con: Con) needs { Hw, std.Unsafe } {
         ("about", "what is this thing"), ("ls", "list files in your home folder (kept in memory)"),
         ("write F TEXT", "save TEXT to file F"), ("cat F", "show file F"), ("rm F", "delete file F"),
         ("programs", "list Linux programs you can run"), ("trace PROGRAM", "run one, showing its system calls"), ("errors PROGRAM", "run one, showing only the calls that failed"),
-        ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("keep", "the drive that keeps files; keep format wipes it"), ("net", "network card and address"), ("cpu", "processor"),
+        ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("keep", "the drive that keeps files; keep format wipes it"), ("ps", "programs still running"), ("kill PID", "stop one"),
+        ("size", "ask the terminal its size"), ("missing", "system calls programs wanted and did not get"), ("net", "network card and address"), ("cpu", "processor"),
         ("primes N", "count primes below N"), ("drip", "blood runs down the screen"),
         ("selftest", "check Blood's runtime on bare metal"), ("trap", "crash on purpose, and recover"),
         ("clear", "wipe the screen"), ("reboot", "restart the machine"), ("halt", "stop the machine"),
@@ -399,10 +400,10 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         let _ = sh.env.pop() ?? ""
         return
     }
-    if !cmd.contains("/") && sh.disk.index.contains("/bin/$cmd") {
+    if !cmd.contains("/") && sh.p.disk.index.contains("/bin/$cmd") {
         let words = split_words(line)
         if Hw.info(20) == 0 { return print(mut con, "this CPU is too old to run Linux programs\n") }
-        let _ = run_linux(mut con, mut keys, mut sh.disk, mut sh.net, mut sh.keep, sh.env, words, 0, [])
+        let _ = run_linux(mut con, mut keys, mut sh.p, sh.env, words, 0, [])
         if con.x != 0 { print(mut con, "\n") }
         return
     }
@@ -419,10 +420,10 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         },
         "ls" => {
             let shown = 0u64
-            for i in 0..sh.disk.nodes.len() {
-                let path = sh.disk.nodes[i].path.clone()
+            for i in 0..sh.p.disk.nodes.len() {
+                let path = sh.p.disk.nodes[i].path.clone()
                 if !path.starts_with("/root/") || path[6..path.len()].contains("/") { continue }
-                print(mut con, "  ${path[6..path.len()]}  (${sh.disk.nodes[i].size} bytes)\n")
+                print(mut con, "  ${path[6..path.len()]}  (${sh.p.disk.nodes[i].size} bytes)\n")
                 shown += 1
             }
             if shown == 0 { print(mut con, "no files yet. try: write hello.txt hi there\n") }
@@ -433,43 +434,78 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
                 print(mut con, "usage: write FILE TEXT\n")
             } else {
                 let path = home_path(rest[0..cut].clone())
-                let n = sh.disk.index.lookup(path) ?? NONE
-                if n == NONE { n = disk_create(mut sh.disk, path, 0x81A4, "") }
-                let bad = n >> 63 == 1 || sh.disk.nodes[n].mode & 0xF000 != 0x8000
-                if bad || disk_put(mut sh.disk, n, rest[cut + 1..rest.len()]) != 0 { print(mut con, "can't write $path: no room, no such folder, or not a file\n") }
+                let n = sh.p.disk.index.lookup(path) ?? NONE
+                if n == NONE { n = disk_create(mut sh.p.disk, path, 0x81A4, "") }
+                let bad = n >> 63 == 1 || sh.p.disk.nodes[n].mode & 0xF000 != 0x8000
+                if bad || disk_put(mut sh.p.disk, n, rest[cut + 1..rest.len()]) != 0 { print(mut con, "can't write $path: no room, no such folder, or not a file\n") }
             }
         },
         "cat" => {
-            let n = sh.disk.index.lookup(home_path(rest)) ?? NONE
-            if n == NONE || sh.disk.nodes[n].mode & 0xF000 != 0x8000 {
+            let n = sh.p.disk.index.lookup(home_path(rest)) ?? NONE
+            if n == NONE || sh.p.disk.nodes[n].mode & 0xF000 != 0x8000 {
                 print(mut con, "no such file: $rest\n")
             } else {
-                for i in 0..sh.disk.nodes[n].size { put(mut con, peek8(sh.disk.nodes[n].data + i).to_u8()) }
+                for i in 0..sh.p.disk.nodes[n].size { put(mut con, peek8(sh.p.disk.nodes[n].data + i).to_u8()) }
                 print(mut con, "\n")
             }
         },
         "rm" => {
-            let n = sh.disk.index.lookup(home_path(rest)) ?? NONE
-            if n == NONE || sh.disk.nodes[n].mode & 0xF000 != 0x8000 {
+            let n = sh.p.disk.index.lookup(home_path(rest)) ?? NONE
+            if n == NONE || sh.p.disk.nodes[n].mode & 0xF000 != 0x8000 {
                 print(mut con, "no such file: $rest\n")
             } else {
-                disk_drop(mut sh.disk, n)
-                disk_reap(mut sh.disk, n)
+                disk_drop(mut sh.p.disk, n)
+                disk_reap(mut sh.p.disk, n)
             }
         },
         "net" => {
-            if sh.net.on {
-                print(mut con, "net: virtio card, address ${ip_text(sh.net.ip)}, gateway ${ip_text(sh.net.gw)}, DNS ${ip_text(sh.net.dns)}, ${sh.net.sent} packets sent, ${sh.net.got} received\n")
+            if sh.p.net.on {
+                print(mut con, "net: virtio card, address ${ip_text(sh.p.net.ip)}, gateway ${ip_text(sh.p.net.gw)}, DNS ${ip_text(sh.p.net.dns)}, ${sh.p.net.sent} packets sent, ${sh.p.net.got} received\n")
             } else {
                 print(mut con, "net: no network card found (BloodOS knows virtio-net only)\n")
             }
         },
-        "df" => print(mut con, "disk: ${sh.disk.used / 1024} KiB used of ${sh.disk.limit / 1048576} MiB, ${sh.disk.made} files made\n"),
+        "df" => print(mut con, "disk: ${sh.p.disk.used / 1024} KiB used of ${sh.p.disk.limit / 1048576} MiB, ${sh.p.disk.made} files made\n"),
+        "ps" => {
+            if tasks_left(sh.p) == 0 { print(mut con, "nothing is running\n") }
+            for i in 0..sh.p.tasks.len() {
+                let t = sh.p.tasks[i]
+                if !t.used { continue }
+                // The one whose things are loaded keeps its name in the live fields.
+                let name = if i == sh.p.task { sh.p.exe.clone() } else { t.exe.clone() }
+                print(mut con, "  ${t.pid}  ${if t.zombie { "(finished)" } else { name }}\n")
+            }
+        },
+        "kill" => {
+            let pid = std.num.parse_u64(rest) catch { _ => 0 }
+            if pid == 0 { print(mut con, "usage: kill PID (ps lists them)\n") }
+            else if signal_to(mut sh.p, pid, 0, 9, true) != 0 { print(mut con, "no process $pid\n") }
+        },
+        "missing" => {
+            if sh.p.warned.is_empty() { print(mut con, "no program has asked for a system call that is not there\n") }
+            else {
+                print(mut con, "system calls programs asked for that are not there:")
+                for n in sh.p.warned { print(mut con, " $n") }
+                print(mut con, "\n")
+            }
+        },
+        "size" => {
+            let parts = rest.split(" ")
+            if parts.len() == 2 {
+                sh.p.rows = std.num.parse_u64(parts[0]) catch { _ => 0 }
+                sh.p.cols = std.num.parse_u64(parts[1]) catch { _ => 0 }
+            } else {
+                ask_size(mut sh.p, true)
+                sh.p.typed = []
+            }
+            if sh.p.rows == 0 { print(mut con, "size: the terminal did not say. size ROWS COLS sets it.\n") }
+            else { print(mut con, "size: ${sh.p.rows} rows, ${sh.p.cols} columns\n") }
+        },
         "keep" => {
             if rest == "format" {
-                if keep_format(mut sh.keep, sh.disk) { print(mut con, "keep: wiped. What is in memory now is saved next.\n") } else { print(mut con, "keep: no drive to wipe, or it failed\n") }
+                if keep_format(mut sh.p.keep, sh.p.disk) { print(mut con, "keep: wiped. What is in memory now is saved next.\n") } else { print(mut con, "keep: no drive to wipe, or it failed\n") }
             } else {
-                print(mut con, keep_text(sh.keep))
+                print(mut con, keep_text(sh.p.keep))
             }
         },
         "mem" => print(mut con, "heap: ${Hw.info(7) / 1024} KiB used of ${Hw.info(6) / 1048576} MiB\n"),
@@ -505,8 +541,8 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             Hw.halt()
         },
         "programs" => {
-            for i in 0..sh.disk.nodes.len() {
-                let path = sh.disk.nodes[i].path.clone()
+            for i in 0..sh.p.disk.nodes.len() {
+                let path = sh.p.disk.nodes[i].path.clone()
                 if path.starts_with("/bin/") { print(mut con, "  ${path[5..path.len()]}\n") }
             }
         },
@@ -523,12 +559,12 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             if trace != 0 || !only.is_empty() { words = words.slice(1, words.len()) }
             let name = words[0].clone()
             let path = if name.contains("/") { name.clone() } else { "/bin/$name" }
-            if !sh.disk.index.contains(path) {
+            if !sh.p.disk.index.contains(path) {
                 print(mut con, "$name: not a command. Try help.\n")
             } else if Hw.info(20) == 0 {
                 print(mut con, "this CPU is too old to run Linux programs\n")
             } else {
-                let _ = run_linux(mut con, mut keys, mut sh.disk, mut sh.net, mut sh.keep, sh.env, words, trace, only)
+                let _ = run_linux(mut con, mut keys, mut sh.p, sh.env, words, trace, only)
                 if con.x != 0 { print(mut con, "\n") }
             }
         },
@@ -558,8 +594,9 @@ pub fn kmain() {
         Hw.reset_files()
         let keys = Keys { shift: false, caps: false, ctrl: false, extended: false, escape: 0 }
         let drive = keep_find()
-        let sh = Shell { disk: new_disk(), net: net_start(card), keep: keep_start(drive), env: [], history: [] }
-        keep_load(mut sh.keep, mut sh.disk)
+        let sh = Shell { p: new_proc(new_disk(), net_start(card), keep_start(drive)), env: [], history: [] }
+        if Hw.info(20) != 0 { ask_size(mut sh.p, false) }
+        keep_load(mut sh.p.keep, mut sh.p.disk)
         clear(mut con)
         if Hw.info(8) == 0 {
             banner(mut con)
@@ -569,7 +606,7 @@ pub fn kmain() {
             let _ = Hw.info(16)
             print(mut con, "\n")
         }
-        if sh.keep.on || !sh.keep.why.is_empty() { paint(mut con, if sh.keep.why.is_empty() { DIM } else { RED }, keep_text(sh.keep)) }
+        if sh.p.keep.on || !sh.p.keep.why.is_empty() { paint(mut con, if sh.p.keep.why.is_empty() { DIM } else { RED }, keep_text(sh.p.keep)) }
         status(mut con)
         prompt(mut con)
         let line = ""
@@ -585,7 +622,8 @@ pub fn kmain() {
                     status(mut con)
                     cell(mut con, con.x, con.y, 32, if now % 2 == 0 { 0xC0 } else { TEXT })
                 }
-                Hw.idle()
+                // Programs left running in the background get their turn while the prompt waits.
+                if tasks_left(sh.p) == 0 || !sched(mut sh.p, mut con, mut keys, false) { Hw.idle() }
                 continue
             }
             cell(mut con, con.x, con.y, 32, TEXT)
@@ -597,7 +635,7 @@ pub fn kmain() {
                 } else if !entered.is_empty() {
                     sh.history.push(entered.clone())
                     run(mut con, mut keys, mut sh, entered)
-                    let _ = keep_sync(mut sh.keep, sh.disk, mut con, true)
+                    let _ = keep_sync(mut sh.p.keep, sh.p.disk, mut con, true)
                 }
                 recall = sh.history.len()
                 line = ""

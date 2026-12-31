@@ -29,7 +29,9 @@ const BLOCK: u64 = 0xFFFFFFFFFFFFF000
 
 @derive(Copy)
 /// `shared`: every process with this mapping sees the same pages (a shared anonymous mapping).
-struct Vma { start: u64, end: u64, prot: u64, node: u64, off: u64, shared: bool }
+/// `shared`: shared anonymous memory, backed by a hidden file. `locked`: a shared, read-only mapping of a
+/// real file, which may not be made writable later (its writes would never reach the file).
+struct Vma { start: u64, end: u64, prot: u64, node: u64, off: u64, shared: bool, locked: bool }
 
 @derive(Copy)
 enum Kind { Closed, Console, File, Dir, Text, Sink, Event, Epoll, PipeR, PipeW, Sock, Timer, Notify, Net, PtyM, PtyS }
@@ -99,6 +101,16 @@ struct Proc {
     typed: Vec<u8>
     calls: u64
     faults: u64
+    /// `main`: the process in front, started from the prompt (NONE between programs). `rr_*`: where the
+    /// scheduler is in its round. `rows`, `cols`: the size the serial terminal reported, 0 if it never did.
+    main: u64
+    rr_start: u64
+    rr_stuck: u64
+    rr_polled: u64
+    escaped: bool
+    rows: u64
+    cols: u64
+    unanswered: u64
     boot_time: u64
 }
 
@@ -485,7 +497,7 @@ fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u6
             return fault_code(ENOMEM)
         }
     }
-    p.vmas.push(Vma { start: at, end: at + size, prot, node: back, off, shared })
+    p.vmas.push(Vma { start: at, end: at + size, prot, node: back, off, shared, locked: how & 1 != 0 && node != NONE })
     at
 }
 
@@ -1054,8 +1066,9 @@ fn terminal_ioctl(mut p: Proc, con: Con, fd: u64, what: u64, at: u64) -> u64 nee
         },
         0x5413 => {
             if !zero(mut p, at, 8) { return fault_code(EFAULT) }
-            poke16(at, con.rows.to_u16())
-            poke16(at + 2, con.cols.to_u16())
+            // The serial terminal's own size if it told us; else the screen's.
+            poke16(at, (if p.rows != 0 { p.rows } else { con.rows }).to_u16())
+            poke16(at + 2, (if p.cols != 0 { p.cols } else { con.cols }).to_u16())
             0
         },
         0x540F => if store32(mut p, at, p.fg) { 0 } else { fault_code(EFAULT) },
@@ -1422,6 +1435,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         10 => {
             if a % PAGE != 0 { return fault_code(EINVAL) }
             if a >= KBASE || b > KBASE - a { return fault_code(ENOMEM) }
+            // A read-only shared mapping of a file stays read-only: there is no writing through to the file.
+            if c & 2 != 0 { for v in p.vmas { if v.locked && v.end > a && v.start < page_up(a + b) { return fault_code(13) } } }
             protect(mut p, a, page_up(a + b), c & 7)
             0
         },
@@ -2053,20 +2068,79 @@ fn path_of(mut p: Proc, n: u64, a: u64, b: u64) -> str needs { Hw, std.Unsafe } 
 }
 
 /// `trace`: 0 quiet, 1 every system call, 2 only the ones that failed.
-fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, mut keep: Keep, extra: Vec<str>, args: Vec<str>, trace: u64, only: Vec<u64>) -> u64 needs { Hw, std.Unsafe } {
+/// The one place Linux programs live. It is made once, at boot; programs come and go inside it, and those
+/// left running in the background (a tmux server, say) stay while the prompt waits.
+fn new_proc(move disk: Disk, move net: Net, move keep: Keep) -> Proc needs { Hw } {
     let p = Proc {
-        ctx: Hw.pages(1), threads: [], cur: 0, next_tid: 101, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: std.mem.replace(mut disk, empty_disk()), net: std.mem.replace(mut net, empty_net()), keep: std.mem.replace(mut keep, empty_keep()), ptys: [], objs: [], tasks: [], spaces: [], task: 0, space: 0, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
-        brk_base: 0, brk: 0, top: 0x500000000000, alive: true, code: 0, trace: trace == 1, errors: trace == 2, only: only.clone(), raw: false, escape: 0, typed: [],
-        calls: 0, faults: 0, boot_time: 0,
+        ctx: 0, threads: [], cur: 0, next_tid: 100, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: move disk, net: move net, keep: move keep, ptys: [], objs: [], tasks: [], spaces: [], task: 0, space: NONE, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
+        brk_base: 0, brk: 0, top: 0x500000000000, alive: false, code: 0, trace: false, errors: false, only: [], raw: false, escape: 0, typed: [],
+        calls: 0, faults: 0, boot_time: 0, main: NONE, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0,
     }
     p.boot_time = p.disk.boot
-    // The first process and its address space, which is the one the CPU's tables start out as.
-    p.spaces.push(Space { used: true, refs: 1, table: Hw.pages(1), vmas: [], brk_base: 0, brk: 0, top: 0x500000000000 })
-    p.tasks.push(Task { used: true, pid: 100, ppid: 1, pgid: 100, sid: 100, space: 0, fds: [], exe: "", cwd: "", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0 })
-    for _ in 0..3 { let _ = new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: 2, text: "", cell: NONE, cloexec: false }) }
-    let path = if args[0].contains("/") { args[0].clone() } else { "/bin/${args[0]}" }
-    let env: Vec<str> = ["HOME=/root", "PATH=/bin", "TERM=xterm-256color", "LANG=C.UTF-8", "TZ=UTC", "USER=root"]
-    for e in extra { env.push(e.clone()) }
+    p
+}
+
+/// How many processes there are, finished-but-uncollected ones included.
+fn tasks_left(p: Proc) -> u64 {
+    let n = 0u64
+    for t in p.tasks { if t.used { n += 1 } }
+    n
+}
+
+/// Asks the terminal on the serial line how big it is: move the cursor as far as it goes, ask where it
+/// ended up, move it back. A terminal that does not answer within a quarter second is not asked for ever:
+/// after two silences only the `size` command asks again.
+fn ask_size(mut p: Proc, force: bool) needs { Hw, std.Unsafe } {
+    if Hw.info(14) != 1 || (p.unanswered >= 2 && !force) { return }
+    serial_text("\x1b7\x1b[999;999H\x1b[6n\x1b8")
+    let until = Hw.info(12) + 250
+    let got: Vec<u8> = []
+    let spins = 0u64
+    while got.len() < 32 {
+        if Hw.inb(0x3FD) & 1 == 1 {
+            let b = Hw.inb(0x3F8)
+            got.push(b)
+            if b == 'R' { break }
+        } else {
+            spins += 1
+            if spins % 256 == 0 && Hw.info(12) >= until { break }
+        }
+    }
+    // The answer is ESC [ rows ; cols R. Anything typed just before it is passed on as typing.
+    let at = NONE
+    for i in 0..got.len() { if got[i] == 27 && i + 1 < got.len() && got[i + 1] == '[' { at = i } }
+    let rows = 0u64
+    let cols = 0u64
+    let ok = false
+    if at != NONE {
+        let i = at + 2
+        while i < got.len() && got[i] >= '0' && got[i] <= '9' && rows < 10000 {
+            rows = rows * 10 + (got[i] - '0').to_u64()
+            i += 1
+        }
+        if i < got.len() && got[i] == ';' {
+            i += 1
+            while i < got.len() && got[i] >= '0' && got[i] <= '9' && cols < 10000 {
+                cols = cols * 10 + (got[i] - '0').to_u64()
+                i += 1
+            }
+            ok = i < got.len() && got[i] == 'R' && rows >= 2 && cols >= 2 && rows < 10000 && cols < 10000
+        }
+    }
+    let typed_until = if ok { at } else { got.len() }
+    for i in 0..typed_until { p.typed.push(got[i]) }
+    if ok {
+        p.rows = rows
+        p.cols = cols
+        p.unanswered = 0
+    } else {
+        p.unanswered += 1
+    }
+}
+
+/// Starts a program as a new process with the console as its terminal, and makes it the one in front.
+fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) needs { Hw, std.Unsafe } {
+    let path = first.clone()
     // A script names the program that runs it on its first line; that program gets the script as its argument.
     let argv: Vec<str> = []
     for a in args { argv.push(a.clone()) }
@@ -2092,18 +2166,85 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, mut kee
         path = next[0].clone()
         argv = next
     }
+    p.alive = true
+    p.code = 0
+    p.escaped = false
+    p.raw = false
+    p.typed = []
+    p.line = []
+    p.eof = false
+    p.escape = 0
+    p.breaks = []
+    if tasks_left(p) == 0 {
+        // Nothing is running: start from a clean slate.
+        p.threads = []
+        p.tasks = []
+        p.spaces = []
+        p.objs = []
+        p.ptys = []
+        p.cells = []
+        p.cell_refs = []
+        p.fds = []
+        p.vmas = []
+        p.space = NONE
+        p.task = 0
+        p.next_tid = 100
+    }
+    ask_size(mut p, false)
+    let ctx = Hw.pages(1)
+    let s = if ctx == 0 || tasks_left(p) >= MAX_TASKS { NONE } else { new_space(mut p) }
+    if s == NONE {
+        if ctx != 0 { Hw.free(ctx, 1) }
+        print(mut con, "no room to start another program\n")
+        p.alive = false
+        p.code = 126
+        return
+    }
+    let pid = p.next_tid
+    p.next_tid += 1
+    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0 }
+    // Any free place but the one whose things are loaded right now: switching away must put those back there.
+    let k = NONE
+    for i in 0..p.tasks.len() { if !p.tasks[i].used && i != p.task && k == NONE { k = i } }
+    if k == NONE {
+        k = p.tasks.len()
+        p.tasks.push(move fresh)
+    } else {
+        p.tasks[k] = move fresh
+    }
+    switch_task(mut p, k)
+    p.fds = []
+    p.cwd = "/root"
+    p.mask = 0x12
+    p.acts = []
+    for _ in 0..65 { p.acts.push(SigAct { handler: 0, flags: 0, restorer: 0, mask: 0 }) }
+    for _ in 0..3 { let _ = new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: 2, text: "", cell: NONE, cloexec: false }) }
+    p.ctx = ctx
+    p.main = k
+    p.fg = pid
     let bad = exec(mut p, path, argv, env)
+    let t = Thread { ctx, tid: pid, state: 0, addr: 0, until: 0, clear_tid: 0, mask: 0, pending: 0, saved_mask: 0, alt_sp: 0, alt_size: 0, task: k }
+    let slot = NONE
+    for i in 0..p.threads.len() { if p.threads[i].state == 3 && slot == NONE { slot = i } }
+    if slot == NONE {
+        slot = p.threads.len()
+        p.threads.push(t)
+    } else {
+        p.threads[slot] = t
+    }
+    p.cur = slot
     if !bad.is_empty() {
         print(mut con, "$bad\n")
-        p.alive = false
-        p.code = 127
+        task_exit(mut p, mut con, 127 * 256)
     }
-    p.threads.push(Thread { ctx: p.ctx, tid: 100, state: 0, addr: 0, until: 0, clear_tid: 0, mask: 0, pending: 0, saved_mask: 0, alt_sp: 0, alt_size: 0, task: 0 })
-    for _ in 0..65 { p.acts.push(SigAct { handler: 0, flags: 0, restorer: 0, mask: 0 }) }
-    let start = 0u64
-    let stuck = 0u64
-    let polled = 0u64
-    while p.alive {
+}
+
+/// Runs whatever can run. In front (`fg`): until the program in front has ended. In the background: for a
+/// few milliseconds; true means there is more to do right away, false that everything is waiting.
+fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw, std.Unsafe } {
+    let began = Hw.info(12)
+    while !fg || p.alive {
+        if !fg && p.threads.is_empty() { return false }
         net_poll(mut p.net)
         // Round robin: the next thread that can run, or whose wait just ended.
         let now = Hw.info(12)
@@ -2112,7 +2253,7 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, mut kee
         let count = p.threads.len()
         let i = NONE
         for k in 0..count {
-            let j = (start + k) % count
+            let j = (p.rr_start + k) % count
             if p.threads[j].state != 3 && p.threads[j].state != 6 && p.threads[j].pending & (NONE - p.threads[j].mask) != 0 {
                 switch_task(mut p, p.threads[j].task)
                 take_signals(mut p, mut con, j)
@@ -2128,30 +2269,32 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, mut kee
                 break
             }
         }
-        if i == NONE || stuck >= count {
+        if i == NONE || p.rr_stuck >= count {
             // Everyone is waiting: sleep until the next tick.
-            stuck = 0
-            start = 0
+            p.rr_stuck = 0
+            p.rr_start = 0
+            if !fg { return false }
             poll_input(mut p, mut con, mut keys)
             Hw.idle()
             continue
         }
         // A program that lives in system calls is rarely caught by the timer, so also look on a clock.
-        if now >= polled + 20 {
-            polled = now
-            poll_input(mut p, mut con, mut keys)
-            if !p.alive { break }
+        if now >= p.rr_polled + 20 {
+            p.rr_polled = now
+            if fg { poll_input(mut p, mut con, mut keys) }
         }
-        if !p.alive { break }
+        if fg && !p.alive { break }
+        // In the background, a few milliseconds at a time: the prompt must stay awake.
+        if !fg && now >= began + 5 { return true }
         switch_task(mut p, p.threads[i].task)
         p.cur = i
         p.ctx = p.threads[i].ctx
         let again = p.threads[i].state == 4
         let why = if again { 256 } else if sane(p.ctx) { Hw.enter(p.ctx) } else { 13 }
         if why == 32 {
-            poll_input(mut p, mut con, mut keys)
-            start = i + 1
-            stuck = 0
+            if fg { poll_input(mut p, mut con, mut keys) }
+            p.rr_start = i + 1
+            p.rr_stuck = 0
             continue
         }
         if why == 256 && !again && peek64(p.ctx) == 15 {
@@ -2169,31 +2312,32 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, mut kee
             let r = syscall(mut p, mut con, n, a, b, c, d, peek64(p.ctx + 64), peek64(p.ctx + 72))
             if r == BLOCK {
                 if p.threads[i].state == 0 { p.threads[i].state = 4 }
-                if p.threads[i].state == 4 { stuck += 1 } else { stuck = 0 }
-                start = i + 1
+                if p.threads[i].state == 4 { p.rr_stuck += 1 } else { p.rr_stuck = 0 }
+                p.rr_start = i + 1
                 continue
             }
-            stuck = 0
+            p.rr_stuck = 0
             // Still the same thread? It may have ended, or parked itself (vfork), or become another program.
             if p.threads[i].state == 3 { continue }
             if p.threads[i].state != 6 { p.threads[i].state = 0 }
             // rseq is optional everywhere; starting other programs is a known gap, not news.
-            let quiet = n == 334 || n == 57 || n == 58 || n == 59 || p.warned.contains(n)
-            if r == fault_code(ENOSYS) && !quiet { p.warned.push(n) }
+            // A system call that is not there is remembered for the `missing` command, and shown only when
+            // tracing: a line written over a full-screen program helps nobody.
+            if r == fault_code(ENOSYS) && n != 334 && !p.warned.contains(n) && p.warned.len() < 64 { p.warned.push(n) }
             // `errors` shows what failed, and every socket call, since those are what one debugs with it.
             let socket_call = p.errors && ((n >= 41 && n <= 55) || n == 307)
             let failed = socket_call || (p.errors && r >> 63 == 1 && r != fault_code(EAGAIN) && r != fault_code(ETIMEDOUT))
-            if p.trace || failed || p.only.contains(n) || (r == fault_code(ENOSYS) && !quiet) {
+            if p.trace || failed || p.only.contains(n) {
                 let shown = if r >> 63 == 1 { "-${fault_code(r)}" } else { hex(r) }
                 let about = if failed { path_of(mut p, n, a, b) } else { "" }
                 paint(mut con, DIM, "[linux] ${p.threads[i].tid}: call $n(${hex(a)}, ${hex(b)}, ${hex(c)}, ${hex(d)}) = $shown $about\n")
             }
             poke64(p.ctx, r)
-            start = if p.yielded { i + 1 } else { i }
+            p.rr_start = if p.yielded { i + 1 } else { i }
             p.yielded = false
             continue
         }
-        stuck = 0
+        p.rr_stuck = 0
         let addr = peek64(p.ctx + 168)
         let err = peek64(p.ctx + 160)
         if why == 14 && addr < KBASE {
@@ -2209,30 +2353,80 @@ fn run_linux(mut con: Con, mut keys: Keys, mut disk: Disk, mut net: Net, mut kee
         paint(mut con, RED, "\n[linux] ${p.exe} crashed: fault $why at ${hex(addr)}, code ${hex(peek64(p.ctx + 128))}, error $err\n")
         task_exit(mut p, mut con, sig)
     }
+    false
+}
+
+/// The program in front has ended, or was stopped from the keyboard: tidy the console, and if nothing at all
+/// is left running, give everything back.
+fn settle_front(mut p: Proc, mut con: Con) needs { Hw, std.Unsafe } {
     if p.trace { paint(mut con, DIM, "[linux] exit ${p.code}, ${p.calls} system calls, ${p.faults} page faults\n") }
     if p.raw {
         // Mouse and focus reporting, bracketed paste and key protocols off; cursor and colors back.
         serial_text("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[<u\x1b[>4m\x1b[?25h\x1b[0m\r\n")
     }
-    // Everything the program left behind goes with it: other processes, their memory, their open files.
-    reset_programs()
-    for i in 0..p.spaces.len() {
-        if !p.spaces[i].used { continue }
-        if i != p.space { drop_tables(p.spaces[i].table, 0) }
-        Hw.free(p.spaces[i].table, 1)
+    if p.escaped && p.main != NONE && p.main < p.tasks.len() {
+        // Ctrl-C three times: the program in front and everything in its session ends. What put itself
+        // in a session of its own (a server in the background) is left alone.
+        let session = p.tasks[p.main].sid
+        for k in 0..p.tasks.len() {
+            if p.tasks[k].used && !p.tasks[k].zombie && p.tasks[k].sid == session {
+                switch_task(mut p, k)
+                task_exit(mut p, mut con, 9)
+            }
+        }
+        p.code = 130
     }
-    p.spaces = []
-    p.tasks = []
-    p.fds = []
-    p.vmas = []
-    reap_gone(mut p)
-    // What the program left is saved before the prompt comes back (and before the files are handed back).
+    p.main = NONE
+    p.alive = false
+    p.escaped = false
+    p.raw = false
+    p.typed = []
+    p.line = []
+    p.eof = false
+    p.trace = false
+    p.errors = false
+    p.only = []
+    p.calls = 0
+    p.faults = 0
+    // Processes whose parent is gone and that have finished are nobody's to collect.
+    for k in 0..p.tasks.len() { if p.tasks[k].used && p.tasks[k].zombie && p.tasks[k].ppid == 1 { p.tasks[k].used = false } }
+    if tasks_left(p) == 0 {
+        // Nothing is left running: every page, table and open thing goes back.
+        reset_programs()
+        for i in 0..p.spaces.len() {
+            if !p.spaces[i].used { continue }
+            if i != p.space { drop_tables(p.spaces[i].table, 0) }
+            Hw.free(p.spaces[i].table, 1)
+        }
+        p.spaces = []
+        p.tasks = []
+        p.fds = []
+        p.vmas = []
+        p.objs = []
+        p.ptys = []
+        p.cells = []
+        p.cell_refs = []
+        p.space = NONE
+        p.task = 0
+        reap_gone(mut p)
+        net_reset(mut p.net)
+        for t in p.threads { if t.ctx != 0 { Hw.free(t.ctx, 1) } }
+        p.threads = []
+    }
+    // What the program left is saved before the prompt comes back.
     let _ = keep_sync(mut p.keep, p.disk, mut con, true)
-    disk = std.mem.replace(mut p.disk, empty_disk())
-    net_reset(mut p.net)
-    net = std.mem.replace(mut p.net, empty_net())
-    keep = std.mem.replace(mut p.keep, empty_keep())
-    for t in p.threads { if t.ctx != 0 { Hw.free(t.ctx, 1) } }
-    if p.threads.is_empty() { Hw.free(p.ctx, 1) }
+}
+
+/// Runs one program in front, from the prompt, until it ends. Returns its exit code.
+fn run_linux(mut con: Con, mut keys: Keys, mut p: Proc, extra: Vec<str>, args: Vec<str>, trace: u64, only: Vec<u64>) -> u64 needs { Hw, std.Unsafe } {
+    p.trace = trace == 1
+    p.errors = trace == 2
+    p.only = only.clone()
+    let path = if args[0].contains("/") { args[0].clone() } else { "/bin/${args[0]}" }
+    let env: Vec<str> = ["HOME=/root", "PATH=/bin", "TERM=xterm-256color", "LANG=C.UTF-8", "TZ=UTC", "USER=root"]
+    for e in extra { env.push(e.clone()) }
+    spawn(mut p, mut con, path, args, env)
+    let _ = sched(mut p, mut con, mut keys, true)
+    settle_front(mut p, mut con)
     p.code
 }
