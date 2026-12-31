@@ -74,7 +74,7 @@ if len(specs) == 13:
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
                   ("hostile storm", b"hostile: storm survived"), ("hello", b"hello from a Linux program!"),
-                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 29/29 passed"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
+                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 31/31 passed"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
                   ("procs", b"procs: 26/26 passed"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),

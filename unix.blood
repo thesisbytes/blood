@@ -45,7 +45,7 @@ fn unix_bind(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Uns
     let raw = unix_path(mut p, at, len)
     if raw.is_empty() { return fault_code(EINVAL) }
     let path = resolve(p, raw, true)
-    if p.disk.index.contains(path) { return fault_code(EADDRINUSE) }
+    if p.disk.index.contains(path) || exists(p, path) == 0 { return fault_code(EADDRINUSE) }
     let made = disk_create(mut p.disk, path, 0xC000 | (0x1FF & ~p.mask), "")
     if made >> 63 == 1 { return made }
     p.objs[o].name = path

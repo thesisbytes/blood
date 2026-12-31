@@ -805,6 +805,8 @@ fn open(mut p: Proc, raw: str, how: u64, mode: u64) -> u64 needs { Hw, std.Unsaf
     match p.disk.index.lookup(path) {
         .Some(n) => {
             if how & 0xC0 == 0xC0 { return fault_code(EEXIST) }
+            // A socket's file is only a name to connect to.
+            if p.disk.nodes[n].mode & 0xF000 == 0xC000 && how & 0x200000 == 0 { return fault_code(ENXIO) }
             let folder = is_dir(p.disk, n)
             if folder && writes { return fault_code(EISDIR) }
             if !folder && how & 0x10000 != 0 { return fault_code(ENOTDIR) }
@@ -1590,6 +1592,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if c != 0 {
                 if !ready(mut p, c, 32, false) { return fault_code(EFAULT) }
                 let nsec = peek64(c + 24)
+                for part in [peek64(c + 8), nsec] { if part > 999999999 && part != 0x3FFFFFFE && part != 0x3FFFFFFF { return fault_code(EINVAL) } }
                 if nsec == 0x3FFFFFFE { return 0 }
                 if nsec != 0x3FFFFFFF { when = peek64(c + 16) }
             }

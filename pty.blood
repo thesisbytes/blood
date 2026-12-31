@@ -105,9 +105,14 @@ fn pty_signal(mut p: Proc, i: u64, sig: u64) {
 
 /// One byte toward the master, as the slave's output or as echo. Dropped when the master is not reading.
 fn pty_out(mut p: Proc, i: u64, b: u8) {
-    if out_waiting(p.ptys[i]) >= PTY_ROOM + 4096 { return }
-    if b == '\n' && p.ptys[i].oflag & 5 == 5 { p.ptys[i].out.push(13) }
-    p.ptys[i].out.push(b)
+    if b == '\n' && p.ptys[i].oflag & 5 == 5 { pty_put(mut p, i, 13) }
+    pty_put(mut p, i, b)
+}
+
+/// The only way a byte joins `out`: echo has a limit too, or a program that types and never reads its echo
+/// would fill the kernel's memory.
+fn pty_put(mut p: Proc, i: u64, b: u8) {
+    if out_waiting(p.ptys[i]) < PTY_ROOM + 4096 { p.ptys[i].out.push(b) }
 }
 
 fn pty_echo(mut p: Proc, i: u64, b: u8) {
@@ -117,8 +122,8 @@ fn pty_echo(mut p: Proc, i: u64, b: u8) {
         return
     }
     if b < 32 && b != '\n' && b != 9 && l & 0x200 != 0 {
-        p.ptys[i].out.push('^')
-        p.ptys[i].out.push(b + 64)
+        pty_put(mut p, i, '^')
+        pty_put(mut p, i, b + 64)
     } else {
         pty_out(mut p, i, b)
     }
@@ -133,7 +138,7 @@ fn pty_erase(mut p: Proc, i: u64) -> bool {
     let l = p.ptys[i].lflag
     if l & 8 != 0 && l & 0x10 != 0 {
         let wide: u64 = if last < 32 && last != 9 && l & 0x200 != 0 { 2 } else { 1 }
-        for _ in 0..wide { for c in [8u8, 32u8, 8u8] { p.ptys[i].out.push(c) } }
+        for _ in 0..wide { for c in [8u8, 32u8, 8u8] { pty_put(mut p, i, c) } }
     }
     true
 }

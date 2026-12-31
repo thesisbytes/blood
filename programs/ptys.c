@@ -99,6 +99,15 @@ int main(void) {
     check("after the last program leaves: the rest, then EIO", got == 3 && read(m, b, 10) == -1 && errno == EIO);
     close(m);
 
+    // Typing for ever without reading the echo: the echo has a limit, it does not fill the kernel's memory.
+    m = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK); grantpt(m); unlockpt(m); s = open(ptsname(m), O_RDWR | O_NOCTTY);
+    char ek[4096]; for (int i = 0; i < 4096; i += 2) { ek[i] = 'a'; ek[i + 1] = 0x15; }
+    for (int i = 0; i < 500; i++) if (write(m, ek, sizeof ek) <= 0) break;
+    long echoed = 0, er; struct pollfd pe = {m, POLLIN, 0};
+    while (poll(&pe, 1, 300) > 0 && (er = read(m, ek, sizeof ek)) > 0) echoed += er;
+    check("unread echo is cut off, not kept", echoed > 0 && echoed < 200000);
+    close(s); close(m);
+
     // Named local sockets: listen, connect, accept.
     char path[64]; snprintf(path, sizeof path, "/tmp/ptys.sock.%d", (int)getpid()); unlink(path);
     struct sockaddr_un a = {0}; a.sun_family = AF_UNIX; strcpy(a.sun_path, path);
@@ -107,6 +116,7 @@ int main(void) {
     int ls = socket(AF_UNIX, SOCK_STREAM, 0);
     check("bind and listen", bind(ls, (struct sockaddr *)&a, sizeof a) == 0 && listen(ls, 8) == 0);
     struct stat sb; check("the name is a socket", stat(path, &sb) == 0 && S_ISSOCK(sb.st_mode));
+    check("and cannot be opened as a file", open(path, O_RDWR) == -1 && errno == ENXIO);
     int again = socket(AF_UNIX, SOCK_STREAM, 0);
     check("a name can be bound once", bind(again, (struct sockaddr *)&a, sizeof a) == -1 && errno == EADDRINUSE); close(again);
     struct pollfd pl = {ls, POLLIN, 0};
