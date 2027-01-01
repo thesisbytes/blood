@@ -154,4 +154,32 @@ What differs from the proposal above:
   It is not started at the machine's start, and not started again when it ends; its next time does that. `every`
   counts from the machine's start. When its time comes and its last run is still going, a line in its log says so
   and that time is left out: never two at once. `service NAME start` runs it now.
-- Not built: a limit on processor time; times in anything but UTC; catching up on times missed while the machine was off.
+- **`cpu 20%`** (1% to 100%): the most of the processor that all processes of the service may have together.
+  Children count, as for memory.
+  - *How.* Time goes in windows of a tenth of a second. In each, the service's processes may run for their share of
+    it (20%: 20 ms); then none of them is picked until the next window. What they took beyond that (a system call
+    is not cut short, and the timer ticks once a millisecond) stays on them and is paid off by the windows after,
+    so over any longer time the share holds. Measured: 20.2% and 10.0% over eight seconds, for one process at 20% and
+    three at 10%.
+  - *What counts*: everything from the moment one of its threads is picked until the kernel is done with it: its own
+    code and the system calls made for it, also the look the kernel takes at a call that is still waiting. So a
+    service that only waits shows a little time too.
+  - *The others lose nothing.* The time the service may not have goes to whoever else can run. Three seconds of
+    computing in front took 3.3 s alone and 4.8 s beside four limited processes (30% together); without the
+    limits it would have been a fifth of the processor and fifteen seconds.
+  - *An idle machine gives no more.* A limit is a limit: with nothing else to do the processor sleeps for the rest
+    of the window. That was the choice to make; the other one (use what is free) makes a service's speed depend on
+    what else happens to run, and a limit is most often there to keep a machine cool and quiet.
+  - *Signals* are looked at whether or not the service may run: one that ends a process ends it at once. A handler
+    runs when the process next does, at most a window later (a timer ten times a second was heard ten times a second
+    at 20%).
+  - *Stopping is not slower.* From `service NAME stop` (or restart, halt, reboot) until its processes are gone the
+    limit does not hold, so the five seconds it has to end by itself are worth five seconds. A burner that
+    computes for a second when told to end was gone in the same time with and without a limit.
+  - `services` shows the processor time of the current run, the share over the last second, and the limit:
+    `hog: running, pid 102, for 16 s; processor 3.26 s, now 19.9% of its 20%`. It shows the first two for every
+    running service, limited or not.
+  - `cpu 100%` is no limit. One processor is all there is, so there is no more than 100%.
+- For programs: `clock_gettime` with `CLOCK_PROCESS_CPUTIME_ID` or `CLOCK_THREAD_CPUTIME_ID` gives the time the
+  processor ran the process's own code (both give the process's; system calls made for it are not in it).
+- Not built: times in anything but UTC; catching up on times missed while the machine was off.

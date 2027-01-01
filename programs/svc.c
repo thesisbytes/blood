@@ -8,6 +8,11 @@
 //   svc left          leaves a deaf child on port 8088 and ends: the next one wants that port too
 //   svc big           one write of fifty megabytes
 //   svc logs NAME     says whether NAME's log stayed short and the one before it was kept
+//   svc burn N        N processes that compute for ever. The first counts the alarms it hears, ten a second, and when
+//                     asked to end does a second of computing first and says how that went
+//   svc share NAME S LOW HIGH   whether service NAME had between LOW and HIGH percent of the processor over S seconds,
+//                     going by what `services` says
+//   svc work MOST     three seconds of computing, and whether they took under MOST seconds
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,13 +23,54 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
 #include <netinet/in.h>
 static void on_term(int s) { (void)s; write(1, "svc: asked to end\n", 18); _exit(0); }
 static int listen_on(int port) { int s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) }; int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 4)) { int e = errno; close(s); errno = e; return -1; } return s; }
+static volatile int alarms, ending;
+static void on_alarm(int s) { (void)s; alarms++; }
+static void on_end(int s) { (void)s; ending = 1; }
+static double clock_of(int id) { struct timespec t; clock_gettime(id, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static volatile unsigned long sink;
+static void compute(long n) { unsigned long x = 88172645463325252ul; for (long i = 0; i < n; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; } sink += x; }
+// What `services` says service `name` has had of the processor, in seconds; -1 if it does not say.
+static double used_by(const char *name) {
+    char said[8000], key[64]; int f = open("/proc/services", O_RDONLY); if (f < 0) return -1; long n = read(f, said, sizeof said - 1); close(f); if (n < 0) return -1; said[n] = 0;
+    snprintf(key, sizeof key, "  %s: ", name); char *line = strstr(said, key); if (!line) return -1; char *end = strchr(line, '\n'); if (end) *end = 0;
+    char *at = strstr(line, "processor "); return at ? atof(at + 10) : -1;
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0); signal(SIGTERM, on_term);
     const char *mode = argc > 1 ? argv[1] : "";
+    if (!strcmp(mode, "burn")) {
+        int n = argc > 2 ? atoi(argv[2]) : 1; pid_t kids[8]; if (n > 8) n = 8;
+        for (int i = 1; i < n; i++) { kids[i] = fork(); if (kids[i] == 0) { signal(SIGTERM, SIG_DFL); for (;;) compute(1000000); } }
+        signal(SIGTERM, on_end); signal(SIGALRM, on_alarm);
+        struct itimerval every = { { 0, 100000 }, { 0, 100000 } }; setitimer(ITIMER_REAL, &every, 0);
+        double began = clock_of(CLOCK_MONOTONIC); printf("svc: %d burning\n", n);
+        while (!ending) compute(20000);
+        double asked = clock_of(CLOCK_MONOTONIC), own = clock_of(CLOCK_PROCESS_CPUTIME_ID);
+        int heard = alarms; every.it_value.tv_usec = every.it_interval.tv_usec = 0; setitimer(ITIMER_REAL, &every, 0);
+        while (clock_of(CLOCK_PROCESS_CPUTIME_ID) < own + 1.0) compute(20000);       // its last work: one second of the processor
+        double took = clock_of(CLOCK_MONOTONIC) - asked, ran = asked - began;
+        printf("svc: burner ended after its last work, which took %s; alarms heard: %s (%d in %.0f s)\n", took < 2.5 ? "no longer than it should" : "TOO LONG", ran > 0 && heard >= ran * 7 ? "as they came" : "TOO FEW", heard, ran);
+        return 0;
+    }
+    if (!strcmp(mode, "share") && argc > 5) {   // svc share NAME SECS LOW HIGH
+        double a = used_by(argv[2]), t0 = clock_of(CLOCK_MONOTONIC); sleep(atoi(argv[3])); double b = used_by(argv[2]), t1 = clock_of(CLOCK_MONOTONIC);
+        if (a < 0 || b < 0 || t1 <= t0) { printf("svc: services says nothing of %s's processor time\n", argv[2]); return 1; }
+        double had = (b - a) * 100 / (t1 - t0); int fine = had >= atof(argv[4]) && had <= atof(argv[5]);
+        printf("svc: %s had %s %s%% and %s%% of the processor (%.1f%% over %.1f s)\n", argv[2], fine ? "between" : "NOT between", argv[4], argv[5], had, t1 - t0); return !fine;
+    }
+    if (!strcmp(mode, "work") && argc > 2) {    // svc work MOST
+        // Sized by the program's own processor time, so that it is the same piece of work on a fast machine and a slow one.
+        double own = clock_of(CLOCK_PROCESS_CPUTIME_ID), t0 = clock_of(CLOCK_MONOTONIC);
+        while (clock_of(CLOCK_PROCESS_CPUTIME_ID) < own + 3.0) compute(20000);
+        double took = clock_of(CLOCK_MONOTONIC) - t0;
+        printf("svc: three seconds of computing took %s %s s (%.1f)\n", took < atof(argv[2]) ? "under" : "MORE THAN", argv[2], took); return 0;
+    }
     if (!strcmp(mode, "ask") || !strcmp(mode, "stopself")) {   // asks the kernel as `service` does, through /proc/services
         char line[300], said[4000]; snprintf(line, sizeof line, "%s %s\n", !strcmp(mode, "stopself") ? "self" : argc > 2 ? argv[2] : "", !strcmp(mode, "stopself") ? "stop" : argc > 3 ? argv[3] : "");
         int f = open("/proc/services", argc > 2 || !strcmp(mode, "stopself") ? O_RDWR : O_RDONLY); if (f < 0) { printf("svc: cannot ask (errno %d)\n", errno); return 1; }

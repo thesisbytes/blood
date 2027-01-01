@@ -211,6 +211,25 @@ if len(specs) == len(PROGS):
                   ("trap", b"No services were started: the kernel trapped twice"), ("services", b"stay: not started"), ("service stay start", b"stay: started"), ("services", b"stay: running")])
     good &= boot("SERVICES-MEMORY", svc, "512", [("trap memory", b"arena_out_of_memory"), ("svc wait 2", b"svc: waited"), ("services", b"web: running"), ("services", b"stay: running")])
     good &= boot("SERVICES-OFF", svc + ["-append", "noservices"], "512", [("services", b"stay: not started"), ("ps", b"nothing is running"), ("service web start", b"web: started")])
+    # A limit on processor time (docs/services.md, `cpu`): one process at 20%, three together at 10%, and a program in front
+    # that must get what they may not have. Then stopping: a service at its limit ends as fast as one without.
+    cpus = {"hog": "run /bin/svc burn 1\ncpu 20%\n", "herd": "run /bin/svc burn 3\ncpu 10%\n", "lots": "run /bin/svc stay\ncpu lots\n", "none": "run /bin/svc stay\ncpu 0%\n",
+            "over": "run /bin/svc stay\ncpu 101%\n", "bare": "run /bin/svc stay\ncpu 20\n", "all": "run /bin/svc stay\ncpu 100%\n"}
+    for name, text in cpus.items(): open("build/t/services/cpu-" + name, "w").write(text)
+    subprocess.run(["./mkimage.py", "build/test-cpu.img", "/bin/svc=build/t/svc", "/bin/hello=build/t/hello", *["/etc/services/%s=build/t/services/cpu-%s" % (n, n) for n in cpus]], check=True, stdout=subprocess.DEVNULL)
+    share = b"REFUSED: cpu is a share of the processor from 1% to 100%, like 20%"
+    good &= boot("SERVICES-CPU", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-cpu.img"], "512",
+                 [("services", b"lots: " + share), ("services", b"none: " + share), ("services", b"over: " + share), ("services", b"bare: " + share), ("services", b"all: running"),
+                  ("svc share hog 8 14 22", b"svc: hog had between 14% and 22% of the processor"), ("svc share herd 8 6 12", b"svc: herd had between 6% and 12% of the processor"),
+                  ("services", b"of its 20%"), ("hello", b"hello from a Linux program!"),
+                  # Four programs compute beside it. Without the limits it would get a fifth of the processor and take fifteen seconds.
+                  ("svc work 6", b"svc: three seconds of computing took under 6 s"),
+                  ("service hog stop", b"told to end"), ("svc wait 3", b"svc: waited"), ("services", b"hog: stopped by hand"),
+                  ("cat /var/log/hog.log", b"svc: burner ended after its last work, which took no longer than it should; alarms heard: as they came"),
+                  ("service herd stop", b"told to end"), ("svc wait 3", b"svc: waited"), ("services", b"herd: stopped by hand"), ("ps", b"/bin/svc"),
+                  ("svc work 4", b"svc: three seconds of computing took under 4 s"),
+                  ("service hog start", b"hog: started"), ("svc share hog 5 14 22", b"svc: hog had between 14% and 22% of the processor"), ("trap", b"clotted, and restarted"),
+                  ("svc share hog 5 14 22", b"svc: hog had between 14% and 22% of the processor")])
     # The keep drive: files survive restarts, traps and power cuts (QEMU killed outright), and a damaged,
     # foreign, shrunken or full drive is refused or worked around, never a reason to trap.
     import random

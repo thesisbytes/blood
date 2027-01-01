@@ -48,10 +48,21 @@ struct Service {
     every: u64
     at: u64
     due: u64
+    /// `cpu`: the most of the processor all its processes together may have, in percent; 0 for no limit.
+    /// `cpu_used`: what this run has had, in microseconds. `cpu_win`: what it has had in the window that began at
+    /// `cpu_at`, with what it took beyond its share in earlier windows still on it.
+    /// `cpu_rate`: its share over the last second or so, in tenths of a percent, for `services`.
+    cpu: u64
+    cpu_used: u64
+    cpu_win: u64
+    cpu_at: u64
+    cpu_mark: u64
+    cpu_mark_at: u64
+    cpu_rate: u64
 }
 
 fn svc_refused(name: str, why: str) -> Service {
-    Service { name: name.clone(), run: [], user: "root", uid: 0, gid: 0, dir: "/", again: true, port: 0, pid: 0, state: 3, since: 0, next: 0, quick: 0, failing: false, kick: false, ask: false, end_at: 0, hand: false, log: NONE, status: 0, why: why.clone(), memory: 0, mem_pages: 0, mem_at: 0, mem_said: false, every: 0, at: 0, due: 0 }
+    Service { name: name.clone(), run: [], user: "root", uid: 0, gid: 0, dir: "/", again: true, port: 0, pid: 0, state: 3, since: 0, next: 0, quick: 0, failing: false, kick: false, ask: false, end_at: 0, hand: false, log: NONE, status: 0, why: why.clone(), memory: 0, mem_pages: 0, mem_at: 0, mem_said: false, every: 0, at: 0, due: 0, cpu: 0, cpu_used: 0, cpu_win: 0, cpu_at: 0, cpu_mark: 0, cpu_mark_at: 0, cpu_rate: 0 }
 }
 
 fn svc_name_ok(name: str) -> bool {
@@ -145,6 +156,12 @@ fn svc_read(p: Proc, name: str, n: u64) -> Service needs { std.Unsafe } {
                 let n = std.num.parse_u64(digits) catch { _ => 0 }
                 if n == 0 || n > 68719476736 / unit || n * unit < 1048576 { return svc_refused(name, "memory is a size from 1M to 64G, like 200M") }
                 s.memory = n * unit
+            },
+            "cpu" => {
+                // A share of the processor, in percent: from 1% to 100%.
+                let n = if value.ends_with("%") && value.len() >= 2 && value.len() <= 4 { std.num.parse_u64(value[0..value.len() - 1]) catch { _ => 0 } } else { 0 }
+                if n == 0 || n > 100 { return svc_refused(name, "cpu is a share of the processor from 1% to 100%, like 20%") }
+                s.cpu = n
             },
             "port" => {
                 let port = std.num.parse_u64(value) catch { _ => 0 }
@@ -281,6 +298,7 @@ fn svc_again(mut p: Proc, i: u64) -> bool needs { std.Unsafe } {
     p.services[i].again = s.again
     p.services[i].port = s.port
     p.services[i].memory = s.memory
+    p.services[i].cpu = s.cpu
     // A changed time starts counting anew.
     if p.services[i].every != s.every || p.services[i].at != s.at { p.services[i].due = 0 }
     p.services[i].every = s.every
@@ -353,6 +371,10 @@ fn service_start(mut p: Proc, mut con: Con, i: u64) needs { Hw, std.Unsafe } {
     p.services[i].pid = pid
     p.services[i].state = 1
     p.services[i].since = now
+    p.services[i].cpu_used = 0
+    p.services[i].cpu_win = 0
+    p.services[i].cpu_mark = 0
+    p.services[i].cpu_rate = 0
     p.services[i].kick = false
     p.services[i].mem_said = false
     if !bad.is_empty() { task_exit(mut p, mut con, 127 * 256) }
@@ -400,6 +422,15 @@ fn services_tick(mut p: Proc, mut con: Con) needs { Hw, std.Unsafe } {
     if p.services.is_empty() { return }
     let now = Hw.info(12)
     for i in 0..p.services.len() {
+        // What share of the processor it had lately, for `services`.
+        if now >= p.services[i].cpu_mark_at + 1000 {
+            let used = p.services[i].cpu_used
+            let was = p.services[i].cpu_mark
+            let span = now - p.services[i].cpu_mark_at
+            p.services[i].cpu_rate = if used > was && span < 60000 { (used - was) / span } else { 0 }
+            p.services[i].cpu_mark = used
+            p.services[i].cpu_mark_at = now
+        }
         if p.services[i].ask {
             p.services[i].ask = false
             p.services[i].end_at = now + 5000
@@ -444,10 +475,64 @@ fn services_text(p: Proc) -> str needs { Hw } {
             5 => if live > 0 { "running: its start is done, $live of its programs are there" } else if s.every != 0 || s.at != 0 { "its last run ended with status ${(s.status >> 8) & 255}" } else { "ended with status ${(s.status >> 8) & 255}, not to be started again" },
             _ => "not started",
         }
+        if live > 0 && (s.state == 1 || s.state == 5) {
+            // Processor time of this run, its share over the last second, and its limit if it has one.
+            let rate = if s.cpu_rate > 1000 { 1000 } else { s.cpu_rate }
+            let limit = if s.cpu == 0 { "" } else { " of its ${s.cpu}%" }
+            what = "$what; processor ${s.cpu_used / 1000000}.${s.cpu_used / 100000 % 10}${s.cpu_used / 10000 % 10} s, now ${rate / 10}.${rate % 10}%$limit"
+        }
         if (s.every != 0 || s.at != 0) && s.state != 3 && s.state != 4 && !p.services_off && s.due > now { what = "$what; its next time is in ${(s.due - now) / 1000} s" }
         out = "$out  ${s.name}: $what\n"
     }
     out
+}
+
+// ---- A limit on processor time (docs/services.md, `cpu`) ----
+//
+// Time is counted in windows of a tenth of a second. In each, the service's processes together may run for their
+// share of it; then none of them is picked until the next window. What they took beyond the share (a system call
+// cannot be cut short) stays on them and is paid off by the windows that follow, so over any longer time the share
+// holds. A window's unused share is not saved up. Nothing is given to a limited service because the machine is
+// idle: a limit is a limit.
+
+const CPU_WIN: u64 = 100000
+
+/// The processor worked `us` microseconds for a process of service number `s` (counted from 1; 0 is no service).
+fn svc_charge(mut p: Proc, s: u64, us: u64) {
+    if s == 0 || s > p.services.len() { return }
+    p.services[s - 1].cpu_used += us
+    if p.services[s - 1].cpu != 0 { p.services[s - 1].cpu_win += us }
+}
+
+/// Books the time since a thread was picked to its service. Called before anything else is done with the processor.
+fn svc_settle(mut p: Proc) needs { Hw } {
+    if p.ran_svc == 0 { return }
+    let t = Hw.info(26)
+    if t > p.ran_from { svc_charge(mut p, p.ran_svc, t - p.ran_from) }
+    p.ran_svc = 0
+}
+
+/// Whether the process `task` must wait because its service has had its share. `now` in microseconds.
+/// Not while the service is being stopped: it has five seconds to end by itself, and those are not made fewer.
+fn svc_held(mut p: Proc, task: u64, now: u64) -> bool {
+    if task >= p.tasks.len() { return false }
+    let s = p.tasks[task].svc
+    if s == 0 || s > p.services.len() { return false }
+    let i = s - 1
+    let share = p.services[i].cpu
+    if share == 0 || share >= 100 || p.services[i].ask || p.services[i].end_at != 0 { return false }
+    let may = share * (CPU_WIN / 100)
+    let began = p.services[i].cpu_at
+    if now < began || now - began > CPU_WIN * 1000 {
+        p.services[i].cpu_at = now
+        p.services[i].cpu_win = 0
+    } else if now - began >= CPU_WIN {
+        let passed = (now - began) / CPU_WIN
+        let paid = passed * may
+        p.services[i].cpu_win = if p.services[i].cpu_win > paid { p.services[i].cpu_win - paid } else { 0 }
+        p.services[i].cpu_at = began + passed * CPU_WIN
+    }
+    p.services[i].cpu_win >= may
 }
 
 /// `service NAME stop|start|restart`. Returns what to say.

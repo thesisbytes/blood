@@ -120,6 +120,9 @@ struct Proc {
     rr_start: u64
     rr_stuck: u64
     rr_polled: u64
+    /// The service whose process the processor is working for (0: none), and since when, in microseconds.
+    ran_svc: u64
+    ran_from: u64
     escaped: bool
     rows: u64
     cols: u64
@@ -2685,7 +2688,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             8
         },
         217 => list_dir(mut p, a, b, c),
-        228 => put_time(mut p, b, now_ns(p, a == 0 || a == 5), 1),
+        // Clocks 2 and 3: the time the processor ran this process's own code (not the kernel's for it).
+        228 => if (a == 2 || a == 3) && p.task < p.tasks.len() { put_time(mut p, b, p.tasks[p.task].cpu * 1000, 1) } else { put_time(mut p, b, now_ns(p, a == 0 || a == 5), 1) },
         229 => if b == 0 { 0 } else { put_time(mut p, b, 1000000, 1) },
         257 => {
             let path = at_path(mut p, a, b)
@@ -2975,7 +2979,7 @@ fn new_proc(move disk: Disk, move net: Net, move keep: Keep) -> Proc needs { Hw,
     let p = Proc {
         ctx: 0, threads: [], cur: 0, next_tid: 100, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: move disk, net: move net, keep: move keep, ptys: [], objs: [], tasks: [], spaces: [], task: 0, space: NONE, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
         brk_base: 0, brk: 0, top: 0x500000000000, alive: false, code: 0, trace: false, errors: false, only: [], raw: false, escape: 0, typed: [],
-        calls: 0, faults: 0, boot_time: 0, main: NONE, words: boot_words(), asking: false, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, ahead: [], locks: [], lock_waits: [], services: [], services_off: false, services_looked: 0, vmin: 1, vtime: 0,
+        calls: 0, faults: 0, boot_time: 0, main: NONE, words: boot_words(), asking: false, rr_start: 0, rr_stuck: 0, rr_polled: 0, ran_svc: 0, ran_from: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, ahead: [], locks: [], lock_waits: [], services: [], services_off: false, services_looked: 0, vmin: 1, vtime: 0,
     }
     p.boot_time = p.disk.boot
     p
@@ -3174,6 +3178,8 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
 fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw, std.Unsafe } {
     let began = Hw.info(12)
     while !fg || p.alive {
+        // Whatever was done since a thread was picked, in the program or for it in here, was done for its service.
+        svc_settle(mut p)
         services_tick(mut p, mut con)
         if !fg && p.threads.is_empty() { return false }
         net_poll(mut p.net)
@@ -3185,6 +3191,7 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
         if p.disk.changes != p.keep.saved { let _ = save_files(mut p, mut con, false) }
         let count = p.threads.len()
         let i = NONE
+        let now_us = Hw.info(26)
         for k in 0..count {
             let j = (p.rr_start + k) % count
             if p.threads[j].state != 3 && p.threads[j].state != 6 && p.threads[j].pending & (NONE - p.threads[j].mask) != 0 {
@@ -3197,7 +3204,9 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
                 p.threads[j].state = 0
                 poke64(p.threads[j].ctx, if s == 1 { fault_code(ETIMEDOUT) } else { 0 })
             }
-            if p.threads[j].state == 0 || p.threads[j].state == 4 {
+            // A thread of a service that has had its share of the processor waits for the next window. Its signals
+            // were looked at above all the same: one that ends it ends it now.
+            if (p.threads[j].state == 0 || p.threads[j].state == 4) && !svc_held(mut p, p.threads[j].task, now_us) {
                 i = j
                 break
             }
@@ -3222,6 +3231,8 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
         switch_task(mut p, p.threads[i].task)
         p.cur = i
         p.ctx = p.threads[i].ctx
+        p.ran_svc = if p.task < p.tasks.len() { p.tasks[p.task].svc } else { 0 }
+        p.ran_from = Hw.info(26)
         let again = p.threads[i].state == 4
         let entered = Hw.info(26)
         let why = if again { 256 } else if sane(p.ctx) { Hw.enter(p.ctx) } else { 13 }
@@ -3312,6 +3323,7 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
         paint(mut con, RED, "\n[linux] ${p.exe} crashed: fault $why at ${hex(addr)}, code ${hex(peek64(p.ctx + 128))}, error $err\n")
         task_exit(mut p, mut con, sig)
     }
+    svc_settle(mut p)
     false
 }
 

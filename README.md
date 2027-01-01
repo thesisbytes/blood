@@ -107,7 +107,7 @@ the one public key the machine is started with; no key of any kind is on `disk.i
     port  80
     dir   /root/site
 
-Only `run` is needed. `memory 200M` limits what it may take; `every 30m` or `at 04:10` (UTC) makes it run at times instead of
+Only `run` is needed. `memory 200M` limits what it may take, `cpu 20%` how much of the processor; `every 30m` or `at 04:10` (UTC) makes it run at times instead of
 always. From a shell, root has `services` and `service NAME stop|start|restart` too. The kernel starts them before the first prompt and after a trap, starts one again when it ends
 (with growing pauses if it keeps ending), and sends what it prints to `/var/log/NAME.log`, started over at 1 MB.
 `services` lists them; `service NAME stop`, `start`, `restart`. After two traps soon after starting, or with
