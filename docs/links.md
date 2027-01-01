@@ -58,6 +58,43 @@ Tested with `programs/links.c`: 17 fixed checks and a random test (three names i
 `st_nlink`, size and listing folded into one number) that gives Linux's number for the same seed, and `links edges`
 for the rules above that Linux does not have. Python's `multiprocessing.Queue` and `Pool` work.
 
-## Still to do
+## The keep drive: a design, not built
 
-The keep drive (point 5): a round of its own, with power cuts.
+Central asked for this as a round of its own, and to say what an older kernel does with such a drive. This is the
+design; the code comes after Central has taken it apart.
+
+**Only format 2.** A drive in the first format keeps today's rule: names only where nothing is kept.
+
+**On the drive.** A file is saved once, under one of its names. Each further name that is in a kept folder is one
+more record in the table: a *name record*, of a kind no file has (mode 0x1000), with the further name as its path
+and, where a link's target would stand, the name the file was saved under. No blocks. A name under `/tmp` or
+`/dev/shm` is not saved at all, as today; a file whose every name is there is not saved.
+
+**Which name a file is saved under**: the first of its kept names, in the order the table is written. The node's own
+`path` may be an unkept one; that must not matter, so `kept()` has to ask "has it a kept name", and the save has to
+pick the name. This is the one place where "a file has a name" is still assumed today.
+
+**Loading.** Files first, as now. Then the name records, each made with the same `disk_link` that `link()` uses. A
+name record whose file is not in the table, or whose path is taken, makes the table invalid, like any other entry
+that does not add up: a drive is input.
+
+**A power cut between two names.** A save is the whole tree as it was between two system calls. So a program that
+links a new name and then removes the old one is saved with the old name, with both, or with the new one. Never
+with none: there is no moment between system calls when the file has no name.
+
+**An older kernel.** A kernel that knows format 2 but not name records would call such a table damaged, fall back
+to the save before, and write its next save over the newer one. That loses files, so it must not get that far. The
+first save that holds a name record therefore changes the superblock's magic to `BLODKEP3`, durably, before its
+root is written. A kernel that does not know that magic says "this is not a BloodOS keep drive" and writes nothing
+(that check is as old as the keep drive). A cut between the superblock and the root leaves a `BLODKEP3` drive
+whose saves have no name records yet, which the new kernel reads as it reads format 2. The magic never goes back.
+
+**What then falls away**: the EPERM for names outside `/tmp` and `/dev/shm` (on a format 2 drive, or with no drive),
+and the EXDEV for moving a file with several names into a kept folder.
+
+**Tests it needs**: a power cut at every write of a save that holds name records (`keepcut=N`); the hostile tables
+again with name records in them (a name for a file that is not there, two names the same, a name record with
+blocks); the model, with link and unlink among its steps; the kernel from before this change on a `BLODKEP3` drive.
+
+**Questions.** Is `BLODKEP3` the right way to keep an older kernel out, or should the root carry a list of
+features? And should a format 1 drive offer `keep upgrade` when somebody first tries a link outside `/tmp`?

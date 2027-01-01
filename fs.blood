@@ -72,8 +72,29 @@ fn kid_add(mut d: Disk, up: u64, n: u64) {
         d.kids.push([])
         d.heads.push(0)
     }
+    let h = d.heads[up]
+    let len = d.kids[up].len()
+    // Lower than everything there: the place just before the first, which the mark for "gone from the front" can
+    // give. Freed node numbers come back highest first, so a folder refilled after it was emptied gets its entries
+    // in falling order, and walking each one down the whole list made every second filling ten times slower.
+    if len > h && n < d.kids[up][h] {
+        if h == 0 {
+            // No room before the first: everything moves up by half the list once, and the next many fit in front.
+            let gap = len / 2 + 16
+            for _ in 0..gap { d.kids[up].push(0) }
+            let i = len
+            while i > 0 {
+                i -= 1
+                d.kids[up][i + gap] = d.kids[up][i]
+            }
+            h = gap
+        }
+        d.kids[up][h - 1] = n
+        d.heads[up] = h - 1
+        return
+    }
     d.kids[up].push(n)
-    // A new node usually has the highest number and stays last; one that reuses a freed number walks down to its place.
+    // A new node usually has the highest number and stays last; one in between walks down to its place.
     let i = d.kids[up].len() - 1
     while i > d.heads[up] && d.kids[up][i - 1] > d.kids[up][i] {
         let t = d.kids[up][i - 1]

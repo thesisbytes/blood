@@ -123,6 +123,17 @@ int main(int argc, char **argv) {
         unlink("/tmp/reserve.root"); unlink("/tmp/reserve.fill"); unlink("/tmp/reserve.more");
         printf("hostile: a user %s the disk as far as it may, and root %s\n", WIFEXITED(st) && WEXITSTATUS(st) == 0 ? "filled" : "DID NOT FILL", wrote ? "still has room" : "HAS NONE LEFT"); return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "churn")) {   // a folder filled and emptied six times: every filling must take about as long as the first
+        char n[64]; long fast = 1 << 30, slow = 0; struct timespec t0, t1;
+        for (int r = 0; r < 6; r++) {
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            for (int i = 0; i < 20000; i++) { sprintf(n, "/tmp/churn.%d", i); close(open(n, O_CREAT | O_WRONLY, 0644)); }
+            clock_gettime(CLOCK_MONOTONIC, &t1); long took = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 + 1;
+            if (took < fast) fast = took; if (took > slow) slow = took;
+            for (int i = 0; i < 20000; i++) { sprintf(n, "/tmp/churn.%d", i); unlink(n); }
+        }
+        printf("hostile: six fillings of a folder, the slowest %s (%ld ms against %ld)\n", slow < fast * 4 ? "like the fastest" : "MUCH SLOWER THAN THE FASTEST", slow, fast); return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "bigfile")) {   // one file, written on and on: it must get nearly all the room there is, not half of it
         struct statfs s; statfs("/tmp", &s); long room = (long)s.f_bavail * s.f_bsize >> 20, got = 0; static char mb[1 << 20];
         int f = open("/tmp/bigfile", O_CREAT | O_WRONLY | O_TRUNC, 0644); while (got < room + 8 && write(f, mb, sizeof mb) == sizeof mb) got++;
