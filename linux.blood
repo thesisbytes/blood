@@ -53,6 +53,8 @@ struct Thread {
     mask: u64
     pending: u64
     saved_mask: u64
+    /// Waiting under a signal mask lent for this one call (ppoll, pselect6, epoll_pwait); `saved_mask` is its own.
+    lent: bool
     alt_sp: u64
     alt_size: u64
     task: u64
@@ -821,9 +823,23 @@ fn copy_fd(p: Proc, fd: u64) -> Fd {
     Fd { kind: p.fds[fd].kind, node: p.fds[fd].node, pos: 0, flags: p.fds[fd].flags, text: p.fds[fd].text.clone(), cell: p.fds[fd].cell, cloexec: false }
 }
 
-fn open(mut p: Proc, raw: str, how: u64, mode: u64) -> u64 needs { Hw, std.Unsafe } {
+fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
+    // O_PATH (0x200000) only names a file: nothing is made, cut short, read or written through it.
+    let named = asked & 0x200000 != 0
+    let how = if named { asked & 0x2B0000 } else { asked }
     let path = resolve(p, raw, true)
+    if how & 0x20000 != 0 || how & 0xC0 == 0xC0 {
+        // O_NOFOLLOW, or "only if it is new": a link in the last place is not followed.
+        let flat = resolve(p, raw, false)
+        if p.disk.index.lookup(flat) is .Some(n) {
+            if p.disk.nodes[n].mode & 0xF000 == 0xA000 {
+                if !may_reach(p, flat) { return fault_code(EACCES) }
+                if !named { return fault_code(if how & 0x20000 != 0 && how & 0xC0 != 0xC0 { 40 } else { EEXIST }) }
+                path = flat
+            }
+        }
+    }
     if path == "/dev/ptmx" || path == "/dev/pts/ptmx" { return pty_new(mut p, how) }
     if pty_named(p, path) != NONE { return pty_slave(mut p, pty_named(p, path), how) }
     if path == "/dev/tty" {
@@ -850,9 +866,9 @@ fn open(mut p: Proc, raw: str, how: u64, mode: u64) -> u64 needs { Hw, std.Unsaf
             if how & 0xC0 == 0xC0 { return fault_code(EEXIST) }
             // The file's mode decides, for anyone but root: reading, writing, cutting it short.
             let want = (if how & 3 != 1 { 4 } else { 0 }) | (if writes || how & 0x200 != 0 { 2 } else { 0 })
-            if how & 0x200000 == 0 && !may(p, n, want) { return fault_code(EACCES) }
+            if !named && !may(p, n, want) { return fault_code(EACCES) }
             // A socket's file is only a name to connect to.
-            if p.disk.nodes[n].mode & 0xF000 == 0xC000 && how & 0x200000 == 0 { return fault_code(ENXIO) }
+            if p.disk.nodes[n].mode & 0xF000 == 0xC000 && !named { return fault_code(ENXIO) }
             let folder = is_dir(p.disk, n)
             if folder && writes { return fault_code(EISDIR) }
             if !folder && how & 0x10000 != 0 { return fault_code(ENOTDIR) }
@@ -874,12 +890,16 @@ fn open(mut p: Proc, raw: str, how: u64, mode: u64) -> u64 needs { Hw, std.Unsaf
     }
 }
 
+/// Whether an open file may be read: not one opened only for writing, nor one that only names a file (O_PATH).
+fn can_read(p: Proc, fd: u64) -> bool { p.fds[fd].flags & 3 != 1 && p.fds[fd].flags & 0x200000 == 0 }
+
 fn read_fd(mut p: Proc, fd: u64, at: u64, len: u64, from: u64) -> u64 needs { Hw, std.Unsafe } {
     if !fd_ok(p, fd) { return fault_code(EBADF) }
     let pos = if from != NONE { from } else if p.fds[fd].cell != NONE { p.cells[p.fds[fd].cell] } else { 0 }
     let got = 0u64
     match p.fds[fd].kind {
         .File => {
+            if !can_read(p, fd) { return fault_code(EBADF) }
             let n = p.fds[fd].node
             let size = p.disk.nodes[n].size
             got = if pos < size { least(len, size - pos) } else { 0 }
@@ -1051,7 +1071,7 @@ fn stat_fd(mut p: Proc, fd: u64, at: u64, wide: bool) -> u64 needs { Hw, std.Uns
 }
 
 fn list_dir(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
-    if !fd_ok(p, fd) { return fault_code(EBADF) }
+    if !fd_ok(p, fd) || !can_read(p, fd) { return fault_code(EBADF) }
     let dir = p.disk.nodes[p.fds[fd].node].path.clone()
     if dir.is_empty() { return 0 }
     let under = if dir == "/" { "/" } else { "$dir/" }
@@ -1299,7 +1319,7 @@ fn spawn_thread(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u
     if how & 0x1000000 != 0 { let _ = store32(mut p, child_tid, tid) }
     let t = Thread {
         ctx, tid, state: 0, addr: 0, until: 0, clear_tid: if how & 0x200000 != 0 { child_tid } else { 0 },
-        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, alt_sp: 0, alt_size: 0, task: p.task,
+        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, lent: false, alt_sp: 0, alt_size: 0, task: p.task,
     }
     for i in 0..p.threads.len() {
         if p.threads[i].state == 3 {
@@ -1325,6 +1345,7 @@ fn end_thread(mut p: Proc, mut con: Con, code: u64) needs { Hw, std.Unsafe } {
 fn read_link(mut p: Proc, raw: str, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, false)
+    if !may_reach(p, path) { return fault_code(EACCES) }
     let faked = proc_link(p, path)
     let link = if !faked.is_empty() { faked } else {
         match p.disk.index.lookup(path) { .Some(n) => p.disk.nodes[n].link.clone(), .None => return fault_code(ENOENT) }
@@ -1527,6 +1548,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             let fd = e & 0xFFFFFFFF
             if !fd_ok(p, fd) { return fault_code(EBADF) }
             match p.fds[fd].kind { .File => {}, _ => return fault_code(19) }
+            if p.fds[fd].flags & 0x200000 != 0 { return fault_code(EBADF) }
+            if !can_read(p, fd) { return fault_code(EACCES) }
             if f % PAGE != 0 || f > 0x10000000000 { return fault_code(EINVAL) }
             map(mut p, a, b, c & 7, d, p.fds[fd].node, f)
         },
@@ -1688,6 +1711,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 },
                 3 => p.fds[a].flags,
                 4 => {
+                    if p.fds[a].flags & 0x200000 != 0 { return fault_code(EBADF) }
                     p.fds[a].flags = (p.fds[a].flags & 3) | (c - (c & 3))
                     0
                 },
@@ -1701,11 +1725,13 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             // utimensat: only the modification time is kept. No path means the open file `a`.
             let n2 = NONE
             if b == 0 {
-                if !fd_ok(p, a) { return fault_code(EBADF) }
+                if !fd_ok(p, a) || p.fds[a].flags & 0x200000 != 0 { return fault_code(EBADF) }
                 match p.fds[a].kind { .File | .Dir => n2 = p.fds[a].node, _ => return 0 }
             } else {
                 let path = at_path(mut p, a, b)
-                let .Some(found) = p.disk.index.lookup(resolve(p, path, d & 0x100 == 0)) else { return exists(p, path) }
+                let full = resolve(p, path, d & 0x100 == 0)
+                let .Some(found) = p.disk.index.lookup(full) else { return exists(p, path) }
+                if !may_reach(p, full) { return fault_code(EACCES) }
                 n2 = found
             }
             if euid(p) != 0 && p.disk.nodes[n2].uid != euid(p) && !may(p, n2, 2) { return fault_code(EACCES) }
@@ -1749,6 +1775,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         77 | 285 => {
             if !fd_ok(p, a) { return fault_code(EBADF) }
             match p.fds[a].kind { .File => {}, _ => return 0 }
+            if p.fds[a].flags & 0x200000 != 0 { return fault_code(EBADF) }
             if p.fds[a].flags & 3 == 0 { return fault_code(EINVAL) }
             let node = p.fds[a].node
             if n == 77 {
@@ -1805,7 +1832,9 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             // chmod and fchmodat: the permission bits are kept, mostly for the "may run this" bit.
             let path = if n == 90 { load_text(mut p, a) } else { at_path(mut p, a, b) }
             let bits = if n == 90 { b } else { c }
-            let .Some(node) = p.disk.index.lookup(resolve(p, path, true)) else { return exists(p, path) }
+            let full = resolve(p, path, true)
+            let .Some(node) = p.disk.index.lookup(full) else { return exists(p, path) }
+            if !may_reach(p, full) { return fault_code(EACCES) }
             // Only the owner, or root, changes a file's mode.
             if euid(p) != 0 && p.disk.nodes[node].uid != euid(p) { return fault_code(EPERM) }
             p.disk.nodes[node].mode = (p.disk.nodes[node].mode & 0xF000) | (bits & 0xFFF)
@@ -1813,7 +1842,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             0
         },
         91 => {
-            if !fd_ok(p, a) { return fault_code(EBADF) }
+            if !fd_ok(p, a) || p.fds[a].flags & 0x200000 != 0 { return fault_code(EBADF) }
             let file = match p.fds[a].kind { .File | .Dir => true, _ => false }
             if file && euid(p) != 0 && p.disk.nodes[p.fds[a].node].uid != euid(p) { return fault_code(EPERM) }
             if file {
@@ -1829,14 +1858,19 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             chown(mut p, node, if n == 260 { c } else { b }, if n == 260 { d } else { c })
         },
         93 => {
-            if !fd_ok(p, a) { return fault_code(EBADF) }
+            if !fd_ok(p, a) || p.fds[a].flags & 0x200000 != 0 { return fault_code(EBADF) }
             match p.fds[a].kind { .File | .Dir => chown(mut p, p.fds[a].node, b, c), _ => 0 }
         },
         132 | 235 => {
             let path = load_text(mut p, a)
             exists(p, path)
         },
-        137 | 138 => stat_fs(mut p, b),
+        137 => {
+            let path = load_text(mut p, a)
+            let there = exists(p, path)
+            if there != 0 { there } else { stat_fs(mut p, b) }
+        },
+        138 => if fd_ok(p, a) { stat_fs(mut p, b) } else { fault_code(EBADF) },
         79 => {
             let s = "${seen(p, p.cwd)}\x00"
             if b < s.len() { return fault_code(34) }
@@ -2091,11 +2125,12 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if i >> 63 == 0 && b == 1 && c == 30 { value = if p.net.socks[i].state == 3 { 1 } else { 0 } }
             if i >> 63 == 0 && b == 1 && c == 3 { value = if p.net.socks[i].tcp { 1 } else { 2 } }
             if unix_obj(p, a) != NONE && b == 1 && c == 17 {
-                // SO_PEERCRED: who is at the other end. Everyone here is root; the process id is the asker's own.
+                // SO_PEERCRED: who was at the other end when it connected (or, for a listener, who listens).
+                let o = unix_obj(p, a)
                 if !ready(mut p, d, 12, true) || !ready(mut p, e, 4, true) { return fault_code(EFAULT) }
-                poke32(d, p.tasks[p.task].pid.to_u32())
-                poke32(d + 4, 0)
-                poke32(d + 8, 0)
+                poke32(d, p.objs[o].who_pid.to_u32())
+                poke32(d + 4, p.objs[o].who_uid.to_u32())
+                poke32(d + 8, p.objs[o].who_gid.to_u32())
                 poke32(e, 12)
                 return 0
             }
@@ -2140,6 +2175,14 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             0
         },
         302 => {
+            // Another process's limits are its own user's business.
+            let who = a & 0xFFFFFFFF
+            if who != 0 && who != p.tasks[p.task].pid {
+                let k = NONE
+                for i in 0..p.tasks.len() { if p.tasks[i].used && p.tasks[i].pid == who { k = i } }
+                if k == NONE { return fault_code(ESRCH) }
+                if euid(p) != 0 && p.tasks[k].ruid != p.tasks[p.task].ruid { return fault_code(EPERM) }
+            }
             if d == 0 { return 0 }
             let cur = match b { 3 => STACK_SIZE, 7 => 20000, _ => NONE }
             if store(mut p, d, cur) && store(mut p, d + 8, if b == 7 { 20000 } else { NONE }) { 0 } else { fault_code(EFAULT) }
@@ -2365,7 +2408,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     p.main = k
     p.fg = pid
     let bad = exec(mut p, path, argv, env)
-    let t = Thread { ctx, tid: pid, state: 0, addr: 0, until: 0, clear_tid: 0, mask: 0, pending: 0, saved_mask: 0, alt_sp: 0, alt_size: 0, task: k }
+    let t = Thread { ctx, tid: pid, state: 0, addr: 0, until: 0, clear_tid: 0, mask: 0, pending: 0, saved_mask: 0, lent: false, alt_sp: 0, alt_size: 0, task: k }
     let slot = NONE
     for i in 0..p.threads.len() { if p.threads[i].state == 3 && slot == NONE { slot = i } }
     if slot == NONE {
@@ -2452,7 +2495,14 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
             let b = peek64(p.ctx + 32)
             let c = peek64(p.ctx + 24)
             let d = peek64(p.ctx + 80)
-            let r = syscall(mut p, mut con, n, a, b, c, d, peek64(p.ctx + 64), peek64(p.ctx + 72))
+            let e = peek64(p.ctx + 64)
+            let f = peek64(p.ctx + 72)
+            let bad = !again && !lend_mask(mut p, n, d, e, f)
+            let r = if bad { fault_code(EFAULT) } else { syscall(mut p, mut con, n, a, b, c, d, e, f) }
+            if r != BLOCK && p.threads[i].lent {
+                p.threads[i].mask = p.threads[i].saved_mask
+                p.threads[i].lent = false
+            }
             if r == BLOCK {
                 if p.threads[i].state == 0 { p.threads[i].state = 4 }
                 if p.threads[i].state == 4 { p.rr_stuck += 1 } else { p.rr_stuck = 0 }

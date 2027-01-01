@@ -38,13 +38,14 @@ fn deliver(mut p: Proc, mut con: Con, j: u64, sig: u64, addr: u64, trap: u64, er
     let act = p.acts[sig]
     let ctx = p.threads[j].ctx
     let state = p.threads[j].state
-    let before = if state == 5 { p.threads[j].saved_mask } else { p.threads[j].mask }
+    let before = if state == 5 || p.threads[j].lent { p.threads[j].saved_mask } else { p.threads[j].mask }
     if state == 1 || state == 2 || state == 4 || state == 5 {
         // It was waiting inside a system call. That call ends now with EINTR, or runs again after the handler.
         let again = act.flags & SA_RESTART != 0 && restartable(peek64(ctx)) && (state == 4 || (state == 1 && p.threads[j].until == NONE))
         if again { poke64(ctx + 128, peek64(ctx + 128) - 2) } else { poke64(ctx, fault_code(EINTR)) }
         p.threads[j].state = 0
     }
+    p.threads[j].lent = false
     let sp = peek64(ctx + 56)
     let alt_sp = p.threads[j].alt_sp
     let alt_size = p.threads[j].alt_size
@@ -198,6 +199,26 @@ fn sig_mask(mut p: Proc, how: u64, new: u64, old: u64) -> u64 needs { Hw, std.Un
 }
 
 /// rt_sigsuspend and pause: sleep with a different mask until a handler has run.
+/// ppoll, pselect6 and epoll_pwait wait under a mask of their own, so that a signal blocked until then can end
+/// the wait, and no moment is left in which it could be missed. sshd collects its children this way.
+/// False if the mask cannot be read.
+fn lend_mask(mut p: Proc, n: u64, d: u64, e: u64, f: u64) -> bool needs { Hw, std.Unsafe } {
+    let at = match n { 271 => d, 281 | 441 => e, 270 => f, _ => 0 }
+    if at == 0 { return true }
+    if n == 270 {
+        // pselect6 passes a pair: where the mask is, and its size.
+        if !ready(mut p, at, 16, false) { return false }
+        at = peek64(at)
+        if at == 0 { return true }
+    }
+    if !ready(mut p, at, 8, false) { return false }
+    let j = p.cur
+    p.threads[j].saved_mask = p.threads[j].mask
+    p.threads[j].mask = peek64(at) & (NONE - UNMASKABLE)
+    p.threads[j].lent = true
+    true
+}
+
 fn sig_suspend(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
     let j = p.cur
     let mask = p.threads[j].mask

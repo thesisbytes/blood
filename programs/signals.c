@@ -13,6 +13,9 @@
 #include <semaphore.h>
 #include <ucontext.h>
 #include <sys/epoll.h>
+#include <sys/select.h>
+#include <sys/wait.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 
 static int fail(const char *what) { printf("signals: FAILED at %s (errno %d)\n", what, errno); return 1; }
@@ -115,5 +118,22 @@ int main(void) {
     signal(SIGUSR1, SIG_IGN); raise(SIGUSR1);
     if (kill(getpid(), 0) || pthread_kill(pthread_self(), 0)) return fail("signal 0 checks existence");
     if (sigaction(SIGKILL, &sa, 0) != -1) return fail("SIGKILL cannot be caught");
+    // A signal blocked everywhere but inside the wait ends the wait, whether it came before or during it.
+    sigset_t block, was, open_, now; sigemptyset(&open_); sigemptyset(&block); sigaddset(&block, SIGUSR2);
+    struct sigaction na = { 0 }; na.sa_sigaction = note; na.sa_flags = SA_SIGINFO | SA_RESTART; sigaction(SIGUSR2, &na, 0); sigprocmask(SIG_BLOCK, &block, &was);
+    int ep2 = epoll_create1(0), ready = eventfd(1, 0); struct epoll_event out; struct timespec five = { 5, 0 };
+    for (int k = 0; k < 6; k++) {
+        got = 0; long t0 = ms(); pid_t kid = 0;
+        if (k < 3) raise(SIGUSR2); else if (!(kid = fork())) { usleep(200000); kill(getppid(), SIGUSR2); _exit(0); }
+        if (got) return fail("the block");
+        int r = k % 3 == 0 ? ppoll(0, 0, &five, &open_) : k % 3 == 1 ? pselect(0, 0, 0, 0, &five, &open_) : epoll_pwait(ep2, &out, 1, 5000, &open_);
+        if (r != -1 || errno != EINTR || got != SIGUSR2 || ms() - t0 > 3000) return fail("a wait with its own mask");
+        sigprocmask(0, 0, &now); if (!sigismember(&now, SIGUSR2)) return fail("the mask after such a wait");
+        if (kid) waitpid(kid, 0, 0);
+    }
+    got = 0; struct pollfd pf = { ready, POLLIN, 0 }; sigset_t shut; sigfillset(&shut);
+    if (ppoll(&pf, 1, &five, &shut) != 1) return fail("ppoll with something ready");
+    sigprocmask(0, 0, &now); if (sigismember(&now, SIGTERM)) return fail("the mask after a wait that was ready");
+    sigprocmask(SIG_SETMASK, &was, 0);
     puts("signals: all good"); return 0;
 }

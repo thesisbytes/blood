@@ -92,6 +92,10 @@ fn ids_call(mut p: Proc, n: u64, a: u64, b: u64, c: u64) -> u64 needs { Hw, std.
     let x = a & keep
     let y = b & keep
     let z = c & keep
+    let sets = n == 105 || n == 106 || n == 113 || n == 114 || n == 117 || n == 119
+    let two = n != 105 && n != 106
+    let three = n == 117 || n == 119
+    if sets && (too_big(x) || (!two && x == keep) || (two && too_big(y)) || (three && too_big(z))) { return fault_code(EINVAL) }
     match n {
         102 => t.ruid,
         104 => t.rgid,
@@ -187,9 +191,14 @@ fn chroot(mut p: Proc, raw: str) -> u64 needs { Hw } {
     0
 }
 
+/// The keep drive has 24 bits for a user or a group; a bigger one would come back as somebody else, root even.
+/// 0xFFFFFFFF is not an id: it means "leave it".
+fn too_big(id: u64) -> bool { id & 0xFFFFFFFF > 0xFFFFFF && id & 0xFFFFFFFF != 0xFFFFFFFF }
+
 /// chown and its relatives: only root gives files away. -1 leaves an id as it is.
 fn chown(mut p: Proc, n: u64, uid: u64, gid: u64) -> u64 {
     if euid(p) != 0 { return fault_code(EPERM) }
+    if too_big(uid) || too_big(gid) { return fault_code(EINVAL) }
     if uid & 0xFFFFFFFF != 0xFFFFFFFF { p.disk.nodes[n].uid = uid & 0xFFFFFFFF }
     if gid & 0xFFFFFFFF != 0xFFFFFFFF { p.disk.nodes[n].gid = gid & 0xFFFFFFFF }
     p.disk.changes += 1

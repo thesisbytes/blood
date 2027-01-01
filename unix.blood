@@ -2,7 +2,7 @@
 /// files over them (SCM_RIGHTS), which is how a tmux client hands its terminal to the server.
 ///
 /// A connected pair works exactly like a socketpair (events.blood). Not here: datagram sockets that carry
-/// data, abstract names, and credentials other than "root".
+/// data, abstract names, and credentials sent in a message (SO_PEERCRED works).
 namespace bloodos
 
 const EADDRINUSE: u64 = 98
@@ -59,6 +59,7 @@ fn unix_listen(mut p: Proc, fd: u64) -> u64 {
     if o == NONE { return fault_code(ENOTSOCK) }
     if p.objs[o].peer != NONE { return fault_code(EINVAL) }
     p.objs[o].listening = true
+    sign(mut p, o)
     0
 }
 
@@ -83,6 +84,9 @@ fn unix_connect(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.
     if far == NONE { return fault_code(ENOMEM) }
     p.objs[far].peer = o
     p.objs[o].peer = far
+    p.objs[o].who_pid = p.objs[to].who_pid
+    p.objs[o].who_uid = p.objs[to].who_uid
+    p.objs[o].who_gid = p.objs[to].who_gid
     p.objs[to].queue.push(far)
     p.objs[to].gen += 1
     p.objs[o].gen += 1

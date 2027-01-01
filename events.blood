@@ -40,11 +40,15 @@ struct Obj {
     passed: Vec<Fd>
     pass_at: Vec<u64>
     pass_end: Vec<u64>
+    /// The process, user and group at the far end when it connected; a listener's own (SO_PEERCRED).
+    who_pid: u64
+    who_uid: u64
+    who_gid: u64
 }
 
 fn empty_obj() -> Obj {
     Obj { used: false, readers: 0, writers: 0, gen: 0, count: 0, flag: 0, data: [], head: 0, peer: NONE, closed: false, until: NONE, every: 0, watch: [],
-          name: "", listening: false, queue: [], wrote: 0, took: 0, passed: [], pass_at: [], pass_end: [] }
+          name: "", listening: false, queue: [], wrote: 0, took: 0, passed: [], pass_at: [], pass_end: [], who_pid: 0, who_uid: 0, who_gid: 0 }
 }
 
 fn new_obj(mut p: Proc) -> u64 {
@@ -62,7 +66,15 @@ fn new_obj(mut p: Proc) -> u64 {
     }
     p.objs[o].used = true
     p.objs[o].readers = 1
+    sign(mut p, o)
     o
+}
+
+/// Notes the caller on a local socket, for whoever asks who is there.
+fn sign(mut p: Proc, o: u64) {
+    p.objs[o].who_pid = if has_task(p) { p.tasks[p.task].pid } else { 0 }
+    p.objs[o].who_uid = euid(p)
+    p.objs[o].who_gid = egid(p)
 }
 
 /// Marks a just-made file number close-on-exec if asked, and passes it (or the error) on.

@@ -37,10 +37,14 @@ fn new_disk() -> Disk needs { Hw, std.Unsafe } {
         d.index.insert(d.nodes[i].path.clone(), i)
     }
     for dir in ["/", "/root", "/tmp"] {
-        if d.index.contains(dir) { continue }
-        d.index.insert(dir.clone(), d.nodes.len())
         // /root is root's alone; /tmp is everyone's, and sticky: only a file's owner may remove it.
         let mode: u64 = if dir == "/root" { 0x41C0 } else if dir == "/tmp" { 0x43FF } else { 0x41ED }
+        // The disk image brings these folders with everyday modes; they get the same ones.
+        if d.index.lookup(dir) is .Some(n) {
+            d.nodes[n].mode = mode
+            continue
+        }
+        d.index.insert(dir.clone(), d.nodes.len())
         d.nodes.push(Node { path: dir.clone(), data: 0, size: 0, cap: 0, mode, link: "", ram: true, made: false, gone: false, mtime: d.boot, uid: 0, gid: 0 })
     }
     d
