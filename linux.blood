@@ -538,12 +538,13 @@ fn in_use(p: Proc, n: u64) -> bool {
 /// Saves to the keep drive if anything changed (keep.blood). A file mapped shared and writable can change without
 /// any call, so it counts as changed at every save made while it is mapped.
 fn save_files(mut p: Proc, mut con: Con, must: bool) -> u64 needs { Hw, std.Unsafe } {
-    if p.keep.on && p.keep.fmt != 1 && p.disk.changes != p.keep.saved {
+    // Asked to save (`must`), also look at mappings when nothing else changed: nothing tells us of writes through them.
+    if p.keep.on && (must || p.disk.changes != p.keep.saved) {
         let mapped: Vec<u64> = []
         for v in p.vmas { if v.shared && v.prot & 2 != 0 && v.node != NONE { mapped.push(v.node) } }
         for s in p.spaces { if s.used { for v in s.vmas { if v.shared && v.prot & 2 != 0 && v.node != NONE { mapped.push(v.node) } } } }
         // A number nothing else gets, before or after: a file mapped twice, or a save that failed, must not make it
-        // look unchanged. Unmapping will have to do this too, once writable mappings of files are there.
+        // look unchanged. Unmapping and exit do the same (`wrote_mapped`).
         if !mapped.is_empty() { p.disk.changes += 2 }
         for n in mapped {
             while p.disk.vers.len() <= n { p.disk.vers.push(0) }
@@ -645,12 +646,15 @@ fn overlaps(p: Proc, from: u64, to: u64) -> bool {
     false
 }
 
+/// Added to `how` in `map` when the file was opened for writing.
+const MAY_WRITE: u64 = 0x100000000
+
 fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u64) -> u64 needs { Hw, std.Unsafe } {
     if len == 0 { return fault_code(EINVAL) }
     if len > KBASE { return fault_code(ENOMEM) }
-    // A shared, writable mapping of a file is the file's own pages: what is written there is in the file, and every
+    // A shared mapping of a file open for writing is the file's own pages (also when it is only read from for now): what is written there is in the file, and every
     // process that maps it sees the same bytes. The file must hold its bytes in memory of its own for that.
-    let filed = how & 1 != 0 && node != NONE && prot & 2 != 0
+    let filed = how & 1 != 0 && node != NONE && how & MAY_WRITE != 0
     if filed {
         if p.disk.nodes[node].mode & 0xF000 != 0x8000 { return fault_code(19) }
         if !p.disk.nodes[node].ram && disk_reserve(mut p.disk, node, p.disk.nodes[node].size) != 0 { return fault_code(ENOMEM) }
@@ -697,7 +701,7 @@ fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u6
             return fault_code(ENOMEM)
         }
     }
-    p.vmas.push(Vma { start: at, end: at + size, prot, node: back, off, shared: shared || filed, locked: how & 1 != 0 && node != NONE })
+    p.vmas.push(Vma { start: at, end: at + size, prot, node: back, off, shared: shared || filed, locked: how & 1 != 0 && node != NONE && !filed })
     at
 }
 
@@ -1102,7 +1106,9 @@ fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Uns
     }
 }
 
-/// Whether an open file may be read: not one opened only for writing, nor one that only names a file (O_PATH).
+/// Whether an open file may be written, and whether it may be read: not one opened only for writing, nor one that only names a file (O_PATH).
+fn can_write(p: Proc, fd: u64) -> bool { (p.fds[fd].flags & 3 == 1 || p.fds[fd].flags & 3 == 2) && p.fds[fd].flags & 0x200000 == 0 }
+
 fn can_read(p: Proc, fd: u64) -> bool { p.fds[fd].flags & 3 != 1 && p.fds[fd].flags & 0x200000 == 0 }
 
 fn read_fd(mut p: Proc, fd: u64, at: u64, len: u64, from: u64) -> u64 needs { Hw, std.Unsafe } {
@@ -1909,7 +1915,11 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if p.fds[fd].flags & 0x200000 != 0 { return fault_code(EBADF) }
             if !can_read(p, fd) { return fault_code(EACCES) }
             if f % PAGE != 0 || f > 0x10000000000 { return fault_code(EINVAL) }
-            map(mut p, a, b, c & 7, d, p.fds[fd].node, f)
+            // Writing through a shared mapping is writing to the file: only for who opened it for writing. Without this
+            // anyone could change any file they can read.
+            let writes = can_write(p, fd)
+            if d & 1 != 0 && c & 2 != 0 && !writes { return fault_code(EACCES) }
+            map(mut p, a, b, c & 7, (d & 0xFFFFFFFF) | (if writes { MAY_WRITE } else { 0 }), p.fds[fd].node, f)
         },
         10 => {
             if a % PAGE != 0 { return fault_code(EINVAL) }
@@ -2019,6 +2029,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 if i == NONE { return fault_code(ENOMEM) }
                 va = p.vmas[i].end
             }
+            // MS_SYNC: on the drive before it returns, and an error if it is not.
+            if n == 26 && c & 4 != 0 { return save_files(mut p, mut con, true) }
             if n == 27 {
                 let pages = page_up(b) / PAGE
                 if pages > 262144 { return fault_code(ENOMEM) }

@@ -443,6 +443,7 @@ fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, s
     }
     if result == 1 && at != table + table_len { result = 0 }
     // Then the files.
+    let next_bad = 0u64
     at = table
     for _ in 0..count {
         if result != 1 { break }
@@ -464,7 +465,11 @@ fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, s
         let kind = mode & 0xF000
         let len = page_up(size)
         let left_out = false
-        if what == 1 && kind == 0x8000 { for name in k.bad { if name == path { left_out = true } } }
+        // In the same order as they were noted, so only the next one can be it.
+        if what == 1 && kind == 0x8000 && next_bad < k.bad.len() && k.bad[next_bad] == path {
+            left_out = true
+            next_bad += 1
+        }
         if what == 2 {
             for r in runs { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = k.map[b] | IN_BEFORE } }
         } else if left_out {

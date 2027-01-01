@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots BloodOS in QEMU three ways (BIOS, UEFI, with a disk of Linux programs), types at the shell, checks the answers."""
-import shutil, struct, re, subprocess, sys, time, os, socket, tempfile
+import shutil, struct, re, subprocess, sys, time, os, socket, tempfile, threading
 PROMPT = b"blood> \x1b[0m"
 # A sign-in code the length of a real one, pasted with the markers a terminal wraps a paste in.
 PASTE = b"abcDEF0123456789-_" * 12
@@ -74,11 +74,14 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model"):
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps")
+for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
             specs.append(f"/bin/{prog}=build/t/{prog}"); break
-if len(specs) == 16:
+# With a compiler here every program must build: a part left out quietly looks like a part that passed.
+if shutil.which("cc") and len(specs) != len(PROGS): print("FAIL: a test program does not compile"); good = False
+if len(specs) == len(PROGS):
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs, "/bin/sync=@hello"], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("size", b"size: "), ("sync", b"sync: there is no keep drive"), ("missing", b"system call"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
@@ -86,7 +89,7 @@ if len(specs) == 16:
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
                   ("hostile storm", b"hostile: storm survived"), ("hostile names", b"hostile: names stopped in time"), ("hello", b"hello from a Linux program!"),
-                  ("procs", b"procs: 30/30 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("trap memory", b"arena_out_of_memory"), ("mem", b"heap: "), ("trap memory", b"clotted, and restarted"), ("hello", b"hello from a Linux program!"), ("ptys careless", b""), ("users", b"users: 38/38 passed"), ("ptys bigwrite", b"bigwrite: wrote 100000 of 100000"), ("ptys bigwritev", b"bigwritev: wrote 100000 of 100000"), ("serve self", b"serve: 20/20 passed"), ("serve nocard", b"connect unreachable, datagram harmless"), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
+                  ("maps", b"maps: 37 of 37 right"), ("procs", b"procs: 30/30 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("trap memory", b"arena_out_of_memory"), ("mem", b"heap: "), ("trap memory", b"clotted, and restarted"), ("hello", b"hello from a Linux program!"), ("ptys careless", b""), ("users", b"users: 38/38 passed"), ("ptys bigwrite", b"bigwrite: wrote 100000 of 100000"), ("ptys bigwritev", b"bigwritev: wrote 100000 of 100000"), ("serve self", b"serve: 20/20 passed"), ("serve nocard", b"connect unreachable, datagram harmless"), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
                   ("procs", b"procs: 30/30 passed"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
@@ -394,6 +397,18 @@ if len(specs) == 16:
         if not whole: print("     cut at write", n, "of the upgrade:", back[-300:])
         cuts += 1; n += every
     step("power cut at a write of the upgrade, %d places: whole in one format or the other" % cuts, whole and cuts >= 3)
+    # Writes through a mapping are on the drive once fsync, msync or sync said so, with the plug pulled at some moment.
+    lost = []
+    for how in ("fsync", "msync", "sync"):
+        blank(32); last = 0
+        for i in range(3):
+            o = keep_run(["maps check"], kill=("maps sync " + how, b"maps: synced", .2 + random.random() * .5)); m = re.search(rb"maps: has (\d+) to", o)
+            if not m or int(m[1]) < last or b"trap:" in o: lost.append((how, i, last, o[-200:]))
+            last = max([last] + [int(x) for x in re.findall(rb"maps: synced (\d+)\r", o)])
+        o = keep_run(["maps check"]); m = re.search(rb"maps: has (\d+) to", o)
+        if not m or int(m[1]) < last or last < 2: lost.append((how, "end", last, o[-200:]))
+    if lost: print("     mapped writes lost:", lost)
+    step("writes through a mapping are kept once fsync, msync or sync said so", not lost)
     # The model: files changed one system call at a time, the plug pulled at a random moment, and what comes back must be
     # the result of some step, not earlier than the last sync the program reported.
     rounds = 0
@@ -529,7 +544,7 @@ if b"/bin/claude" in head:
     if b"/bin/python3" in head: daily += [("python3 -c 'import sqlite3; c = sqlite3.connect(\"/root/w.db\"); m = c.execute(\"pragma journal_mode=wal\").fetchone()[0]; c.execute(\"create table t(x)\"); [c.execute(\"insert into t values(?)\", (i,)) for i in range(500)]; c.commit(); d = sqlite3.connect(\"/root/w.db\"); print(m, *d.execute(\"select count(*), sum(x) from t\").fetchone())'", b"wal 500 124750\r\n")]
     # The everyday commands about the machine, from a shell: df with the real size, free, uptime, top seeing a busy program, timeout stopping one.
     if b"/bin/top" in head and b"/bin/timeout" in head:
-        daily += [("bash -c 'exec 2>/dev/null; m=$(df -m / | tail -1 | tr -s \" \" | cut -d\" \" -f2); [ $m -gt 500 ] && echo -n df-right; (while :; do :; done) & sleep 2; echo -n \" $(free | grep -c Mem:) $(uptime | grep -c load) $(top -b -n 1 | grep -c \" [5-9][0-9]% bash\") \"; kill $!; timeout 1 sleep 9; echo stopped=$?'",
+        daily += [("bash -c 'exec 2>/dev/null; m=$(df -m / | tail -1 | tr -s \" \" | cut -d\" \" -f2); [ $m -gt 500 ] && echo -n df-right; (while :; do :; done) & sleep 2; echo -n \" $(free | grep -c Mem:) $(uptime | grep -c load) $(top -b -n 1 | grep -cE \" ([5-9][0-9]|100)% bash\") \"; kill $!; timeout 1 sleep 9; echo stopped=$?'",
                    b"df-right 1 1 1 stopped=143\r\n")]
     # Every folder lists itself and the one above it first.
     daily += [("bash -c 'mkdir /tmp/dots && cd /tmp/dots && touch x && echo $(ls -a | tr \"\\n\" \" \")'", b". .. x\r\n")]

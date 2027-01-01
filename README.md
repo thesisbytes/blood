@@ -72,8 +72,8 @@ is many times faster with KVM. It is the kind of port QEMU holds back for a slow
 so nothing is lost; `BLOODOS_CONSOLE=serial` uses the serial port alone.
 A serial terminal that stops reading (a phone that dropped off) holds up only the program writing to it:
 output waits in a queue, and everything else, in front or behind, keeps running.
-Not there: flow control (Ctrl-S), signalfd (so `script` does not start), flock does nothing, and a shared
-writable mapping of a file is refused (ENODEV) rather than silently being a private copy.
+Not there: flow control (Ctrl-S), signalfd (so `script` does not start), and file locks: every lock is
+granted to everyone, so two programs writing to one SQLite database lose data without an error.
 
 Ctrl-C stops a program, or reaches it as SIGINT or as a key if it asks for that. Ctrl-C three times within
 a second always stops it, whatever it does with the key.
@@ -155,8 +155,9 @@ reboot or a kernel trap. With one (next section), they come back.
   stays in memory only, and it says so.
 - Files from `disk.img` are never changed in place: the first write to one copies it.
 - A deleted file stays readable by whatever still has it open or mapped.
-- Not supported: hard links, and writing to a file through a shared memory mapping (asking for one is
-  refused with ENODEV).
+- A shared mapping of a file open for writing is the file itself: writes show in every process, and are on the keep
+  drive after fsync, msync(MS_SYNC) or sync.
+- Not supported: hard links.
 
 ## The keep drive: files that survive a restart
 
