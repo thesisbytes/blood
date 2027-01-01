@@ -72,8 +72,10 @@ is many times faster with KVM. It is the kind of port QEMU holds back for a slow
 so nothing is lost; `BLOODOS_CONSOLE=serial` uses the serial port alone.
 A serial terminal that stops reading (a phone that dropped off) holds up only the program writing to it:
 output waits in a queue, and everything else, in front or behind, keeps running.
-Not there: flow control (Ctrl-S), signalfd (so `script` does not start), and file locks: every lock is
-granted to everyone, so two programs writing to one SQLite database lose data without an error.
+File locks are kept: fcntl's by byte range (held by a process, or by an open file) and flock's, with waiting,
+EINTR and EDEADLK. Several programs can write to one SQLite database.
+
+Not there: flow control (Ctrl-S), signalfd (so `script` does not start).
 
 Ctrl-C stops a program, or reaches it as SIGINT or as a key if it asks for that. Ctrl-C three times within
 a second always stops it, whatever it does with the key.

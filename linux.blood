@@ -123,6 +123,9 @@ struct Proc {
     unanswered: u64
     /// Keys typed while a program ran and never read by it: the prompt takes them next, as a shell would.
     ahead: Vec<u8>
+    /// File locks and who waits for whom (locks.blood).
+    locks: Vec<Lock>
+    lock_waits: Vec<LockWait>
     /// The console's VMIN and VTIME: how many bytes a raw read waits for, and for how many tenths of a second.
     vmin: u64
     vtime: u64
@@ -2120,19 +2123,13 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                     p.fds[a].flags = (p.fds[a].flags & 3) | (c - (c & 3))
                     0
                 },
-                // F_GETLK and its open-file kind: "would this lock be refused?" There are no locks here, so nothing
-                // is in the way, and the answer must say so: left as asked, it reads as "someone holds it" (SQLite then waits for ever).
-                5 | 36 => {
-                    if !ready(mut p, c, 32, true) { return fault_code(EFAULT) }
-                    poke16(c, 2)
-                    0
-                },
+                5 | 6 | 7 | 36 | 37 | 38 => lock_call(mut p, a, b, c),
                 _ => 0,
             }
         },
         // 221 is fadvise64: only a hint.
-        // 73 is flock: one program at a time runs here, and whole-file locks between its processes are not kept.
-        157 | 273 | 221 | 73 => 0,
+        73 => if fd_ok(p, a) { flock_call(mut p, a, b) } else { fault_code(EBADF) },
+        157 | 273 | 221 => 0,
         280 => {
             // utimensat: only the modification time is kept. No path means the open file `a`.
             let n2 = NONE
@@ -2715,7 +2712,7 @@ fn new_proc(move disk: Disk, move net: Net, move keep: Keep) -> Proc needs { Hw,
     let p = Proc {
         ctx: 0, threads: [], cur: 0, next_tid: 100, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: move disk, net: move net, keep: move keep, ptys: [], objs: [], tasks: [], spaces: [], task: 0, space: NONE, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
         brk_base: 0, brk: 0, top: 0x500000000000, alive: false, code: 0, trace: false, errors: false, only: [], raw: false, escape: 0, typed: [],
-        calls: 0, faults: 0, boot_time: 0, main: NONE, words: boot_words(), asking: false, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, ahead: [], vmin: 1, vtime: 0,
+        calls: 0, faults: 0, boot_time: 0, main: NONE, words: boot_words(), asking: false, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, ahead: [], locks: [], lock_waits: [], vmin: 1, vtime: 0,
     }
     p.boot_time = p.disk.boot
     p
@@ -3014,6 +3011,16 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
         }
         // A program may catch its own faults.
         let sig = fault_signal(why)
+        if why == 14 && addr < KBASE {
+            // Inside a shared mapping of a file, allowed by the mapping, but past where the file ends: the fault is
+            // the file's, not the program's address, and Linux calls that SIGBUS.
+            let vi = vma_at(p, addr)
+            if vi != NONE {
+                let v = p.vmas[vi]
+                let allowed = v.prot != 0 && (err & 2 == 0 || v.prot & 2 != 0) && (err & 16 == 0 || v.prot & 4 != 0)
+                if allowed && v.shared && v.node != NONE && v.off + (page_down(addr) - v.start) + PAGE > p.disk.nodes[v.node].cap { sig = 7 }
+            }
+        }
         if p.acts[sig].handler > 1 && p.threads[i].mask & sig_bit(sig) == 0 {
             if p.errors || p.trace { paint(mut con, DIM, "[linux] ${p.threads[i].tid}: fault $why at ${hex(addr)}, code ${hex(peek64(p.ctx + 128))}, error $err, handed to the program as signal $sig\n") }
             let _ = deliver(mut p, mut con, i, sig, addr, why, err)

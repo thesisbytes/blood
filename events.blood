@@ -110,6 +110,8 @@ fn close_fd(mut p: Proc, fd: u64) needs { Hw, std.Unsafe } {
     let o = p.fds[fd].node
     let cell = p.fds[fd].cell
     p.fds[fd] = closed_fd()
+    // A process's own locks on a file go when it closes any number it has for that file.
+    match kind { .File | .Dir => locks_drop(mut p, 0, p.tasks[p.task].pid, o), _ => {} }
     // Epoll sets stop watching a closed file number.
     for i in 0..p.objs.len() {
         if !p.objs[i].used || p.objs[i].watch.is_empty() { continue }
@@ -122,7 +124,11 @@ fn close_fd(mut p: Proc, fd: u64) needs { Hw, std.Unsafe } {
 
 /// Lets go of what one file number referred to. Also used for open files that were in flight on a socket.
 fn release(mut p: Proc, kind: Kind, o: u64, cell: u64) needs { Hw, std.Unsafe } {
-    if cell != NONE { p.cell_refs[cell] -= 1 }
+    if cell != NONE {
+        p.cell_refs[cell] -= 1
+        // The last number for this open file: the locks the open file held go with it.
+        if p.cell_refs[cell] == 0 { locks_drop(mut p, 1, cell, NONE) }
+    }
     match kind {
         .Net => sock_close(mut p.net, o),
         .PtyM => pty_close(mut p, true, o),
