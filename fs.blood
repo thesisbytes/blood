@@ -138,9 +138,10 @@ fn new_disk() -> Disk needs { Hw, std.Unsafe } {
         d.nodes[i].mtime = d.boot
         d.index.insert(d.nodes[i].path.clone(), i)
     }
-    for dir in ["/", "/root", "/tmp"] {
-        // /root is root's alone; /tmp is everyone's, and sticky: only a file's owner may remove it.
-        let mode: u64 = if dir == "/root" { 0x41C0 } else if dir == "/tmp" { 0x43FF } else { 0x41ED }
+    for dir in ["/", "/root", "/tmp", "/dev", "/dev/shm"] {
+        // /root is root's alone; /tmp is everyone's, and sticky: only a file's owner may remove it. So is /dev/shm,
+        // where programs put memory they share by name; like /tmp it is empty at every start and never kept.
+        let mode: u64 = if dir == "/root" { 0x41C0 } else if dir == "/tmp" || dir == "/dev/shm" { 0x43FF } else { 0x41ED }
         // The disk image brings these folders with everyday modes; they get the same ones.
         if d.index.lookup(dir) is .Some(n) {
             d.nodes[n].mode = mode

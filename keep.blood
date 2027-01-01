@@ -282,7 +282,7 @@ fn keep_format(mut k: Keep, d: Disk, old: bool) -> bool needs { Hw, std.Unsafe }
 fn kept(d: Disk, n: u64) -> bool {
     let node = d.nodes[n]
     if node.gone || node.path.is_empty() || node.path == "/" { return false }
-    if node.path == "/tmp" || node.path.starts_with("/tmp/") { return false }
+    if node.path == "/tmp" || node.path.starts_with("/tmp/") || node.path == "/dev/shm" || node.path.starts_with("/dev/shm/") { return false }
     // A socket's name means nothing after a restart.
     if node.mode & 0xF000 == 0xC000 { return false }
     node.made || (node.ram && !is_dir(d, n))

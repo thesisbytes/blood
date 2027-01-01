@@ -567,7 +567,17 @@ fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.U
         }
         if Hw.page_users(page) == 0 {
             poke64(at, (e & FRAME) | f)
-            Hw.flush(base)
+            // The others are gone, and likely from the pages after this one too: up to 15 more in the same table
+            // lose their mark now, each only if nobody else holds it, so that writing on does not fault page by page.
+            let first = (base >> 12) & 511
+            for k in 1..16 {
+                let there = base + k * PAGE
+                if first + k >= 512 || there >= v.end { break }
+                let n = peek64(at + k * 8)
+                if n & 1 == 0 || n & COW == 0 || n & OWNED == 0 || Hw.page_users(KBASE + (n & FRAME)) != 0 { continue }
+                poke64(at + k * 8, (n & FRAME) | f)
+            }
+            Hw.flush(0)
             return true
         }
         if p.task < p.tasks.len() && p.tasks[p.task].svc != 0 && p.tasks[p.task].svc <= p.services.len() && p.services[p.tasks[p.task].svc - 1].memory != 0 {

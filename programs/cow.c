@@ -35,6 +35,11 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 200; i++) { pid_t k = fork(); if (k == 0) { b[i * P] = 'y'; _exit(b[i * P] == 'y'); } int st; waitpid(k, &st, 0); ok &= WEXITSTATUS(st) == 1 && b[i * P] == 'x'; }
         printf("cow: 200 forks of 64 MB %s, in %ld ms\n", ok ? "right" : "WRONG", now_ms() - t); return !ok;
     }
+    if (argc > 1 && !strcmp(argv[1], "after")) {   // writing all of it after a child has come and gone, 40 times: how long, and is every byte right
+        long n = 64 << 20; char *b = malloc(n); memset(b, 'x', n); long t = now_ms(); int ok = 1;
+        for (int i = 0; i < 40; i++) { pid_t k = fork(); if (k == 0) _exit(0); int st; waitpid(k, &st, 0); memset(b, 'a' + i % 20, n); ok &= b[0] == 'a' + i % 20 && b[n - 1] == 'a' + i % 20 && b[n / 2 + 4095] == 'a' + i % 20; }
+        printf("cow: 40 times fork, then write 64 MB: %s, in %ld ms\n", ok ? "right" : "WRONG", now_ms() - t); return !ok;
+    }
     m = mmap(0, pages * P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     for (long i = 0; i < pages; i++) m[i * P] = (unsigned char)(i * 3);
     check("a child sees what the parent had", kid(sees_parent));

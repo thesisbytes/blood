@@ -88,7 +88,7 @@ if len(specs) == len(PROGS):
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("size", b"size: "), ("sync", b"sync: there is no keep drive"), ("missing", b"system call"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
                   ("hostile", b"hostile: 40/40 refused"), ("hostile jump", b"crashed: fault 14"), ("hostile reserve", b"hostile: a user filled the disk as far as it may, and root still has room"), ("df", b"disk: 0 KiB used of"),
-                  ("cow", b"cow: 10/10 passed"), ("cow many", b"cow: 200 forks of 64 MB right"),
+                  ("cow", b"cow: 10/10 passed"), ("cow many", b"cow: 200 forks of 64 MB right"), ("cow after", b"cow: 40 times fork, then write 64 MB: right"),
                   ("cowx tree 1 1", b"TREE bad 0"), ("cowx threads", b"THREADS bad 0 alarms yes"), ("cowx holders 60", b"HOLDERS 60 bad 0"), ("cowx chain 50", b"CHAIN 50 bad 0"),
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
@@ -160,6 +160,9 @@ if len(specs) == len(PROGS):
     good &= boot("NET", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-net.img", "-nic",
                          f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{in1}-:7000,hostfwd=tcp:127.0.0.1:{in2}-:7001,hostfwd=udp:127.0.0.1:{in3}-:7002,hostfwd=udp:127.0.0.1:{in4}-:7003"], "512", steps)
     if dns is None: print("   skipped: name lookup (needs root, to answer DNS on port 53)")
+    # A small machine, where running out bites: a user fills it with files and gives them long names; root can still make one.
+    good &= boot("SMALL", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "300", [("cowx deep 40000", b"DEEP root may still make one: yes"), ("hello", b"hello from a Linux program!"),
+                                                                                                  ("bash-less", b"") if False else ("df", b"disk: ")])
     # Programs that start by themselves (docs/services.md): good ones, one that keeps ending, one that floods its log, one that is
     # not root on a port of its own, and files a hostile hand might leave in /etc/services. None of it may trap, and the prompt answers.
     os.makedirs("build/t/services", exist_ok=True)
