@@ -80,6 +80,9 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bigwritev")) {   // the same in three pieces with writev: all of them, in one call
         static char big[100000]; for (int i = 0; i < 100000; i++) big[i] = i % 64 == 63 ? '\n' : '.';
         struct iovec v[3] = {{big, 7}, {big + 7, 60000}, {big + 60007, 39993}};
+        // Refused before anything is printed: a bad address, a negative length (it used to print what lay behind), too many.
+        struct iovec no[2] = {{(void *)8, 5}, {big, (size_t)-5}};
+        if (writev(1, no, 1) != -1 || errno != EFAULT || writev(1, no + 1, 1) != -1 || errno != EINVAL || writev(1, v, 1025) != -1 || errno != EINVAL) { puts("bigwritev: a bad list got through"); return 1; }
         long w = writev(1, v, 3); printf("\nbigwritev: wrote %ld of 100000\n", w); return w != 100000;
     }
     setvbuf(stdout, 0, _IONBF, 0);

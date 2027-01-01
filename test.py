@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots BloodOS in QEMU three ways (BIOS, UEFI, with a disk of Linux programs), types at the shell, checks the answers."""
-import shutil, re, subprocess, sys, time, os, socket, tempfile
+import shutil, struct, re, subprocess, sys, time, os, socket, tempfile
 PROMPT = b"blood> \x1b[0m"
 # A sign-in code the length of a real one, pasted with the markers a terminal wraps a paste in.
 PASTE = b"abcDEF0123456789-_" * 12
@@ -298,12 +298,19 @@ if os.path.exists("build/test-disk.img"):
         print("  ", "ok  " if whole else "FAIL", "a reader that stops and then reads slowly loses nothing"); vok = vok and whole
     if vok: vtype(b"flood\r"); vwait(b"yyyy", 60); time.sleep(1); c.sendall(b"\x03"); vok = vwait(PROMPT, 15); print("  ", "ok  " if vok else "FAIL", "Ctrl-C stops a flood")
     p.kill(); p.wait(); good &= vok
-if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(1 << 16):
+def on_disk(img):
+    # The names of every file on a disk image, read from its own table however long that is.
+    with open(img, "rb") as f:
+        n = struct.unpack("<8sQ48x", f.read(64))[1]; table = [struct.unpack("<8Q", f.read(64)) for _ in range(n)]; names = set()
+        for e in table: f.seek(e[0]); names.add(f.read(e[1]))
+    return names
+head = on_disk("disk.img") if os.path.exists("disk.img") else set()
+if b"/bin/claude" in head:
     # Real OpenSSH from this machine, when the disk has sshd and this machine has ssh: a key made for this run only
     # (in build/, never in the repository), a port forwarded on 127.0.0.1, and a second key that must be refused.
     import socket as so3
     ssh_steps, ssh_args = [], []
-    if b"/usr/sbin/sshd" in open("disk.img", "rb").read(1 << 16) and shutil.which("ssh") and shutil.which("ssh-keygen"):
+    if b"/usr/sbin/sshd" in head and shutil.which("ssh") and shutil.which("ssh-keygen"):
         os.makedirs("build/t/ssh", exist_ok=True)
         for k in ("ok", "other"):
             for f in (f"build/t/ssh/{k}", f"build/t/ssh/{k}.pub"):
@@ -332,7 +339,8 @@ if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(
         ssh_steps = [("ps", b"/usr/sbin/sshd"), ("start-sshd", b"/usr/sbin/sshd", over_ssh, b"already running"), ("kill all", b""), ("hello", b"hello from a Linux program"), ("ps", b"nothing is running")]
     # The everyday tools, when the disk has them: Python, and git cloning over http from a repository made for this
     # run and served from this machine (only on 127.0.0.1, only while the suite runs).
-    head = open("disk.img", "rb").read(1 << 18); daily = []
+    daily = []
+    if not ssh_steps: print("   skipped: ssh into it (no sshd on the disk, or no ssh here)")
     if b"/bin/python3" in head: daily += [("python3 -c 'import json, hashlib, subprocess; print(json.dumps([hashlib.sha256(b\"x\").hexdigest()[:8], subprocess.run([\"echo\", \"sub\"], capture_output=True).stdout.decode().strip()]))'", b'["2d711642", "sub"]')]
     if b"/usr/lib/git-core/git-remote-http" in head and shutil.which("git"):
         import http.server, functools

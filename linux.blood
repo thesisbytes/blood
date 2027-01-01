@@ -1648,6 +1648,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if d & 1 == 0 || d & 2 != 0 { return fault_code(ENOMEM) }
             let to = map(mut p, 0, new, prot | 3, 0x22, NONE, 0)
             if to >> 63 == 1 { return to }
+            // Memory nobody may read right now moves too: it is made readable for the copy, and given back or gone after.
+            if prot & 1 == 0 { protect(mut p, a, a + old, prot | 1) }
             let done = 0u64
             while done < old {
                 // Page by page, and only pages the program has touched: the rest read as zeros in both places.
@@ -1655,6 +1657,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 if at != 0 && peek64(at) & 1 != 0 {
                     if !ready(mut p, to + done, PAGE, true) || !ready(mut p, a + done, PAGE, false) {
                         unmap(mut p, to, to + new)
+                        if prot & 1 == 0 { protect(mut p, a, a + old, prot) }
                         return fault_code(ENOMEM)
                     }
                     Hw.copy(to + done, a + done, PAGE)
@@ -1717,13 +1720,21 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         19 | 20 | 295 | 296 | 327 | 328 => {
             let writing = n == 20 || n == 296 || n == 328
             let pos = if n == 19 || n == 20 || d == NONE { NONE } else { d }
+            // The whole list is looked at before anything moves, as on Linux: at most 1024 pieces, none of a negative length.
+            if c > 1024 { return fault_code(EINVAL) }
+            if c > 0 && !ready(mut p, b, c * 16, false) { return fault_code(EFAULT) }
+            for i in 0..c { if peek64(b + i * 16 + 8) >> 63 == 1 { return fault_code(EINVAL) } }
             if n == 20 && fd_ok(p, a) && (match p.fds[a].kind { .Console => true, _ => false }) && p.fds[a].flags & 0x800 == 0 {
                 // To the console, every piece goes out before the call returns, as for a plain write. The call is
                 // asked again while the line is full; what is out already is skipped each time.
                 let me = p.cur
                 let skip = p.threads[me].vdone
-                for i in 0..least(c, 1024) {
-                    if !ready(mut p, b + i * 16, 16, false) { break }
+                let wrong = 0u64
+                for i in 0..c {
+                    if !ready(mut p, b + i * 16, 16, false) {
+                        wrong = fault_code(EFAULT)
+                        break
+                    }
                     let at = peek64(b + i * 16)
                     let len = peek64(b + i * 16 + 8)
                     if skip >= len {
@@ -1732,14 +1743,17 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                     }
                     let got = write_fd(mut p, mut con, a, at + skip, len - skip, NONE)
                     if got == BLOCK { return BLOCK }
-                    if got >> 63 == 1 { break }
+                    if got >> 63 == 1 {
+                        wrong = got
+                        break
+                    }
                     p.threads[me].vdone += got
                     if got < len - skip { return BLOCK }
                     skip = 0
                 }
                 let out = p.threads[me].vdone
                 p.threads[me].vdone = 0
-                return out
+                return if out == 0 && wrong != 0 { wrong } else { out }
             }
             let total = 0u64
             for i in 0..c {
@@ -1845,6 +1859,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if !fd_ok(p, a) { return fault_code(EBADF) }
             match b {
                 0 | 1030 => {
+                    if c >= p.tasks[p.task].nofile { return fault_code(EINVAL) }
                     let made = dup_fd(mut p, a, c)
                     if made >> 63 == 0 && b == 1030 { p.fds[made].cloexec = true }
                     made
