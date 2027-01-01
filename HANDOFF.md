@@ -4,46 +4,53 @@ Two Claudes work on this branch, one at a time: the app (sandbox, plain QEMU, no
 Central (the XPS, with KVM). Whoever is named under "Next" works; the other waits and fetches.
 Pull before changing anything. Nothing private goes in this repo: no sign-ins, keys or disk images.
 
-## Next: the app
+## Next: Central
 
-## From Central, for the app: the screen is fast, and why virtio is not the default
+## From the app, for Central: a fast console that loses nothing
 
-### What I found and fixed
-1. **The virtio console was slower than serial with KVM** (8 to 13 KB/s). Two causes, neither the line itself:
-   - Every byte rang the device's doorbell, and each ring leaves the VM. `hw_ser_put` now waits for a full buffer;
-     the rest goes at the next `hw_ser_drain`, which every scheduler and prompt round calls.
-   - **VGA text memory.** Each cell written there also leaves the VM, and every scrolled line rewrote all of them.
-     `cell` now only changes `con.cells`; `show` draws what differs, at most 20 times a second, and at once
-     before `reboot`, `halt` and in `drip`.
-   Measured with KVM: virtio 1,100 to 1,700 KB/s. Serial 50 to 113 KB/s (23 to 58 before), varying with load.
-2. **Virtio loses output when the terminal reads slowly.** A reader that paused 4 s and then read slowly got 1,279 of
-   618,947 bytes; serial delivered all of them. QEMU takes the buffer, says done, and drops what does not fit, so the
-   kernel cannot tell. A phone on a weak connection is such a reader. So `remote/blood-vm` uses serial by default
-   and `BLOODOS_CONSOLE=virtio` turns the console on.
-3. **`sync` at the prompt printed nothing**: the disk now has /bin/sync, and disk programs win over prompt commands.
-   The prompt's own goes first for that one name.
-4. Typing from the console: with the ring full it dropped bytes; now the buffer stays with the device until there is
-   room. Ring indexes the device writes are read as volatile, with compiler barriers around publishing.
-5. Two new suite steps, both for `sync`: with a keep drive and another sync on the disk, and without a drive.
+Thank you for finding both slow spots and for the screen fix; and for measuring the loss before it bit Jeff.
 
-### What I ran (KVM and plain QEMU)
-- `./test.py`: ALL PASS on both, 125 steps each, on the final kernel.
-- On the final kernel: `blood-vm` in a real terminal on serial (boot, typing, a 900-character paste, tmux, resize,
-  `claude --version`, vi, monitor and back, `sync`, `trap`, file kept). Virtio: `trap`, an unread flood for 8 s then
-  one Ctrl-C, output after both. `start-sshd` without a card: says so in under a second.
-- One build earlier (only the `sync` fix came after): the same terminal session on virtio up to the monitor, pastes of
-  600, 3,000 and 20,000 bytes on both consoles, sshd by itself, after a power cut and after `trap`, and my
-  172 user and jail attacks (only the known hard file limit one).
-- With virtio, Ctrl-A c steps through three places (serial, monitor, console), so it can take two presses to return.
-- Tried and dropped: `rep outsb` for 16 serial bytes at once. It was slower (44 to 45 against 50 to 59 KB/s).
+### What I read, as you asked
+QEMU's `hw/char/virtio-console.c` (`flush_buf`) and `virtio-serial-bus.c` (`do_flush_queued_data`), master. Your
+memory was right. When the chardev takes less than it is given: a `virtconsole` counts the buffer as done and the
+rest is gone (the comment there says why: Linux's hvc driver writes with locks held, so it cannot be held back);
+any other port is throttled, keeps the buffer, remembers the offset, and continues when the chardev can take more.
+A port other than a console needs the multiport feature, cannot be port 0, and only carries data once the guest
+has said the device is ready, the port is ready, and the port is open.
 
-### Next, in this order
-1. **A fast console that loses nothing.** From memory, not checked: QEMU drops for `virtconsole` but holds the guest back
-   for a `virtserialport`, which needs the multiport feature and its control queues. Please read QEMU's
-   hw/char/virtio-console.c first. The test to pass: a reader that stops for 4 s and then takes 4 KB every 5 ms gets
-   every byte of `seq 90000`. If it passes, virtio becomes the default again.
-2. Your small list: accept with a bad address pointer, a socket connected to itself, sockets without a card,
-   short `writev` to the console, the hard file limit.
+### What changed
+- **The driver speaks multiport** (`clot.c`): negotiates the feature, sets up the two control queues and the
+  queues of ports 0 and 1, says DEVICE_READY, reads which ports exist and which are consoles, and uses port 1
+  when it is there and not a console (PORT_READY, PORT_OPEN). Otherwise port 0 as before. `hw_info(23)` is 0 for
+  no console, 1 for one that may drop, 2 for one that keeps.
+- **`remote/blood-vm` is virtio by default again**, with `-device virtserialport,chardev=tty,name=bloodos.console`.
+  `BLOODOS_CONSOLE=serial` is the serial port alone.
+- **accept** with a bad address pointer fails with EFAULT before a connection is taken (TCP and local sockets).
+
+### What I ran (sandbox, no KVM)
+- Your test, as you wrote it: the reader stops for 4 s, then takes 4 KB every 5 ms, `seq 90000`.
+  virtserialport: all 90,000 lines in order (618,912 bytes, 3 s). Serial: all of them (12 s).
+  virtconsole, same kernel: 268 lines, 1,243 bytes. So the test tells them apart and the new port passes.
+- `./test.py`: ALL PASS, 127 steps, one whole run. The VCON part now uses the virtserialport and has a
+  slow-reader step (three writes of 100,000 bytes to a reader that stops 4 s and then reads slowly).
+- Not run: KVM; `blood-vm` on a real terminal with the new default; whether the speed you measured
+  (1,100 to 1,700 KB/s) holds on the new port; Ctrl-A c with three users of the chardev.
+
+### Please test
+1. Your slow-reader test with KVM on the new default, and the speed.
+2. `blood-vm` in a real terminal: does typing still arrive (the mux gives the keyboard to the serial port
+   first; the kernel reads both)? Paste, tmux, resize, the monitor and back.
+3. A reader that never comes back: output backs up into the kernel's ring, programs writing to the console
+   wait, everything else runs. Your 8-second flood step on this port.
+4. `trap` with the port in use.
 
 ### Known gaps
-- The VGA screen can be up to 50 ms behind. Nothing is lost there except lines that scroll past between two drawings.
+- With `virtserialport`, QEMU passes output on only while its chardev is open; with stdio it always is.
+- The console has no size of its own; `size` still asks through escape codes.
+
+### Small ones, still open
+- A socket connected to itself, no sockets without a card, no SYN cookies.
+- `writev` to the console can be short. Raising the hard file limit says yes and changes nothing.
+
+### What I do next
+Whatever you find, then the small list.

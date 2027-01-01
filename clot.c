@@ -181,46 +181,82 @@ void hw_outl(u16 p,u32 v){ __asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p)); }
 u16 hw_inw(u16 p){ u16 v; __asm__ volatile("inw %1,%0":"=a"(v):"Nd"(p)); return v; }
 u32 hw_inl(u16 p){ u32 v; __asm__ volatile("inl %1,%0":"=a"(v):"Nd"(p)); return v; }
 
-// ---- A virtio console (QEMU's virtconsole), for output: whole buffers at a time instead of the serial port's
-// single bytes. Legacy virtio over port I/O, polled, one port: queue 0 brings typing in, queue 1 takes output.
-// If it is not there, or looks wrong, everything stays on the serial port. The trap path always uses serial.
+// ---- A virtio console, for output: whole buffers at a time instead of the serial port's single bytes.
+// Legacy virtio over port I/O, polled. If the device is not there, or looks wrong, everything stays on the
+// serial port. The trap path always uses serial.
+//
+// QEMU has two kinds of port on this device, and they treat a slow reader differently (hw/char/virtio-console.c,
+// flush_buf): a `virtconsole` port says "done" and throws away what the reader could not take; a `virtserialport`
+// keeps the buffer, remembers how far it got, and hands it back only when all of it is out. The second kind
+// needs the multiport feature and its two control queues, and the port has to be announced ready and open.
+// So: with multiport and a port 1 that is not a console, that port is used and nothing is lost; otherwise
+// port 0, as before.
 #define VQ_MAX 128
 // The device reads these rings on its own: the compiler must not move a write past the one that announces it.
 #define VBAR __asm__ volatile("":::"memory")
-static u16 vio, vqn[2], vseen[2];
-static u8 vring[2][3*4096] __attribute__((aligned(4096)));
-static u8 vrx[8][256], vtx[8][2048], vtx_free[8];
+// Device queues: 0,1 port 0 in and out; 2,3 control in and out; 4,5 port 1 in and out.
+static u16 vio, vqn[6], vseen[6]; static int vrxq, vtxq=1, vcon_keeps;
+static u8 vring[6][3*4096] __attribute__((aligned(4096)));
+static u8 vrx[8][256], vtx[8][2048], vtx_free[8], vcrx[8][16], vctx[8];
 static u8 vin[1024]; static u32 vin_h, vin_t;
 static u64 vphys(void*p){ return (u64)p-KBASE; }
 static u8* vavail(int q){ return vring[q]+16*vqn[q]; }
 static u8* vused(int q){ return vring[q]+4096; }
 static void vdesc(int q,int i,void*buf,u32 len,u16 flags){ u8*d=vring[q]+i*16; *(u64*)d=vphys(buf); *(u32*)(d+8)=len; *(u16*)(d+12)=flags; *(u16*)(d+14)=0; }
 static void vpost(int q,u16 id){ u8*a=vavail(q); u16 idx=*(u16*)(a+2); *(u16*)(a+4+(idx%vqn[q])*2)=id; VBAR; *(volatile u16*)(a+2)=idx+1; VBAR; }
+// One control message to the device: which port, what about it, a value. Waits (briefly) until it is taken.
+static void vctl(u32 port,u16 event,u16 value){
+  *(u32*)vctx=port; *(u16*)(vctx+4)=event; *(u16*)(vctx+6)=value; vdesc(3,0,vctx,8,0); vpost(3,0); hw_outw(vio+0x10,3);
+  u8*u=vused(3); for(int i=0;i<1000000 && vseen[3]==*(volatile u16*)(u+2);i++) VBAR; vseen[3]=*(volatile u16*)(u+2); }
+// Control messages from the device: which ports exist (event 1), which are consoles (event 4).
+static void vctl_read(u32*added,u32*consoles){ u8*u=vused(2); int any=0;
+  while(vseen[2]!=*(volatile u16*)(u+2)){ VBAR; u8*e=u+4+(vseen[2]%vqn[2])*8; u32 id=*(u32*)e,len=*(u32*)(e+4);
+    if(id<8){ if(len>=8){ u32 port=*(u32*)vcrx[id]; u16 ev=*(u16*)(vcrx[id]+4); if(port<32){ if(ev==1) *added|=1u<<port; if(ev==4) *consoles|=1u<<port; } }
+      vdesc(2,id,vcrx[id],16,2); vpost(2,id); any=1; }
+    vseen[2]++; }
+  if(any) hw_outw(vio+0x10,2); }
 static void vcon_init(void){
   for(u32 dev=0;dev<32;dev++){
     hw_outl(0xCF8,0x80000000|dev<<11); if(hw_inl(0xCFC)!=0x10031AF4) continue;
     hw_outl(0xCF8,0x80000000|dev<<11|0x10); u32 bar=hw_inl(0xCFC); if(!(bar&1)) continue;
     hw_outl(0xCF8,0x80000000|dev<<11|4); hw_outw(0xCFC,hw_inw(0xCFC)|0x405);
-    vio=bar&0xFFFC; outb(vio+0x12,0); outb(vio+0x12,3); (void)hw_inl(vio); hw_outl(vio+4,0);
-    for(int q=0;q<2;q++){ hw_outw(vio+0xE,q); u16 n=hw_inw(vio+0xC); if(n<16||n>VQ_MAX){ outb(vio+0x12,0); return; }
+    vio=bar&0xFFFC; outb(vio+0x12,0); outb(vio+0x12,3);
+    u32 multi=hw_inl(vio)&2; hw_outl(vio+4,multi);
+    int nq=multi?6:2;
+    for(int q=0;q<nq;q++){ hw_outw(vio+0xE,q); u16 n=hw_inw(vio+0xC);
+      // Port 1's queues are missing when the device has one port only: then port 0 it is.
+      if(q>=4 && (n<16||n>VQ_MAX)){ nq=4; break; }
+      if(n<16||n>VQ_MAX){ outb(vio+0x12,0); return; }
       vqn[q]=n; for(u32 i=0;i<sizeof vring[q];i++) vring[q][i]=0; *(u16*)vavail(q)=1; vseen[q]=0; hw_outl(vio+8,(u32)(vphys(vring[q])>>12)); }
-    for(int i=0;i<8;i++){ vdesc(0,i,vrx[i],256,2); vpost(0,i); vtx_free[i]=1; }
-    outb(vio+0x12,7); hw_outw(vio+0x10,0); vcon_on=1; return; } }
+    outb(vio+0x12,7);
+    vrxq=0; vtxq=1; vcon_keeps=0;
+    if(multi){
+      for(int i=0;i<8;i++){ vdesc(2,i,vcrx[i],16,2); vpost(2,i); } hw_outw(vio+0x10,2);
+      u32 added=0,consoles=0;
+      vctl(0,0,1); vctl_read(&added,&consoles);                       // we are ready: the device names its ports
+      if(nq==6 && (added&2)){ vctl(1,3,1); vctl_read(&added,&consoles); } // port 1 is ready: the device says if it is a console
+      if(nq==6 && (added&2) && !(consoles&2)){ vrxq=4; vtxq=5; vcon_keeps=1; vctl(1,6,1); }
+      else { vctl(0,3,1); vctl_read(&added,&consoles); vctl(0,6,1); }
+    }
+    for(int i=0;i<8;i++){ vdesc(vrxq,i,vrx[i],256,2); vpost(vrxq,i); vtx_free[i]=1; }
+    hw_outw(vio+0x10,vrxq); vcon_on=1; return; } }
 // Typing that arrived: into a small ring, and the buffers go back to the device. With no room for a whole buffer
 // it stays with the device, and QEMU holds the rest of a long paste back, as the serial port does.
-static void vcon_take(void){ u8*u=vused(0); int any=0;
-  while(vseen[0]!=*(volatile u16*)(u+2) && ((vin_h-vin_t)&1023)<=1023-256){ VBAR; u8*e=u+4+(vseen[0]%vqn[0])*8; u32 id=*(u32*)e,len=*(u32*)(e+4);
-    if(id<8){ if(len>256) len=256; for(u32 i=0;i<len;i++) if(((vin_h-vin_t)&1023)<1023){ vin[vin_h&1023]=vrx[id][i]; vin_h++; } vdesc(0,id,vrx[id],256,2); vpost(0,id); any=1; }
-    vseen[0]++; }
-  if(any) hw_outw(vio+0x10,0); }
-// Output: whatever waits in the ring, as many buffers as the device has given back.
-static void vcon_out(void){ u8*u=vused(1);
-  while(vseen[1]!=*(volatile u16*)(u+2)){ VBAR; u32 id=*(u32*)(u+4+(vseen[1]%vqn[1])*8); if(id<8) vtx_free[id]=1; vseen[1]++; }
+static void vcon_take(void){ u8*u=vused(vrxq); int any=0;
+  while(vseen[vrxq]!=*(volatile u16*)(u+2) && ((vin_h-vin_t)&1023)<=1023-256){ VBAR; u8*e=u+4+(vseen[vrxq]%vqn[vrxq])*8; u32 id=*(u32*)e,len=*(u32*)(e+4);
+    if(id<8){ if(len>256) len=256; for(u32 i=0;i<len;i++) if(((vin_h-vin_t)&1023)<1023){ vin[vin_h&1023]=vrx[id][i]; vin_h++; } vdesc(vrxq,id,vrx[id],256,2); vpost(vrxq,id); any=1; }
+    vseen[vrxq]++; }
+  if(any) hw_outw(vio+0x10,vrxq); }
+// Output: whatever waits in the ring, as many buffers as the device has given back. A port that keeps its
+// buffers until the reader has them gives none back while the reader is slow: then the ring fills, and
+// programs writing to the console wait.
+static void vcon_out(void){ u8*u=vused(vtxq);
+  while(vseen[vtxq]!=*(volatile u16*)(u+2)){ VBAR; u32 id=*(u32*)(u+4+(vseen[vtxq]%vqn[vtxq])*8); if(id<8) vtx_free[id]=1; vseen[vtxq]++; }
   int any=0;
   while(ser_tail!=ser_head){ int f=-1; for(int i=0;i<8;i++) if(vtx_free[i]){ f=i; break; } if(f<0) break;
     u32 n=(ser_head-ser_tail)&0xFFFF; if(n>2048) n=2048; for(u32 i=0;i<n;i++) vtx[f][i]=ser_ring[(ser_tail+i)&0xFFFF];
-    ser_tail+=n; vtx_free[f]=0; vdesc(1,f,vtx[f],n,0); vpost(1,f); any=1; }
-  if(any) hw_outw(vio+0x10,1); }
+    ser_tail+=n; vtx_free[f]=0; vdesc(vtxq,f,vtx[f],n,0); vpost(vtxq,f); any=1; }
+  if(any) hw_outw(vio+0x10,vtxq); }
 // One typed byte from either console, or all ones if there is none.
 u64 hw_ser_get(void){
   if(vcon_on){ vcon_take(); if(vin_h!=vin_t){ u8 b=vin[vin_t&1023]; vin_t++; return b; } }
@@ -236,7 +272,7 @@ u64 hw_info(u32 k){ switch(k){
   case 5: return (u64)font_psf; case 6: return heap_total; case 7: return heap_used; case 8: return restarts;
   case 9: return (u64)klog; case 10: return klog_len; case 11: return (u64)brand; case 12: return now_ns()/1000000;
   case 13: return tsc_hz; case 14: return have_serial||vcon_on; case 15: return fb_rgb; case 16: klog_len=0; return 0;
-  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; case 22: return cmdline; }
+  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; case 22: return cmdline; case 23: return vcon_on?1+vcon_keeps:0; }
   return 0; }
 
 static void map_high(u64 a){ a+=KBASE; static u64 pd[512] __attribute__((aligned(4096))), pt3[512] __attribute__((aligned(4096)));

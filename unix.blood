@@ -97,6 +97,7 @@ fn unix_accept(mut p: Proc, fd: u64, at: u64, len_at: u64, flags: u64) -> u64 ne
     let o = unix_obj(p, fd)
     if o == NONE { return fault_code(ENOTSOCK) }
     if !p.objs[o].listening { return fault_code(EINVAL) }
+    if at != 0 && (!ready(mut p, len_at, 4, true) || !ready(mut p, at, least(peek32(len_at), 2), true)) { return fault_code(EFAULT) }
     if p.objs[o].queue.is_empty() { return if p.fds[fd].flags & 0x800 != 0 { fault_code(EAGAIN) } else { BLOCK } }
     let far = p.objs[o].queue[0]
     let made = new_fd(mut p, 0, Fd { kind: .Sock, node: far, pos: 0, flags: 2 | (flags & 0x800), text: "", cell: NONE, cloexec: flags & 0x80000 != 0 })

@@ -29,10 +29,12 @@ while :; do
   fi
   # BLOODOS_SSH_KEY=file: the one public key that may sign in over SSH (start-sshd inside). Only its type and
   # key are passed on, on QEMU's command line; a private key file is refused.
-  # The screen is the serial port. BLOODOS_CONSOLE=virtio adds a virtio console for output: some 15 times faster, but
-  # QEMU throws away what the terminal is too slow to take (a phone on a weak connection), so it is not the default.
-  C=(-serial mon:stdio)
-  [ "${BLOODOS_CONSOLE:-}" = virtio ] && C=(-chardev stdio,id=tty,mux=on,signal=off -serial chardev:tty -mon chardev=tty,mode=readline -device virtio-serial-pci -device virtconsole,chardev=tty)
+  # The screen: a virtio port for output (whole buffers at a time; many times faster than the serial port with
+  # KVM), with the serial port beside it for boot messages, typing and kernel traps. It is a "virtserialport",
+  # which holds output back for a slow terminal; a "virtconsole" would throw away what the terminal is too slow
+  # to take. BLOODOS_CONSOLE=serial uses the serial port alone.
+  C=(-chardev stdio,id=tty,mux=on,signal=off -serial chardev:tty -mon chardev=tty,mode=readline -device virtio-serial-pci -device virtserialport,chardev=tty,name=bloodos.console)
+  [ "${BLOODOS_CONSOLE:-}" = serial ] && C=(-serial mon:stdio)
   W=()
   if [ -n "${BLOODOS_SSH_KEY:-}" ]; then
     k=$(head -n 1 -- "$BLOODOS_SSH_KEY" | grep -Eo '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/=]+' || true)

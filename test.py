@@ -240,7 +240,7 @@ else:
 if os.path.exists("build/test-disk.img"):
     print("VCON"); d = tempfile.mkdtemp(); s = d + "/s"
     p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-m", "512", "-display", "none", "-no-reboot", "-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img",
-                          "-chardev", f"socket,id=tty,path={s},server=on,wait=off,mux=on", "-serial", "chardev:tty", "-device", "virtio-serial-pci", "-device", "virtconsole,chardev=tty"], stderr=subprocess.DEVNULL)
+                          "-chardev", f"socket,id=tty,path={s},server=on,wait=off,mux=on", "-serial", "chardev:tty", "-device", "virtio-serial-pci", "-device", "virtserialport,chardev=tty,name=bloodos.console"], stderr=subprocess.DEVNULL)
     for _ in range(100):
         try: c = socket.socket(socket.AF_UNIX); c.connect(s); break
         except OSError: time.sleep(.1)
@@ -261,6 +261,16 @@ if os.path.exists("build/test-disk.img"):
     if vok:
         n0 = len(log); vtype(b"ptys bigwrite\r"); vwait(b"wrote 100000", 120); whole = log[n0:].count(b".") == 100000 - 100000 // 64
         print("  ", "ok  " if whole else "FAIL", "every byte of it arrived"); vok = vok and whole
+    if vok:
+        # A slow reader: it stops for 4 seconds, then takes 4 KB every 5 ms. Three long writes must arrive whole.
+        n0 = len(log); vtype(b"ptys bigwrite\r"); time.sleep(.5); vtype(b"ptys bigwrite\r"); time.sleep(.5); vtype(b"ptys bigwrite\r"); time.sleep(4)
+        c.settimeout(.005); end = time.time() + 120
+        while time.time() < end and log[n0:].count(b"wrote 100000") < 3:
+            try: log += c.recv(4096)
+            except socket.timeout: pass
+            time.sleep(.005)
+        c.settimeout(.2); vwait(PROMPT, 5); whole = log[n0:].count(b".") == 3 * (100000 - 100000 // 64)
+        print("  ", "ok  " if whole else "FAIL", "a reader that stops and then reads slowly loses nothing"); vok = vok and whole
     if vok: vtype(b"flood\r"); vwait(b"yyyy", 60); time.sleep(1); c.sendall(b"\x03"); vok = vwait(PROMPT, 15); print("  ", "ok  " if vok else "FAIL", "Ctrl-C stops a flood")
     p.kill(); p.wait(); good &= vok
 if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(1 << 16):

@@ -506,6 +506,8 @@ fn net_accept(mut p: Proc, fd: u64, at: u64, len_at: u64, flags: u64) -> u64 nee
     let i = net_fd(p, fd)
     if i >> 63 == 1 { return i }
     if p.net.socks[i].state != 3 { return fault_code(EINVAL) }
+    // A bad place for the caller's address is said before a connection is taken for it.
+    if at != 0 && (!ready(mut p, len_at, 4, true) || !ready(mut p, at, least(peek32(len_at), 16), true)) { return fault_code(EFAULT) }
     let c = sock_accept(mut p.net, i)
     if c == NONE { return if p.fds[fd].flags & 0x800 != 0 { fault_code(EAGAIN) } else { BLOCK } }
     let made = new_fd(mut p, 0, Fd { kind: .Net, node: c, pos: 0, flags: 2 | (flags & 0x800), text: "", cell: NONE, cloexec: flags & 0x80000 != 0 })
