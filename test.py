@@ -76,7 +76,7 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "lockrand")
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand")
 for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
@@ -88,7 +88,7 @@ if len(specs) == len(PROGS):
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("size", b"size: "), ("sync", b"sync: there is no keep drive"), ("missing", b"system call"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
                   ("hostile", b"hostile: 40/40 refused"), ("hostile jump", b"crashed: fault 14"), ("hostile reserve", b"hostile: a user filled the disk as far as it may, and root still has room"), ("df", b"disk: 0 KiB used of"),
-                  ("links", b"links: 17/17 passed"), ("links pair", b"links: pair 0"), ("rm /tmp/pair1", b"rm /tmp/pair1"), ("links single", b"links: single right"), ("links rand 1 3000", b"links: rand 1 3000 1a601d2ead52587a"), ("links rand 2 3000", b"links: rand 2 3000 9b31c868bd93a459"), ("links edges", b"links: edges 6 of 6 right"),
+                  ("links", b"links: 17/17 passed"), ("links pair", b"links: pair 0"), ("rm /tmp/pair1", b"rm /tmp/pair1"), ("links single", b"links: single right"), ("links rand 1 3000", b"links: rand 1 3000 1a601d2ead52587a"), ("links rand 2 3000", b"links: rand 2 3000 9b31c868bd93a459"), ("links edges", b"links: edges 6 of 6 right"), ("churn rand 1 20000", b"RAND 1 20000 1b1ec6da205b72ff"), ("churn half 20000 2", b"listed 20000"),
                   ("hostile bigfile", b"hostile: one file took nearly all of the room"), ("hostile churn", b"hostile: six fillings of a folder, the slowest like the fastest"), ("hostile spare", b"hostile: a big file leaves the rest to others"), ("df", b"disk: 0 KiB used of"),
                   ("cow", b"cow: 10/10 passed"), ("cow many", b"cow: 200 forks of 64 MB right"), ("cow after", b"cow: 40 times fork, then write 64 MB: right"),
                   ("cowx tree 1 1", b"TREE bad 0"), ("cowx threads", b"THREADS bad 0 alarms yes"), ("cowx holders 60", b"HOLDERS 60 bad 0"), ("cowx chain 50", b"CHAIN 50 bad 0"),

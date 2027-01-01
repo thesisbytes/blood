@@ -31,6 +31,7 @@ void *memcpy(void *d,const void *s,size_t n){ void*r=d; __asm__ volatile("rep mo
 void *memset(void *d,int c,size_t n){ void*r=d; __asm__ volatile("rep stosb":"+D"(d),"+c"(n):"a"(c):"memory"); return r; }
 void *memmove(void *d,const void *s,size_t n){ u8*a=d; const u8*b=s;
   if(a<=b||a>=b+n) return memcpy(d,s,n);
+  while(n>=8) { n-=8; u64 w; __builtin_memcpy(&w,b+n,8); __builtin_memcpy(a+n,&w,8); __asm__ volatile("":::"memory"); }   // from the end, eight bytes at a time
   while(n--) { a[n]=b[n]; __asm__ volatile("":::"memory"); } return d; }
 int memcmp(const void*a,const void*b,size_t n){ const u8*x=a,*y=b; for(;n--;x++,y++) if(*x!=*y) return *x-*y; return 0; }
 int bcmp(const void*a,const void*b,size_t n){ return memcmp(a,b,n); }

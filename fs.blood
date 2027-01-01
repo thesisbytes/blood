@@ -74,34 +74,30 @@ fn kid_add(mut d: Disk, up: u64, n: u64) {
     }
     let h = d.heads[up]
     let len = d.kids[up].len()
-    // Lower than everything there: the place just before the first, which the mark for "gone from the front" can
-    // give. Freed node numbers come back highest first, so a folder refilled after it was emptied gets its entries
-    // in falling order, and walking each one down the whole list made every second filling ten times slower.
-    if len > h && n < d.kids[up][h] {
+    // A new node usually has the highest number and goes last. Freed numbers come back in any order, so the place can
+    // be anywhere: the shorter side moves over by one, as one block.
+    let i = kid_at(d, up, n)
+    if i == len {
+        d.kids[up].push(n)
+        return
+    }
+    if i - h < len - i {
         if h == 0 {
             // No room before the first: everything moves up by half the list once, and the next many fit in front.
             let gap = len / 2 + 16
             for _ in 0..gap { d.kids[up].push(0) }
-            let i = len
-            while i > 0 {
-                i -= 1
-                d.kids[up][i + gap] = d.kids[up][i]
-            }
+            std.Vec.copy_within(mut d.kids[up], gap, 0, len)
             h = gap
+            i += gap
         }
-        d.kids[up][h - 1] = n
+        std.Vec.copy_within(mut d.kids[up], h - 1, h, i - h)
+        d.kids[up][i - 1] = n
         d.heads[up] = h - 1
         return
     }
-    d.kids[up].push(n)
-    // A new node usually has the highest number and stays last; one in between walks down to its place.
-    let i = d.kids[up].len() - 1
-    while i > d.heads[up] && d.kids[up][i - 1] > d.kids[up][i] {
-        let t = d.kids[up][i - 1]
-        d.kids[up][i - 1] = d.kids[up][i]
-        d.kids[up][i] = t
-        i -= 1
-    }
+    d.kids[up].push(0)
+    std.Vec.copy_within(mut d.kids[up], i + 1, i, len - i)
+    d.kids[up][i] = n
 }
 
 fn kid_del(mut d: Disk, up: u64, n: u64) {
@@ -109,10 +105,15 @@ fn kid_del(mut d: Disk, up: u64, n: u64) {
     if up >= d.kids.len() || i >= d.kids[up].len() || d.kids[up][i] != n { return }
     // `heads[up]`: how many entries at the front are no longer there. Emptying a folder in the order it lists, as
     // `rm -r` does, then only moves this mark, and the list is cut down once half of it is such leftovers.
-    if i != d.heads[up] {
-        let _ = d.kids[up].remove(i) ?? NONE
+    // From the middle, the shorter side closes the hole, as one block.
+    let h = d.heads[up]
+    let len = d.kids[up].len()
+    if i - h > len - 1 - i {
+        std.Vec.copy_within(mut d.kids[up], i, i + 1, len - 1 - i)
+        d.kids[up].truncate(len - 1)
         return
     }
+    std.Vec.copy_within(mut d.kids[up], h + 1, h, i - h)
     d.heads[up] += 1
     if d.heads[up] == d.kids[up].len() {
         d.kids[up] = []
