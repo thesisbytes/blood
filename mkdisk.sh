@@ -14,7 +14,7 @@ if [ -n "$BB" ]; then
   set -- "$@" /bin/busybox="$BB"
   for a in sh ls stty cat uname date sleep head tail wc grep find env id pwd vi echo mkdir rm cp mv touch true false sed sort tr which \
            seq basename dirname cut tee xargs awk diff du printf expr test yes more less nl od hexdump md5sum sha256sum tar gzip gunzip \
-           uniq rev tac stat ln chmod readlink realpath mktemp dd hostname whoami nproc rmdir cmp fold paste split tty; do set -- "$@" /bin/$a=@busybox; done
+           uniq rev tac stat ln chmod readlink realpath mktemp dd hostname whoami nproc rmdir cmp fold paste split tty sync; do set -- "$@" /bin/$a=@busybox; done
 else
   echo "no busybox here (sudo apt install busybox-static), skipping it"
 fi
@@ -74,6 +74,7 @@ EOF
 # then, from that machine: ssh -p 2222 root@127.0.0.1
 key=$(sed -n 's/.*sshkey=\(\(ssh-ed25519\|ssh-rsa\|ecdsa-sha2-nistp[0-9]*\) [A-Za-z0-9+\/=]*\).*/\1/p' /proc/cmdline)
 if [ -z "$key" ]; then echo "start-sshd: no public key was given when the machine was started, so nobody could sign in. Not starting."; exit 1; fi
+if ! grep -q eth0 /proc/net/dev; then echo "start-sshd: this machine has no network card, so there is nothing to listen on. Not starting."; exit 1; fi
 # Already listening? Then there is nothing to start (a second sshd would find the port taken and give up).
 if (exec 3<>/dev/tcp/127.0.0.1/22) 2>/dev/null; then echo "start-sshd: already running."; exit 0; fi
 mkdir -p /run/sshd /root/.ssh && chmod 755 /run/sshd && chmod 700 /root/.ssh || exit 1

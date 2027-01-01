@@ -233,6 +233,8 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
                 match p.disk.index.lookup(next) { .Some(n) => p.disk.nodes[n].link.clone(), .None => "" }
             }
             if !link.is_empty() && (follow || !last) {
+                // A link is read where it lies: in a folder closed to the caller it leads nowhere.
+                if faked.is_empty() && !may_reach(p, next) { return "/proc/closed" }
                 let rest = ""
                 for j in i + 1..parts.len() { rest = "$rest/${parts[j]}" }
                 full = if link.starts_with("/") { "$root$link$rest" } else { "$out/$link$rest" }
@@ -259,6 +261,8 @@ fn made_up(p: Proc, path: str) -> Option<str> needs { Hw } {
         "/etc/passwd" => .Some("root:x:0:0:root:/root:/bin/bash\nsshd:x:109:65534::/run/sshd:/bin/false\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"),
         // What the machine was started with (QEMU's -append): how a public key gets in without being on a disk.
         "/proc/cmdline" => .Some(p.words.clone()),
+        // Which network interfaces there are: "lo" always, "eth0" when there is a card.
+        "/proc/net/dev" => .Some(if p.net.on { "Inter-|   Receive\n face |bytes\n    lo: 0\n  eth0: 0\n" } else { "Inter-|   Receive\n face |bytes\n    lo: 0\n" }),
         "/etc/group" => .Some("root:x:0:\n"),
         "/etc/os-release" => .Some("NAME=BloodOS\nID=bloodos\nPRETTY_NAME=\"BloodOS\"\n"),
         "/proc/self/stat" => .Some(stat_line(p)),
@@ -774,8 +778,9 @@ fn poll_keys(mut p: Proc, mut con: Con, mut keys: Keys) needs { Hw, std.Unsafe }
         // untouched. The shell's own key reader must not see this line here. It swallows escape codes, and
         // used to eat the end-of-paste marker when a paste arrived fast, which left the program waiting.
         for _ in 0..4096 {
-            if Hw.inb(0x3FD) & 1 == 0 { break }
-            let b = Hw.inb(0x3F8)
+            let got = Hw.ser_get()
+            if got == NONE { break }
+            let b = got.to_u8()
             if b == 3 && ctrl_c(mut p, mut con) { return }
             p.typed.push(b)
         }
@@ -2361,8 +2366,9 @@ fn ask_size(mut p: Proc, force: bool) needs { Hw, std.Unsafe } {
     let got: Vec<u8> = []
     let spins = 0u64
     while got.len() < 32 {
-        if Hw.inb(0x3FD) & 1 == 1 {
-            let b = Hw.inb(0x3F8)
+        let one = Hw.ser_get()
+        if one != NONE {
+            let b = one.to_u8()
             got.push(b)
             if b == 'R' { break }
         } else {

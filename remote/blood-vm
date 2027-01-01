@@ -29,13 +29,18 @@ while :; do
   fi
   # BLOODOS_SSH_KEY=file: the one public key that may sign in over SSH (start-sshd inside). Only its type and
   # key are passed on, on QEMU's command line; a private key file is refused.
+  # The screen: a virtio console for output (whole buffers at a time; the serial port sends single bytes and
+  # manages about 30 KB/s), with the serial port beside it for boot messages, typing and kernel traps.
+  # BLOODOS_CONSOLE=serial uses the serial port alone.
+  C=(-chardev stdio,id=tty,mux=on,signal=off -serial chardev:tty -mon chardev=tty,mode=readline -device virtio-serial-pci -device virtconsole,chardev=tty)
+  [ "${BLOODOS_CONSOLE:-}" = serial ] && C=(-serial mon:stdio)
   W=()
   if [ -n "${BLOODOS_SSH_KEY:-}" ]; then
     k=$(head -n 1 -- "$BLOODOS_SSH_KEY" | grep -Eo '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/=]+' || true)
     if [ -z "$k" ]; then echo "BLOODOS_SSH_KEY: $BLOODOS_SSH_KEY is not a public key file (one line: type, then key)" >&2; exit 2; fi
     W=(-append "sshkey=$k")
   fi
-  qemu-system-x86_64 "${A[@]}" "${M[@]}" "${N[@]}" "${S[@]}" "${W[@]}" -kernel "$K" -display none -serial mon:stdio
+  qemu-system-x86_64 "${A[@]}" "${M[@]}" "${N[@]}" "${S[@]}" "${W[@]}" -kernel "$K" -display none "${C[@]}"
   # A full-screen program may have left the terminal reporting focus, mouse and pastes. Turn that off,
   # and throw away whatever the terminal already sent, so it is not read as the answer below.
   stty sane 2>/dev/null

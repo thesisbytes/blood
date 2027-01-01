@@ -26,6 +26,7 @@ extern service Hw {
     fn ser_put(b: u64) -> u64 = "hw_ser_put"
     fn ser_drain() = "hw_ser_drain"
     fn ser_room() -> u64 = "hw_ser_room"
+    fn ser_get() -> u64 = "hw_ser_get"
     fn sum(at: u64, n: u64, seed: u64) -> u64 = "hw_sum"
 }
 
@@ -256,8 +257,9 @@ fn key_step(mut esc: u64, b: u64) -> u64 {
 
 /// One byte from the serial line, as a shell key: escape sequences become arrow keys or nothing.
 fn serial_key(mut keys: Keys) -> u64 needs { Hw } {
-    if Hw.info(14) == 1 && Hw.inb(0x3FD) & 1 == 1 {
-        let b = Hw.inb(0x3F8).to_u64()
+    // From the serial port or the virtio console, whichever has a byte.
+    let b = Hw.ser_get()
+    if b != NONE {
         return key_step(mut keys.escape, b)
     }
     0
@@ -319,7 +321,7 @@ fn help(mut con: Con) needs { Hw, std.Unsafe } {
         ("about", "what is this thing"), ("ls", "list files in your home folder (kept in memory)"),
         ("write F TEXT", "save TEXT to file F"), ("cat F", "show file F"), ("rm F", "delete file F"),
         ("programs", "list Linux programs you can run"), ("trace PROGRAM", "run one, showing its system calls"), ("errors PROGRAM", "run one, showing only the calls that failed"),
-        ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("keep", "the drive that keeps files; keep format wipes it"), ("ps", "programs still running"), ("kill PID", "stop one; kill all stops every one"),
+        ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("keep", "the drive that keeps files; keep format wipes it"), ("sync", "save to the keep drive now"), ("ps", "programs still running"), ("kill PID", "stop one; kill all stops every one"),
         ("size", "ask the terminal its size"), ("missing", "system calls programs wanted and did not get"), ("net", "network card and address"), ("cpu", "processor"),
         ("primes N", "count primes below N"), ("drip", "blood runs down the screen"),
         ("selftest", "check Blood's runtime on bare metal"), ("trap", "crash on purpose, and recover"),
@@ -545,6 +547,13 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             }
             if sh.p.rows == 0 { print(mut con, "size: the terminal did not say. size ROWS COLS sets it.\n") }
             else { print(mut con, "size: ${sh.p.rows} rows, ${sh.p.cols} columns\n") }
+        },
+        "sync" => {
+            // Before pulling the plug: everything written is on the keep drive when this returns.
+            let r = keep_sync(mut sh.p.keep, sh.p.disk, mut con, true)
+            if !sh.p.keep.on && sh.p.keep.why.is_empty() { print(mut con, "sync: there is no keep drive; files live in memory only\n") }
+            else if r != 0 || !sh.p.keep.why.is_empty() { print(mut con, "sync: NOT saved\n") }
+            else { print(mut con, "sync: saved\n") }
         },
         "keep" => {
             if rest == "format" {

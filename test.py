@@ -86,7 +86,7 @@ if len(specs) == 15:
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
                   ("hostile storm", b"hostile: storm survived"), ("hello", b"hello from a Linux program!"),
-                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("ptys careless", b""), ("users", b"users: 37/37 passed"), ("ptys bigwrite", b"bigwrite: wrote 100000 of 100000"), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
+                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("ptys careless", b""), ("users", b"users: 38/38 passed"), ("ptys bigwrite", b"bigwrite: wrote 100000 of 100000"), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
                   ("procs", b"procs: 26/26 passed"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
@@ -234,6 +234,34 @@ if len(specs) == 15:
     os.remove(kimg); good &= kept_ok
 else:
     print("LINUX\n   skipped: no C compiler")
+# The virtio console: the same socket carries the serial port and the console (as remote/blood-vm sets it up);
+# output must arrive whole, and typing and Ctrl-C must work.
+if os.path.exists("build/test-disk.img"):
+    print("VCON"); d = tempfile.mkdtemp(); s = d + "/s"
+    p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-m", "512", "-display", "none", "-no-reboot", "-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img",
+                          "-chardev", f"socket,id=tty,path={s},server=on,wait=off,mux=on", "-serial", "chardev:tty", "-device", "virtio-serial-pci", "-device", "virtconsole,chardev=tty"], stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        try: c = socket.socket(socket.AF_UNIX); c.connect(s); break
+        except OSError: time.sleep(.1)
+    c.settimeout(.2); log = b""
+    def vwait(want, secs):
+        global log; end = time.time() + secs; n = len(log)
+        while time.time() < end:
+            try: log += c.recv(1 << 20)
+            except socket.timeout: pass
+            if want in log[n:]: return True
+        return False
+    def vtype(line):
+        for ch in line: c.sendall(bytes([ch])); time.sleep(.005)
+    vok = vwait(PROMPT, 120)
+    for name, line, want in (("hello", b"hello\r", b"hello from a Linux program"), ("a write of 100,000 bytes", b"ptys bigwrite\r", b"wrote 100000 of 100000")):
+        if vok: vtype(line); vok = vwait(want, 120) and vwait(PROMPT, 30)
+        print("  ", "ok  " if vok else "FAIL", name)
+    if vok:
+        n0 = len(log); vtype(b"ptys bigwrite\r"); vwait(b"wrote 100000", 120); whole = log[n0:].count(b".") == 100000 - 100000 // 64
+        print("  ", "ok  " if whole else "FAIL", "every byte of it arrived"); vok = vok and whole
+    if vok: vtype(b"flood\r"); vwait(b"yyyy", 60); time.sleep(1); c.sendall(b"\x03"); vok = vwait(PROMPT, 15); print("  ", "ok  " if vok else "FAIL", "Ctrl-C stops a flood")
+    p.kill(); p.wait(); good &= vok
 if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(1 << 16):
     # Real OpenSSH from this machine, when the disk has sshd and this machine has ssh: a key made for this run only
     # (in build/, never in the repository), a port forwarded on 127.0.0.1, and a second key that must be refused.

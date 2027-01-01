@@ -57,6 +57,7 @@ static int powerless(void) {
     check("nothing can be made in root's folder", denied(open(in("new"), O_CREAT | O_WRONLY, 0644)) && denied(mkdir(in("newdir"), 0755)) && denied(symlink("x", in("newlink"))));
     check("or removed from it, or renamed in it", denied(unlink(in("public"))) && denied(rename(in("public"), in("mine"))) && denied(rmdir(in("private"))));
     check("modes and owners are not the user's to change", denied(chmod(in("public"), 0777)) && denied(chown(in("public"), 1000, 1000)));
+    check("a link inside a closed folder leads nowhere, whatever it points at", open(in("private/link"), O_RDONLY) == -1);
     check("a folder closed to others hides what is in it", denied(open(in("private/f"), O_RDONLY)) && denied(access(in("private/f"), F_OK)));
     struct stat st; check("stat shows who owns what", stat(in("secret"), &st) == 0 && st.st_uid == 0 && (st.st_mode & 0777) == 0600);
     f = open(in("drop/mine"), O_CREAT | O_WRONLY, 0644);
@@ -96,6 +97,7 @@ int main(void) {
     mkdir(D, 0755); mkdir(in("private"), 0700); mkdir(in("drop"), 01777); chmod(in("drop"), 01777); mkdir(in("jail"), 0755);
     put(in("secret"), 0600); put(in("public"), 0644); put(in("private/f"), 0644); put(in("private/his"), 0666); chown(in("private/his"), 1000, 1000); symlink("f", in("private/l")); put(in("drop/roots"), 0644); put(in("jail/in"), 0644);
     symlink("/etc", in("jail/out"));
+    symlink(in("public"), in("private/link"));
     // A terminal of root's: the powerless user must not be able to open it and read what is typed there.
     int pm = posix_openpt(O_RDWR | O_NOCTTY);
     if (pm >= 0 && grantpt(pm) == 0 && unlockpt(pm) == 0 && ptsname(pm)) snprintf(pts, sizeof pts, "%s", ptsname(pm));
@@ -108,7 +110,7 @@ int main(void) {
         waitpid(c, &st, 0); failed += WIFEXITED(st) ? WEXITSTATUS(st) : 1;
     }
     unlink(in("jail/out")); unlink(in("jail/in")); rmdir(in("jail")); unlink(in("drop/roots")); rmdir(in("drop"));
-    unlink(in("private/f")); unlink(in("private/his")); unlink(in("private/l")); rmdir(in("private")); unlink(in("secret")); unlink(in("public")); rmdir(D);
+    unlink(in("private/link")); unlink(in("private/f")); unlink(in("private/his")); unlink(in("private/l")); rmdir(in("private")); unlink(in("secret")); unlink(in("public")); rmdir(D);
     printf("users: %d/%d passed\n", checks - failed, checks);
     return failed != 0;
 }

@@ -42,10 +42,13 @@ static int have_serial; static char klog[2048]; static u64 klog_len;
 // Serial output waits in a ring and goes out whenever the line can take it, so a terminal that has stopped
 // reading holds up only whoever is writing to it, not the whole kernel.
 static u8 ser_ring[65536]; static u32 ser_head, ser_tail;
+static int vcon_on; static void vcon_out(void); static void vcon_take(void);
 u64 hw_ser_room(void){ return 65535 - ((ser_head - ser_tail) & 0xFFFF); }
-void hw_ser_drain(void){ if(!have_serial){ ser_tail=ser_head; return; }
+void hw_ser_drain(void){
+  if(vcon_on){ vcon_out(); return; }
+  if(!have_serial){ ser_tail=ser_head; return; }
   while(ser_tail!=ser_head && (inb(0x3FD)&0x20)){ for(int i=0;i<16 && ser_tail!=ser_head;i++){ outb(0x3F8,ser_ring[ser_tail&0xFFFF]); ser_tail++; } } }
-u64 hw_ser_put(u64 b){ if(!have_serial) return 1; if(hw_ser_room()==0){ hw_ser_drain(); if(hw_ser_room()==0) return 0; }
+u64 hw_ser_put(u64 b){ if(!have_serial&&!vcon_on) return 1; if(hw_ser_room()==0){ hw_ser_drain(); if(hw_ser_room()==0) return 0; }
   ser_ring[ser_head&0xFFFF]=(u8)b; ser_head++; hw_ser_drain(); return 1; }
 // The trap path: what is waiting goes first if it can, then this byte, with a bounded wait.
 static void ser(u8 c){ if(!have_serial) return; hw_ser_drain(); for(int i=0;i<100000&&!(inb(0x3FD)&0x20);i++); outb(0x3F8,c); }
@@ -173,6 +176,49 @@ void hw_outw(u16 p,u16 v){ __asm__ volatile("outw %0,%1"::"a"(v),"Nd"(p)); }
 void hw_outl(u16 p,u32 v){ __asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p)); }
 u16 hw_inw(u16 p){ u16 v; __asm__ volatile("inw %1,%0":"=a"(v):"Nd"(p)); return v; }
 u32 hw_inl(u16 p){ u32 v; __asm__ volatile("inl %1,%0":"=a"(v):"Nd"(p)); return v; }
+
+// ---- A virtio console (QEMU's virtconsole), for output: whole buffers at a time instead of the serial port's
+// single bytes. Legacy virtio over port I/O, polled, one port: queue 0 brings typing in, queue 1 takes output.
+// If it is not there, or looks wrong, everything stays on the serial port. The trap path always uses serial.
+#define VQ_MAX 128
+static u16 vio, vqn[2], vseen[2];
+static u8 vring[2][3*4096] __attribute__((aligned(4096)));
+static u8 vrx[8][256], vtx[8][2048], vtx_free[8];
+static u8 vin[1024]; static u32 vin_h, vin_t;
+static u64 vphys(void*p){ return (u64)p-KBASE; }
+static u8* vavail(int q){ return vring[q]+16*vqn[q]; }
+static u8* vused(int q){ return vring[q]+4096; }
+static void vdesc(int q,int i,void*buf,u32 len,u16 flags){ u8*d=vring[q]+i*16; *(u64*)d=vphys(buf); *(u32*)(d+8)=len; *(u16*)(d+12)=flags; *(u16*)(d+14)=0; }
+static void vpost(int q,u16 id){ u8*a=vavail(q); u16 idx=*(u16*)(a+2); *(u16*)(a+4+(idx%vqn[q])*2)=id; *(u16*)(a+2)=idx+1; }
+static void vcon_init(void){
+  for(u32 dev=0;dev<32;dev++){
+    hw_outl(0xCF8,0x80000000|dev<<11); if(hw_inl(0xCFC)!=0x10031AF4) continue;
+    hw_outl(0xCF8,0x80000000|dev<<11|0x10); u32 bar=hw_inl(0xCFC); if(!(bar&1)) continue;
+    hw_outl(0xCF8,0x80000000|dev<<11|4); hw_outw(0xCFC,hw_inw(0xCFC)|0x405);
+    vio=bar&0xFFFC; outb(vio+0x12,0); outb(vio+0x12,3); (void)hw_inl(vio); hw_outl(vio+4,0);
+    for(int q=0;q<2;q++){ hw_outw(vio+0xE,q); u16 n=hw_inw(vio+0xC); if(n<16||n>VQ_MAX){ outb(vio+0x12,0); return; }
+      vqn[q]=n; for(u32 i=0;i<sizeof vring[q];i++) vring[q][i]=0; *(u16*)vavail(q)=1; vseen[q]=0; hw_outl(vio+8,(u32)(vphys(vring[q])>>12)); }
+    for(int i=0;i<8;i++){ vdesc(0,i,vrx[i],256,2); vpost(0,i); vtx_free[i]=1; }
+    outb(vio+0x12,7); hw_outw(vio+0x10,0); vcon_on=1; return; } }
+// Typing that arrived: into a small ring, and the buffers go back to the device.
+static void vcon_take(void){ u8*u=vused(0); int any=0;
+  while(vseen[0]!=*(u16*)(u+2)){ u8*e=u+4+(vseen[0]%vqn[0])*8; u32 id=*(u32*)e,len=*(u32*)(e+4);
+    if(id<8){ if(len>256) len=256; for(u32 i=0;i<len;i++) if(((vin_h-vin_t)&1023)<1023){ vin[vin_h&1023]=vrx[id][i]; vin_h++; } vdesc(0,id,vrx[id],256,2); vpost(0,id); any=1; }
+    vseen[0]++; }
+  if(any) hw_outw(vio+0x10,0); }
+// Output: whatever waits in the ring, as many buffers as the device has given back.
+static void vcon_out(void){ u8*u=vused(1);
+  while(vseen[1]!=*(u16*)(u+2)){ u32 id=*(u32*)(u+4+(vseen[1]%vqn[1])*8); if(id<8) vtx_free[id]=1; vseen[1]++; }
+  int any=0;
+  while(ser_tail!=ser_head){ int f=-1; for(int i=0;i<8;i++) if(vtx_free[i]){ f=i; break; } if(f<0) break;
+    u32 n=(ser_head-ser_tail)&0xFFFF; if(n>2048) n=2048; for(u32 i=0;i<n;i++) vtx[f][i]=ser_ring[(ser_tail+i)&0xFFFF];
+    ser_tail+=n; vtx_free[f]=0; vdesc(1,f,vtx[f],n,0); vpost(1,f); any=1; }
+  if(any) hw_outw(vio+0x10,1); }
+// One typed byte from either console, or all ones if there is none.
+u64 hw_ser_get(void){
+  if(vcon_on){ vcon_take(); if(vin_h!=vin_t){ u8 b=vin[vin_t&1023]; vin_t++; return b; } }
+  if(have_serial&&(inb(0x3FD)&1)) return inb(0x3F8);
+  return ~0ull; }
 void hw_idle(void){ if(have_timer) __asm__ volatile("sti;hlt"); else __asm__ volatile("pause"); }
 void hw_halt(void){ outb(0x604,0); __asm__ volatile("outw %0,%1"::"a"((u16)0x2000),"Nd"((u16)0x604)); for(;;) __asm__ volatile("cli;hlt"); }
 void hw_reboot(void){ for(int i=0;i<100000&&(inb(0x64)&2);i++); outb(0x64,0xFE); outb(0xCF9,2); outb(0xCF9,6);
@@ -182,7 +228,7 @@ u64 hw_info(u32 k){ switch(k){
   case 0: return fb; case 1: return fb_pitch; case 2: return fb_w; case 3: return fb_h; case 4: return fb_type;
   case 5: return (u64)font_psf; case 6: return heap_total; case 7: return heap_used; case 8: return restarts;
   case 9: return (u64)klog; case 10: return klog_len; case 11: return (u64)brand; case 12: return now_ns()/1000000;
-  case 13: return tsc_hz; case 14: return have_serial; case 15: return fb_rgb; case 16: klog_len=0; return 0;
+  case 13: return tsc_hz; case 14: return have_serial||vcon_on; case 15: return fb_rgb; case 16: klog_len=0; return 0;
   case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; case 22: return cmdline; }
   return 0; }
 
@@ -245,5 +291,6 @@ void boot_main(u32 mbp,u32 magic){
   irq_init();
   for(void(**f)(void)=__init_start;f<__init_end;f++) if(*f) (*f)();
   // A Blood trap unwinds out of kmain and lands here. The kernel clots, and starts again.
+  vcon_init();
   for(;;){ kmain(); restarts++; const char*m=kblood_last_trap_msg(); if(m) write(2,m,strlen(m)); sputs("[clot] kernel trapped, restarting\n"); if(restarts>1000) die("bled out\n"); }
 }

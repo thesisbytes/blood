@@ -67,6 +67,8 @@ Detach from tmux (Ctrl-B d) and the prompt is back with tmux still running; `tmu
 On the serial line BloodOS asks the terminal its size at boot and when a program starts, so full-screen
 programs fit your window; `size` asks again (after resizing), `size ROWS COLS` sets it by hand.
 A system call a program asks for that is not there is no longer written on the screen: `missing` lists them.
+`remote/blood-vm` gives the machine a virtio console beside the serial port: output goes out in whole buffers
+instead of single bytes, which matters most with KVM. `BLOODOS_CONSOLE=serial` turns that off.
 A serial terminal that stops reading (a phone that dropped off) holds up only the program writing to it:
 output waits in a queue, and everything else, in front or behind, keeps running.
 Not there: flow control (Ctrl-S), signalfd (so `script` does not start), flock does nothing, and a shared
