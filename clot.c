@@ -347,6 +347,10 @@ void hw_page_share(u64 p){ if(p>=pg_base&&(p-pg_base)/4096<pg_n&&pg_refs[(p-pg_b
 u64 hw_page_users(u64 p){ return p>=pg_base&&(p-pg_base)/4096<pg_n?pg_refs[(p-pg_base)/4096]:0; }
 void hw_page_drop(u64 p){ if(p<pg_base||(p-pg_base)/4096>=pg_n) return; u64 i=(p-pg_base)/4096; if(pg_refs[i]) pg_refs[i]--; else munmap((void*)p,4096); }
 u64 hw_file_pages(u64 n){ return (u64)pages(n,2); }
+// Makes a file's run of pages longer where it lies, if the pages after it are free. 1 if it did.
+u64 hw_file_extend(u64 p,u64 have,u64 want){ if(p<pg_base||want<=have) return 0; u64 i=(p-pg_base)/4096; if(i+want>pg_n) return 0;
+  for(u64 j=i+have;j<i+want;j++) if(pg_map[j]) return 0;
+  memset(pg_map+i+have,2,want-have); heap_used+=(want-have)*4096; memset((void*)(p+have*4096),0,(want-have)*4096); return 1; }
 void hw_reset_files(void){ for(u64 i=0;i<pg_n;i++) if(pg_map[i]==2){ pg_map[i]=0; heap_used-=4096; } pg_hint=0; }
 // A checksum for the keep drive: fast, and chained through h so a file can be summed in pieces of whole words.
 u64 hw_sum(u64 a,u64 n,u64 h){ u64*p=(u64*)a; for(u64 i=0;i<n/8;i++){ h=(h^p[i])*0x100000001B3ull; h^=h>>29; }

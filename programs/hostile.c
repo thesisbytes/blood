@@ -123,6 +123,11 @@ int main(int argc, char **argv) {
         unlink("/tmp/reserve.root"); unlink("/tmp/reserve.fill"); unlink("/tmp/reserve.more");
         printf("hostile: a user %s the disk as far as it may, and root %s\n", WIFEXITED(st) && WEXITSTATUS(st) == 0 ? "filled" : "DID NOT FILL", wrote ? "still has room" : "HAS NONE LEFT"); return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "bigfile")) {   // one file, written on and on: it must get nearly all the room there is, not half of it
+        struct statfs s; statfs("/tmp", &s); long room = (long)s.f_bavail * s.f_bsize >> 20, got = 0; static char mb[1 << 20];
+        int f = open("/tmp/bigfile", O_CREAT | O_WRONLY | O_TRUNC, 0644); while (got < room + 8 && write(f, mb, sizeof mb) == sizeof mb) got++;
+        close(f); unlink("/tmp/bigfile"); printf("hostile: one file took %s of the room (%ld of %ld MB)\n", got * 10 >= room * 9 ? "nearly all" : "ONLY A PART", got, room); return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "names")) {
         // Names of a thousand letters until there is no room: the kernel keeps names in its own memory and must say
         // ENOSPC while it still has some. Then renaming the folder above must not make them all longer.

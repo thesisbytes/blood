@@ -1,0 +1,86 @@
+// Hard links (docs/links.md), checked the same way on Linux and on BloodOS, in /tmp where BloodOS allows them.
+//   links              the fixed checks; "links: N/N passed"
+//   links rand SEED N  N random steps with three names in two folders; all the answers together make one number,
+//                      which must be the one Linux gives for the same seed
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+static int passed, total; static char top[64];
+static void check(const char *what, int ok) { total++; if (ok) passed++; else printf("links: FAILED: %s (errno %d)\n", what, errno); }
+static char *at(const char *name) { static char b[4][200]; static int i; i = (i + 1) % 4; snprintf(b[i], 200, "%s/%s", top, name); return b[i]; }
+static long nlink(const char *name) { struct stat s; return stat(at(name), &s) ? -1 : (long)s.st_nlink; }
+static int listed(const char *dir, const char *want) { DIR *d = opendir(at(dir)); int n = 0; for (struct dirent *e; d && (e = readdir(d));) if (!strcmp(e->d_name, want)) n++; if (d) closedir(d); return n; }
+static void put(const char *name, const char *text) { int f = open(at(name), O_CREAT | O_WRONLY | O_TRUNC, 0644); write(f, text, strlen(text)); close(f); }
+static int holds(const char *name, const char *text) { char b[64] = ""; int f = open(at(name), O_RDONLY); if (f < 0) return 0; read(f, b, 63); close(f); return !strcmp(b, text); }
+int main(int argc, char **argv) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    snprintf(top, sizeof top, "/tmp/links.%d", (int)getpid()); mkdir(top, 0777); mkdir(at("d"), 0777); mkdir(at("e"), 0777);
+    if (argc > 3 && !strcmp(argv[1], "rand")) {
+        unsigned long s = 88172645463325252ul ^ (strtoul(argv[2], 0, 10) * 2654435761ul), h = 1469598103934665603ul; long n = atol(argv[3]);
+        const char *names[6] = { "d/a", "d/b", "d/c", "e/a", "e/b", "e/c" }; int held = -1;
+        for (long i = 0; i < n; i++) {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17; int x = (s >> 8) % 6, y = (s >> 16) % 6, what = (s >> 24) % 8; long r = 0;
+            errno = 0;
+            if (what == 0) { int f = open(at(names[x]), O_CREAT | O_WRONLY, 0644); r = f < 0 ? -errno : 1; if (f >= 0) { char c = 'A' + i % 26; pwrite(f, &c, 1, 0); close(f); } }
+            else if (what == 1 || what == 2) r = link(at(names[x]), at(names[y])) ? -errno : 1;
+            else if (what == 3) r = unlink(at(names[x])) ? -errno : 1;
+            else if (what == 4) r = rename(at(names[x]), at(names[y])) ? -errno : 1;
+            else if (what == 5) { if (held >= 0) { struct stat st; fstat(held, &st); r = st.st_nlink * 100 + st.st_size; close(held); held = -1; } else { held = open(at(names[x]), O_RDONLY); r = held < 0 ? -errno : 2; } }
+            else if (what == 6) { char c = 'a' + i % 26; int f = open(at(names[x]), O_WRONLY); r = f < 0 ? -errno : 3; if (f >= 0) { pwrite(f, &c, 1, 1 + i % 3); close(f); } }
+            else { char b[8] = ""; int f = open(at(names[x]), O_RDONLY); r = f < 0 ? -errno : read(f, b, 7); if (f >= 0) close(f); for (int j = 0; j < 7; j++) r = r * 31 + b[j]; }
+            h = (h ^ (unsigned long)r) * 1099511628211ul;
+            for (int j = 0; j < 6; j++) { struct stat st; long v = stat(at(names[j]), &st) ? -1 : (long)st.st_nlink * 1000 + st.st_size; h = (h ^ (unsigned long)v) * 1099511628211ul; }
+            h = (h ^ (unsigned long)(listed("d", "a") + 2 * listed("d", "b") + 4 * listed("d", "c") + 8 * listed("e", "a") + 16 * listed("e", "b") + 32 * listed("e", "c"))) * 1099511628211ul;
+        }
+        for (int j = 0; j < 6; j++) unlink(at(names[j])); rmdir(at("d")); rmdir(at("e")); rmdir(top);
+        printf("links: rand %s %ld %016lx\n", argv[2], n, h); return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "edges")) {   // BloodOS's own rules (docs/links.md), which Linux does not have
+        int right = 0; put("d/f", "f"); symlink(at("d/f"), at("d/sym")); mkdir("/root/linkroom", 0755);
+        right += link(at("d/f"), "/root/linkroom/x") == -1 && errno == EPERM;                                  // a name outside /tmp and /dev/shm
+        right += link(at("d/f"), at("d/g")) == 0 && rename(at("d/g"), "/root/linkroom/g") == -1 && errno == EXDEV;   // a file with two names stays
+        right += rename(at("d"), "/root/linkroom/d") == -1 && errno == EXDEV;                                    // and so does the folder holding it
+        right += link(at("d/sym"), at("d/s2")) == -1 && errno == EPERM;                                           // no second name for a link
+        int many = 0; char nm[32]; for (; many < 2000; many++) { snprintf(nm, sizeof nm, "e/m%d", many); if (link(at("d/f"), at(nm))) break; }
+        right += many == 999 && errno == EMLINK;                                                                  // a thousand names and no more (one is d/g)
+        chmod(at("e"), 0700); fflush(stdout); pid_t k = fork(); if (k == 0) { setgid(1000); setuid(1000); _exit(link(at("e/m1"), "/tmp/stolen") == -1 && errno == EACCES); }
+        int st; waitpid(k, &st, 0); right += WEXITSTATUS(st) == 1;                                                // not through a folder one may not enter
+        for (int i = 0; i < many; i++) { snprintf(nm, sizeof nm, "e/m%d", i); unlink(at(nm)); }
+        unlink(at("d/g")); unlink(at("d/sym")); unlink(at("d/f")); rmdir(at("d")); rmdir(at("e")); rmdir(top); rmdir("/root/linkroom");
+        printf("links: edges %d of 6 right\n", right); return right != 6;
+    }
+    put("d/one", "first");
+    check("a second name", link(at("d/one"), at("e/two")) == 0 && nlink("d/one") == 2 && nlink("e/two") == 2 && holds("e/two", "first"));
+    struct stat a, b; stat(at("d/one"), &a); stat(at("e/two"), &b);
+    check("both names are the same file", a.st_ino == b.st_ino && listed("d", "one") == 1 && listed("e", "two") == 1);
+    put("e/two", "second"); check("written through one name, read through the other", holds("d/one", "second"));
+    check("the name is taken", link(at("d/one"), at("e/two")) == -1 && errno == EEXIST);
+    check("no name for what is not there", link(at("d/none"), at("e/x")) == -1 && errno == ENOENT);
+    check("no second name for a folder", link(at("d"), at("e/folder")) == -1 && errno == EPERM);
+    check("moving one name onto the other does nothing", rename(at("d/one"), at("e/two")) == 0 && nlink("d/one") == 2 && nlink("e/two") == 2);
+    check("a name can move", rename(at("e/two"), at("d/three")) == 0 && nlink("d/three") == 2 && listed("e", "two") == 0 && listed("d", "three") == 1 && holds("d/three", "second"));
+    int f = open(at("d/one"), O_RDWR);
+    check("the first name goes, the file stays under the other", unlink(at("d/one")) == 0 && nlink("d/three") == 1 && holds("d/three", "second") && listed("d", "one") == 0);
+    check("the last name goes, the open file stays", unlink(at("d/three")) == 0 && fstat(f, &a) == 0 && a.st_nlink == 0 && pread(f, top + 40, 6, 0) == 6 && listed("d", "three") == 0);
+    close(f);
+    put("d/p", "p"); put("d/q", "q"); link(at("d/p"), at("d/p2"));
+    check("moving a file onto one name of another takes only that name", rename(at("d/q"), at("d/p2")) == 0 && holds("d/p2", "q") && holds("d/p", "p") && nlink("d/p") == 1);
+    link(at("d/p"), at("e/p3")); check("a folder moves with the names in it", rename(at("e"), at("d/inner")) == 0 && holds("d/inner/p3", "p") && nlink("d/inner/p3") == 2 && unlink(at("d/p")) == 0 && holds("d/inner/p3", "p"));
+    int many = 0; char nm[32]; for (; many < 400; many++) { snprintf(nm, sizeof nm, "d/m%d", many); if (link(at("d/inner/p3"), at(nm))) break; }
+    check("400 names for one file", many == 400 && nlink("d/inner/p3") == 401);
+    for (int i = 0; i < many; i++) { snprintf(nm, sizeof nm, "d/m%d", i); unlink(at(nm)); }
+    check("and gone again", nlink("d/inner/p3") == 1);
+    // somebody else's file: a name for it only if they could read and write it
+    put("d/secret", "s"); chmod(at("d/secret"), 0600); put("d/open", "o"); chmod(at("d/open"), 0666); chmod(at("d"), 0777);
+    fflush(stdout); pid_t k = fork(); if (k == 0) { setgid(1000); setuid(1000); int no = link(at("d/secret"), at("d/mine")) == -1 && errno == EPERM, yes = link(at("d/open"), at("d/mine2")) == 0; _exit(no + 2 * yes); }
+    int st; waitpid(k, &st, 0); check("a user gets no name for a file they may not read and write, and one for a file they may", WEXITSTATUS(st) == 3);
+    unlink(at("d/mine2")); unlink(at("d/secret")); unlink(at("d/open")); unlink(at("d/p2")); unlink(at("d/inner/p3")); rmdir(at("d/inner")); rmdir(at("d")); rmdir(top);
+    printf("links: %d/%d passed\n", passed, total); return passed != total;
+}

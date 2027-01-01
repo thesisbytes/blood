@@ -1,6 +1,6 @@
 # Hard links: what they take
 
-Not built. Central asked for hard links so that Python's `multiprocessing` works (`sem_open` makes its file under a
+The first step is built (see "As built" at the end); the keep drive is not. Central asked for hard links so that Python's `multiprocessing` works (`sem_open` makes its file under a
 passing name in `/dev/shm`, links it to the real name, and removes the passing one), and said: if that is too much
 for one round, write down what it takes and do `/dev/shm` first. `/dev/shm` is there now. This page is the rest.
 
@@ -34,7 +34,30 @@ Entries in folders (1) and the count (2), for files in folders that are never ke
 does not arise. That is enough for `sem_open`, and it can be tested against Linux with a program like `locks`. The
 keep formats after that, as a round of their own with power cuts.
 
-## Until then
+## As built: the first step
 
-`link()` says EPERM, as it did. Python's `multiprocessing.Queue` and `Pool` do not work; `threading`, `subprocess`
-and `os.fork` do.
+Hard links for plain files, where both names are under `/tmp` or `/dev/shm`. Anywhere else `link()` says EPERM.
+
+- **How.** A file's node keeps one name. Every further name is a small node of its own, a name node, that stands in
+  the folder's list and says which file it is a name of. The index maps every name to the file itself, so opening,
+  stat and everything else by path needed no change. Folders' lists, listings and moving a folder work on nodes as
+  before, and a name node is a node.
+- **The count** is in `stat` (`st_nlink`), 0 for an open file whose last name is gone.
+- **unlink** takes one name. If it is the one the file calls itself by, another name takes that place, so
+  `/proc/PID/fd` never shows a name that is gone while another exists.
+- **rename** of one name onto another name of the same file does nothing. A name can move; a folder moves with the
+  names in it. Moving a file onto one name of another file takes only that name from the other.
+- **Central's rules**: a file with more than one name, or a folder holding one, does not move out to where files are
+  kept (EXDEV, so `mv` copies). A name costs what an empty file costs and counts against the room for names.
+- **Who may**: root, the file's owner, or someone who may read and write it; and they must be able to write the
+  folder of the new name and get through the folders on the way. Not a folder, not a link, not a socket.
+- **At most 1,000 further names for one file** (EMLINK), so that looking through a file's names stays cheap.
+- Differs from Linux: a second name for a symbolic link is refused (Linux links the link itself).
+
+Tested with `programs/links.c`: 15 fixed checks and a random test (three names in two folders, every answer and every
+`st_nlink`, size and listing folded into one number) that gives Linux's number for the same seed, and `links edges`
+for the rules above that Linux does not have. Python's `multiprocessing.Queue` and `Pool` work.
+
+## Still to do
+
+The keep drive (point 5): a round of its own, with power cuts.

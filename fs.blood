@@ -40,9 +40,10 @@ struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, r
 /// `kids[n]`: the nodes directly inside folder `n`, in rising order, so that listing a folder, asking whether it
 /// is empty and moving it cost as much as the folder is big, not as much as the whole disk. `dead`: the deleted
 /// nodes still waiting for their last user.
-struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, heads: Vec<u64>, dead: Vec<u64>, vers: Vec<u64>, moved: Vec<u64>, mapped: bool, boss: bool }
+struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, heads: Vec<u64>, dead: Vec<u64>, vers: Vec<u64>, moved: Vec<u64>, mapped: bool, boss: bool,
+              same: Vec<u64>, links: Vec<u64>, names: Vec<Vec<u64>>, alias: Map<str, u64> }
 
-fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [], vers: [], moved: [], mapped: false, boss: true } }
+fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [], vers: [], moved: [], mapped: false, boss: true, same: [], links: [], names: [], alias: Map.new() } }
 
 /// Notes that a file's bytes changed: `vers[n]` is the change count at its last change. The keep drive writes a file
 /// again only when this has moved since it was saved.
@@ -202,6 +203,18 @@ fn disk_reserve(mut d: Disk, n: u64, need: u64) -> u64 needs { Hw, std.Unsafe } 
     let room = if room_for(d) > taken { page_down(room_for(d) - taken) } else { 0 }
     if page_up(need) > room { return fault_code(ENOSPC) }
     let want = least(page_up(if need > cap * 2 { need } else { cap * 2 }), room)
+    // Longer where it lies, if what comes after it in memory is free: then nothing moves, and a big file does not
+    // need room for two of itself. First as much as it would like, then just what it needs.
+    if d.nodes[n].ram && cap > 0 {
+        let least_more = page_up(need)
+        for target in [want, least_more] {
+            if target > cap && target <= room && Hw.file_extend(d.nodes[n].data, cap / PAGE, target / PAGE) != 0 {
+                d.used = d.used - cap + target
+                d.nodes[n].cap = target
+                return 0
+            }
+        }
+    }
     let fresh = 0u64
     if want > 0 {
         fresh = Hw.file_pages(want / PAGE)
@@ -278,6 +291,106 @@ fn disk_put(mut d: Disk, n: u64, text: str) -> u64 needs { Hw, std.Unsafe } {
     0
 }
 
+// ---- Hard links (docs/links.md): more names for one file, in folders that are never kept ----
+//
+// A file's node holds one name, `path`. Every further name is a small node of its own, a "name node", that only
+// stands in folders' lists: `same[a]` says which file name node `a` is a name of. The index maps every name, first
+// or further, to the file itself, so opening and everything else by path needs no care. `links[n]` counts the
+// further names of file `n`, `names[n]` lists their name nodes, and `alias` finds a name node by its path.
+
+const EMLINK: u64 = 31
+const EXDEV: u64 = 18
+/// A file may have this many names besides its first.
+const MOST_LINKS: u64 = 1000
+
+fn same_of(d: Disk, i: u64) -> u64 { if i < d.same.len() { d.same[i] } else { NONE } }
+fn links_of(d: Disk, n: u64) -> u64 { if n < d.links.len() { d.links[n] } else { 0 } }
+/// Under a folder whose contents are never saved to the keep drive.
+fn unkept(path: str) -> bool { path.starts_with("/tmp/") || path.starts_with("/dev/shm/") }
+
+/// Gives file `n` one more name. The caller has checked who may, and that both names are where links may be.
+fn disk_link(mut d: Disk, n: u64, new: str) -> u64 needs { Hw } {
+    if new.len() > MAX_PATH { return fault_code(ENAMETOOLONG) }
+    if d.index.contains(new) { return fault_code(EEXIST) }
+    let .Some(up) = d.index.lookup(parent_of(new)) else { return fault_code(ENOENT) }
+    if !is_dir(d, up) { return fault_code(ENOTDIR) }
+    if links_of(d, n) >= MOST_LINKS { return fault_code(EMLINK) }
+    // A name costs room even when the file does not.
+    if d.made >= max_files() || !room_for_name() || !names_for(d) || d.used + NODE_COST > room_for(d) { return fault_code(ENOSPC) }
+    let node = Node { path: new.clone(), data: 0, size: 0, cap: 0, mode: d.nodes[n].mode, link: "", ram: true, made: true, gone: false, mtime: d.nodes[n].mtime, uid: d.nodes[n].uid, gid: d.nodes[n].gid, svc: 0 }
+    let a = d.free.pop() ?? NONE
+    if a == NONE {
+        a = d.nodes.len()
+        d.nodes.push(move node)
+    } else {
+        d.nodes[a] = move node
+    }
+    if a < d.kids.len() && !d.kids[a].is_empty() {
+        d.kids[a] = []
+        d.heads[a] = 0
+    }
+    while d.same.len() <= a { d.same.push(NONE) }
+    while d.links.len() <= n {
+        d.links.push(0)
+        d.names.push([])
+    }
+    d.same[a] = n
+    d.links[n] += 1
+    d.names[n].push(a)
+    d.index.insert(new.clone(), n)
+    d.alias.insert(new.clone(), a)
+    kid_add(mut d, up, a)
+    d.changes += 1
+    d.made += 1
+    d.used += NODE_COST
+    0
+}
+
+/// Gives a name node back.
+fn name_free(mut d: Disk, a: u64) {
+    d.nodes[a] = Node { path: "", data: 0, size: 0, cap: 0, mode: 0, link: "", ram: true, made: false, gone: false, mtime: 0, uid: 0, gid: 0, svc: 0 }
+    d.same[a] = NONE
+    d.used -= NODE_COST
+    d.made -= 1
+    d.free.push(a)
+}
+
+/// Takes the name `path` away from file `n`. True if that was its last name: the file is then out of the tree, as
+/// after `disk_drop`. If the name that goes is the one the file calls itself by, another of its names takes that place.
+fn disk_unname(mut d: Disk, path: str, n: u64) -> bool {
+    if links_of(d, n) == 0 {
+        disk_drop(mut d, n)
+        return true
+    }
+    d.changes += 1
+    if d.nodes[n].path == path {
+        let a = d.names[n].pop() ?? NONE
+        let other = d.nodes[a].path.clone()
+        let _ = d.index.remove(path)
+        if d.index.lookup(parent_of(path)) is .Some(up) { kid_del(mut d, up, n) }
+        if d.index.lookup(parent_of(other)) is .Some(up) {
+            kid_del(mut d, up, a)
+            kid_add(mut d, up, n)
+        }
+        let _ = d.alias.remove(other)
+        name_free(mut d, a)
+        d.nodes[n].path = other
+    } else {
+        let a = d.alias.lookup(path) ?? NONE
+        let _ = d.index.remove(path)
+        let _ = d.alias.remove(path)
+        if a != NONE {
+            if d.index.lookup(parent_of(path)) is .Some(up) { kid_del(mut d, up, a) }
+            let keep: Vec<u64> = []
+            for x in d.names[n] { if x != a { keep.push(x) } }
+            d.names[n] = keep
+            name_free(mut d, a)
+        }
+    }
+    d.links[n] -= 1
+    false
+}
+
 /// Takes a name out of the tree. Its bytes stay until nothing has it open or mapped; then `disk_reap`.
 fn disk_drop(mut d: Disk, n: u64) {
     let _ = d.index.remove(d.nodes[n].path.clone())
@@ -313,12 +426,21 @@ fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 needs { 
     victim = NONE
     let .Some(n) = d.index.lookup(old) else { return fault_code(ENOENT) }
     if old == new { return 0 }
+    // Two names of one file: moving one onto the other does nothing, and both stay.
+    if d.index.lookup(new) is .Some(t) { if t == n { return 0 } }
+    // The name node, if `old` is one of a file's further names.
+    let named = d.alias.lookup(old) ?? NONE
     d.changes += 1
     if old == "/" || new.starts_with("$old/") { return fault_code(EINVAL) }
     if new.len() > MAX_PATH { return fault_code(ENAMETOOLONG) }
     let .Some(up) = d.index.lookup(parent_of(new)) else { return fault_code(ENOENT) }
     if !is_dir(d, up) { return fault_code(ENOTDIR) }
     let folder = is_dir(d, n)
+    // A file with more than one name stays where links may be, and so does a folder holding one: out of there, `mv` copies.
+    if !unkept(new) {
+        if links_of(d, n) > 0 { return fault_code(EXDEV) }
+        if folder { for i in inside(d, n) { if same_of(d, i) != NONE || links_of(d, i) > 0 { return fault_code(EXDEV) } } }
+    }
     let grows = if new.len() > old.len() { new.len() - old.len() } else { 0 }
     // A longer name takes room too, also one file's: each is held twice.
     if grows > 0 && Hw.info(25) + grows * 3 > heap_for(d) { return fault_code(ENOSPC) }
@@ -334,17 +456,36 @@ fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 needs { 
         if folder && !is_dir(d, t) { return fault_code(ENOTDIR) }
         if !folder && is_dir(d, t) { return fault_code(EISDIR) }
         if folder && !disk_empty(d, new) { return fault_code(ENOTEMPTY) }
-        disk_drop(mut d, t)
-        victim = t
+        // Only this name of what was there goes; the file itself only with its last name.
+        if disk_unname(mut d, new, t) { victim = t }
     }
     if folder {
         for i in inside(d, n) {
             let path = d.nodes[i].path.clone()
             let moved = "$new/${path[old.len() + 1..path.len()]}"
             let _ = d.index.remove(path)
-            d.index.insert(moved.clone(), i)
+            let file = same_of(d, i)
+            if file != NONE {
+                // A further name of some file: the index leads to the file, and the name node is found under its new path.
+                d.index.insert(moved.clone(), file)
+                let _ = d.alias.remove(path)
+                d.alias.insert(moved.clone(), i)
+            } else {
+                d.index.insert(moved.clone(), i)
+            }
             d.nodes[i].path = moved
         }
+    }
+    if named != NONE {
+        // One of a file's further names moves: its name node changes folder and path; the file does not notice.
+        if d.index.lookup(parent_of(old)) is .Some(was) { kid_del(mut d, was, named) }
+        kid_add(mut d, up, named)
+        let _ = d.index.remove(old)
+        d.index.insert(new.clone(), n)
+        let _ = d.alias.remove(old)
+        d.alias.insert(new.clone(), named)
+        d.nodes[named].path = new.clone()
+        return 0
     }
     if d.index.lookup(parent_of(old)) is .Some(was) { kid_del(mut d, was, n) }
     kid_add(mut d, up, n)

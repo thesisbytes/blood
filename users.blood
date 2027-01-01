@@ -48,6 +48,17 @@ fn may_reach(p: Proc, path: str) -> bool {
 
 /// Whether the caller may add or remove the name `path` in its folder. With `victim` (a node about to be
 /// removed or replaced): in a sticky folder such as /tmp only its owner, or the folder's, may.
+/// Whether a sticky folder keeps the caller from removing or renaming `victim` in it: only the file's owner, the
+/// folder's owner and root may. Linux calls that EPERM, not EACCES.
+fn stuck(p: Proc, path: str, victim: u64) -> bool {
+    if euid(p) == 0 || victim == NONE { return false }
+    let cut = 0u64
+    for j in 0..path.len() { if path.byte(j) == '/' { cut = j } }
+    let parent = if cut == 0 { "/" } else { path[0..cut].clone() }
+    let .Some(d) = p.disk.index.lookup(parent) else { return false }
+    p.disk.nodes[d].mode & 0x200 != 0 && may(p, d, 3) && p.disk.nodes[victim].uid != euid(p) && p.disk.nodes[d].uid != euid(p)
+}
+
 fn may_alter(p: Proc, path: str, victim: u64) -> bool {
     if euid(p) == 0 { return true }
     if !may_reach(p, path) { return false }

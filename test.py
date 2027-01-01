@@ -76,7 +76,7 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "lockrand")
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "lockrand")
 for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
@@ -88,6 +88,8 @@ if len(specs) == len(PROGS):
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("size", b"size: "), ("sync", b"sync: there is no keep drive"), ("missing", b"system call"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
                   ("hostile", b"hostile: 40/40 refused"), ("hostile jump", b"crashed: fault 14"), ("hostile reserve", b"hostile: a user filled the disk as far as it may, and root still has room"), ("df", b"disk: 0 KiB used of"),
+                  ("links", b"links: 15/15 passed"), ("links rand 1 3000", b"links: rand 1 3000 1a601d2ead52587a"), ("links rand 2 3000", b"links: rand 2 3000 9b31c868bd93a459"), ("links edges", b"links: edges 6 of 6 right"),
+                  ("hostile bigfile", b"hostile: one file took nearly all of the room"), ("df", b"disk: 0 KiB used of"),
                   ("cow", b"cow: 10/10 passed"), ("cow many", b"cow: 200 forks of 64 MB right"), ("cow after", b"cow: 40 times fork, then write 64 MB: right"),
                   ("cowx tree 1 1", b"TREE bad 0"), ("cowx threads", b"THREADS bad 0 alarms yes"), ("cowx holders 60", b"HOLDERS 60 bad 0"), ("cowx chain 50", b"CHAIN 50 bad 0"),
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
@@ -593,6 +595,8 @@ if b"/bin/claude" in head:
     # A real ps, run from a shell: it reads /proc/PID/stat and cmdline. And node starting a child and reading what it says.
     daily += [("bash -c 'sleep 30 & sleep 1; ps | grep -c \"^ *$! .*sleep 30\"; tr \"\\0\" \" \" < /proc/$!/cmdline; echo; kill $!'", b"1\r\nsleep 30 \r\n")]
     if b"/bin/node" in head: daily += [("node -e 'console.log(require(\"child_process\").execSync(\"echo from-a-child\").toString().trim() + \"!\")'", b"from-a-child!\r\n")]
+    # Python's multiprocessing: queues and pools, which want /dev/shm and a second name for a file there.
+    if b"/bin/python3" in head: daily += [("python3 -c 'exec(\"import multiprocessing as m\\ndef f(x): return abs(x)\\nc = m.get_context(\\\"fork\\\"); q = c.Queue(); k = [c.Process(target=lambda i=i: q.put(i)) for i in range(6)]\\n[x.start() for x in k]; s = sum(q.get(timeout=9) for _ in k); [x.join() for x in k]\\nwith c.Pool(8) as p: print(\\\"POOL\\\", sum(p.map(f, range(-5000, 0))), s)\")'", b"POOL 12502500 15\r\n")]
     # SQLite in its write-ahead mode: it shares a file between connections through a writable mapping, and asks about locks.
     if b"/bin/python3" in head: daily += [("python3 -c 'import sqlite3; c = sqlite3.connect(\"/root/w.db\"); m = c.execute(\"pragma journal_mode=wal\").fetchone()[0]; c.execute(\"create table t(x)\"); [c.execute(\"insert into t values(?)\", (i,)) for i in range(500)]; c.commit(); d = sqlite3.connect(\"/root/w.db\"); print(m, *d.execute(\"select count(*), sum(x) from t\").fetchone())'", b"wal 500 124750\r\n")]
     # Three processes writing one SQLite database at once: the locks between them decide whether all 900 rows arrive.

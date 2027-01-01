@@ -1420,6 +1420,11 @@ fn put_stat(mut p: Proc, at: u64, mode: u64, size: u64, ino: u64, time: u64, wid
     0
 }
 
+/// Writes how many names a file has into a stat (or statx) that put_stat just filled.
+fn put_links(at: u64, wide: bool, count: u64) needs { std.Unsafe } {
+    if wide { poke32(at + 16, count.to_u32()) } else { poke64(at + 16, count) }
+}
+
 /// Writes a file's owner into a stat (or statx) that put_stat just filled.
 fn put_owner(at: u64, wide: bool, uid: u64, gid: u64) needs { std.Unsafe } {
     poke32(at + (if wide { 20 } else { 28 }), uid.to_u32())
@@ -1435,6 +1440,7 @@ fn stat_path(mut p: Proc, raw: str, at: u64, follow: bool, wide: bool) -> u64 ne
         let size = if p.disk.nodes[n].link.is_empty() { p.disk.nodes[n].size } else { p.disk.nodes[n].link.len() }
         let r = put_stat(mut p, at, p.disk.nodes[n].mode, size, n + 2, p.disk.nodes[n].mtime, wide)
         if r == 0 { put_owner(at, wide, p.disk.nodes[n].uid, p.disk.nodes[n].gid) }
+        if r == 0 { put_links(at, wide, 1 + links_of(p.disk, n)) }
         return r
     }
     if made_up(p, path) is .Some(_) { return put_stat(mut p, at, 0x8124, 0, 9000, p.boot_time, wide) }
@@ -1472,6 +1478,8 @@ fn stat_fd(mut p: Proc, fd: u64, at: u64, wide: bool) -> u64 needs { Hw, std.Uns
             let n = p.fds[fd].node
             let r = put_stat(mut p, at, p.disk.nodes[n].mode, p.disk.nodes[n].size, n + 2, p.disk.nodes[n].mtime, wide)
             if r == 0 { put_owner(at, wide, p.disk.nodes[n].uid, p.disk.nodes[n].gid) }
+            // An open file whose last name is gone has no names.
+            if r == 0 { put_links(at, wide, if p.disk.nodes[n].gone { 0 } else { 1 + links_of(p.disk, n) }) }
             r
         },
         .Console => put_stat(mut p, at, 0x21B6, 0, 9005, p.boot_time, wide),
@@ -1840,7 +1848,7 @@ fn remove(mut p: Proc, raw: str, folder: bool) -> u64 needs { Hw, std.Unsafe } {
     let path = resolve(p, raw, false)
     let .Some(n) = p.disk.index.lookup(path) else { return fault_code(ENOENT) }
     // Whether the caller may is asked before what is there is told.
-    if !may_alter(p, path, n) { return fault_code(EACCES) }
+    if !may_alter(p, path, n) { return fault_code(if may_reach(p, path) && stuck(p, path, n) { EPERM } else { EACCES }) }
     if folder {
         if !is_dir(p.disk, n) { return fault_code(ENOTDIR) }
         if path == "/" { return fault_code(16) }
@@ -1848,9 +1856,25 @@ fn remove(mut p: Proc, raw: str, folder: bool) -> u64 needs { Hw, std.Unsafe } {
     } else if is_dir(p.disk, n) {
         return fault_code(EISDIR)
     }
-    disk_drop(mut p.disk, n)
-    if !in_use(p, n) { disk_reap(mut p.disk, n) }
+    // One name goes. The file goes with its last name, once nothing has it open.
+    if disk_unname(mut p.disk, path, n) && !in_use(p, n) { disk_reap(mut p.disk, n) }
     0
+}
+
+/// link and linkat: one more name for a file (docs/links.md). Only where nothing is kept: both names under /tmp or
+/// /dev/shm. Only plain files. And only for who owns the file, or may read and write it, or is root: a name is a
+/// way to keep a file someone else wanted gone.
+fn link_call(mut p: Proc, old_raw: str, new_raw: str, follow: bool) -> u64 needs { Hw, std.Unsafe } {
+    if old_raw.is_empty() || new_raw.is_empty() { return fault_code(ENOENT) }
+    let old = resolve(p, old_raw, follow)
+    let new = resolve(p, new_raw, false)
+    if !may_reach(p, old) || !may_reach(p, new) { return fault_code(EACCES) }
+    let .Some(n) = p.disk.index.lookup(old) else { return fault_code(ENOENT) }
+    if p.disk.index.contains(new) { return fault_code(EEXIST) }
+    if p.disk.nodes[n].mode & 0xF000 != 0x8000 || !unkept(old) || !unkept(new) { return fault_code(EPERM) }
+    if euid(p) != 0 && p.disk.nodes[n].uid != euid(p) && !may(p, n, 6) { return fault_code(EPERM) }
+    if !may_alter(p, new, NONE) { return fault_code(EACCES) }
+    disk_link(mut p.disk, n, new)
 }
 
 fn rename(mut p: Proc, old_raw: str, new_raw: str) -> u64 needs { Hw, std.Unsafe } {
@@ -1859,7 +1883,10 @@ fn rename(mut p: Proc, old_raw: str, new_raw: str) -> u64 needs { Hw, std.Unsafe
     let new = resolve(p, new_raw, false)
     let moved = p.disk.index.lookup(old) ?? NONE
     let over = p.disk.index.lookup(new) ?? NONE
-    if moved != NONE && (!may_alter(p, old, moved) || !may_alter(p, new, over)) { return fault_code(EACCES) }
+    if moved != NONE && (!may_alter(p, old, moved) || !may_alter(p, new, over)) {
+        let sticky = may_reach(p, old) && may_reach(p, new) && (stuck(p, old, moved) || stuck(p, new, over))
+        return fault_code(if sticky { EPERM } else { EACCES })
+    }
     let victim = NONE
     let r = disk_rename(mut p.disk, old, new, mut victim)
     if victim != NONE && !in_use(p, victim) { disk_reap(mut p.disk, victim) }
@@ -2438,7 +2465,18 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             let path = load_text(mut p, a)
             open(mut p, path, 0x241, b)
         },
-        86 | 265 => fault_code(EPERM),
+        86 => {
+            let old = load_text(mut p, a)
+            let new = load_text(mut p, b)
+            link_call(mut p, old, new, false)
+        },
+        265 => {
+            // linkat: 0x400 follows a link given as the old name; the empty-path kind is not there.
+            if e & (NONE - 0x400) != 0 { return fault_code(EINVAL) }
+            let old = at_path(mut p, a, b)
+            let new = at_path(mut p, c, d)
+            link_call(mut p, old, new, e & 0x400 != 0)
+        },
         88 => {
             let target = load_text(mut p, a)
             let path = load_text(mut p, b)
