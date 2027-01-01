@@ -254,8 +254,48 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
     if root.is_empty() { full } else { root }
 }
 
+/// Which process a path under /proc is about: "/proc/self" or "/proc/PID", with or without more behind it.
+/// Returns its place in the list of processes, or NONE; `rest` is what follows ("" or "/stat" and the like).
+fn proc_who(p: Proc, path: str, mut rest: str) -> u64 {
+    rest = ""
+    if !path.starts_with("/proc/") { return NONE }
+    let end = 6u64
+    while end < path.len() && path.byte(end) != '/' { end += 1 }
+    let name = path[6..end].clone()
+    let who = NONE
+    if name == "self" {
+        who = p.task
+    } else if !name.is_empty() {
+        let pid = std.num.parse_u64(name) catch { _ => NONE }
+        for i in 0..p.tasks.len() { if p.tasks[i].used && p.tasks[i].pid == pid { who = i } }
+    }
+    if who == NONE || who >= p.tasks.len() { return NONE }
+    rest = path[end..path.len()].clone()
+    who
+}
+
+/// /proc/PID/stat, status, cmdline and comm: enough for `ps` to list what is running.
+fn proc_file(p: Proc, path: str) -> Option<str> {
+    let rest = ""
+    let k = proc_who(p, path, mut rest)
+    if k == NONE { return .None }
+    let t = p.tasks[k]
+    let exe = if k == p.task { p.exe.clone() } else { t.exe.clone() }
+    let comm = base_of(exe)
+    if comm.len() > 15 { comm = comm[0..15].clone() }
+    let state = if t.zombie { "Z" } else if k == p.task { "R" } else { "S" }
+    match rest {
+        "/comm" => .Some("$comm\n"),
+        "/cmdline" => .Some(if t.zombie { "" } else { t.cmd.clone() }),
+        "/stat" => .Some("${t.pid} ($comm) $state ${t.ppid} ${t.pgid} ${t.sid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"),
+        "/status" => .Some("Name:\t$comm\nState:\t$state\nTgid:\t${t.pid}\nPid:\t${t.pid}\nPPid:\t${t.ppid}\nUid:\t${t.ruid}\t${t.euid}\t${t.suid}\t${t.euid}\nGid:\t${t.rgid}\t${t.egid}\t${t.sgid}\t${t.egid}\nVmRSS:\t0 kB\nThreads:\t1\n"),
+        _ => .None,
+    }
+}
+
 /// Files Linux makes up on the spot.
 fn made_up(p: Proc, path: str) -> Option<str> needs { Hw } {
+    if path.starts_with("/proc/") && proc_file(p, path) is .Some(text) { return .Some(text) }
     match path {
         "/proc/sys/vm/overcommit_memory" => .Some("0"),
         "/etc/resolv.conf" => .Some("nameserver ${ip_text(p.net.dns)}\n"),
@@ -453,6 +493,22 @@ fn in_use(p: Proc, n: u64) -> bool {
         }
     }
     false
+}
+
+/// Saves to the keep drive if anything changed (keep.blood). A file mapped shared and writable can change without
+/// any call, so it counts as changed at every save made while it is mapped.
+fn save_files(mut p: Proc, mut con: Con, must: bool) -> u64 needs { Hw, std.Unsafe } {
+    if p.keep.on && p.keep.fmt != 1 && p.disk.changes != p.keep.saved {
+        let mapped: Vec<u64> = []
+        for v in p.vmas { if v.shared && v.prot & 2 != 0 && v.node != NONE { mapped.push(v.node) } }
+        for s in p.spaces { if s.used { for v in s.vmas { if v.shared && v.prot & 2 != 0 && v.node != NONE { mapped.push(v.node) } } } }
+        for n in mapped {
+            while p.disk.vers.len() <= n { p.disk.vers.push(0) }
+            // One bit flips each time: never the value the last save saw, and never one a new file could get.
+            p.disk.vers[n] = p.disk.vers[n] ^ 0x4000000000000000
+        }
+    }
+    keep_sync(mut p.keep, p.disk, mut con, must)
 }
 
 /// Frees deleted files that nothing refers to any more.
@@ -662,6 +718,14 @@ fn exec(mut p: Proc, path: str, args: Vec<str>, env: Vec<str>) -> str needs { Hw
     let full = resolve(p, path, true)
     let .Some(node) = p.disk.index.lookup(full) else { return "no such program: $path" }
     p.exe = full
+    if p.task < p.tasks.len() {
+        let cmd: Vec<u8> = []
+        for a in args {
+            cmd.push_bytes(a)
+            cmd.push(0)
+        }
+        p.tasks[p.task].cmd = cmd.into_str_lossy()
+    }
     let prog = load_elf(mut p, node, 0x400000000000)
     if !prog.ok { return "$path is not a Linux x86-64 program" }
     let entry = prog.entry
@@ -1100,6 +1164,14 @@ fn stat_path(mut p: Proc, raw: str, at: u64, follow: bool, wide: bool) -> u64 ne
         return r
     }
     if made_up(p, path) is .Some(_) { return put_stat(mut p, at, 0x8124, 0, 9000, p.boot_time, wide) }
+    // A process's own folder under /proc. It belongs to whoever runs the process; `ps` reads the user from here.
+    let behind = ""
+    let who = proc_who(p, path, mut behind)
+    if who != NONE && behind.is_empty() && path != "/proc/self" {
+        let r = put_stat(mut p, at, 0x416D, 0, 20000 + p.tasks[who].pid, p.boot_time, wide)
+        if r == 0 { put_owner(at, wide, p.tasks[who].euid, p.tasks[who].egid) }
+        return r
+    }
     if path == "/dev/null" || path == "/dev/tty" || path == "/dev/console" || path == "/dev/urandom" || path == "/dev/random" || path == "/dev/zero" || path == "/dev/ptmx" {
         let ino: u64 = if path == "/dev/null" { 9001 } else if path == "/dev/tty" { 9008 } else if path == "/dev/console" { 9005 } else if path == "/dev/ptmx" { 9007 } else { 9006 }
         return put_stat(mut p, at, 0x21B6, 0, ino, p.boot_time, wide)
@@ -1178,6 +1250,28 @@ fn list_dir(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsa
             used += size
         }
         p.cells[cell] = i + 3
+    }
+    // /proc also lists a folder per process, after what is really there. Their places start far above any node's.
+    let full = folder < p.disk.kids.len() && k < p.disk.kids[folder].len()
+    if dir == "/proc" && !full {
+        let base: u64 = 0x100000000
+        let j = if p.cells[cell] >= base { p.cells[cell] - base } else { 0 }
+        while j < p.tasks.len() {
+            if p.tasks[j].used {
+                let name = "${p.tasks[j].pid}"
+                let size = (19 + name.len() + 1 + 7) / 8 * 8
+                if used + size > len { break }
+                if !zero(mut p, at + used, size) { return fault_code(EFAULT) }
+                poke64(at + used, 20000 + p.tasks[j].pid)
+                poke64(at + used + 8, base + j + 1)
+                poke16(at + used + 16, size.to_u16())
+                poke8(at + used + 18, 4)
+                let _ = store_text(mut p, at + used + 19, name)
+                used += size
+            }
+            j += 1
+            p.cells[cell] = base + j
+        }
     }
     used
 }
@@ -1511,6 +1605,8 @@ fn exists(p: Proc, raw: str) -> u64 needs { Hw } {
     if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, true)
     if !may_reach(p, path) { return fault_code(EACCES) }
+    let behind = ""
+    if proc_who(p, path, mut behind) != NONE && behind.is_empty() { return 0 }
     if p.disk.index.contains(path) || path == "/dev/null" || path == "/dev/tty" || path == "/dev/console" || path == "/dev/urandom" || path == "/dev/random" || path == "/dev/zero" || path == "/dev/ptmx" || path == "/dev/pts" || path == "/dev" || pty_named(p, path) != NONE || made_up(p, path) is .Some(_) { 0 } else { fault_code(ENOENT) }
 }
 
@@ -1961,10 +2057,10 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if !fd_ok(p, a) { return fault_code(EBADF) }
             // Only files and folders can be synced; a pipe, socket or terminal says EINVAL, as on Linux.
             match p.fds[a].kind { .File | .Dir => {}, _ => return fault_code(EINVAL) }
-            keep_sync(mut p.keep, p.disk, mut con, true)
+            save_files(mut p, mut con, true)
         },
         162 => {
-            let _ = keep_sync(mut p.keep, p.disk, mut con, true)
+            let _ = save_files(mut p, mut con, true)
             0
         },
         76 => {
@@ -2650,7 +2746,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     }
     let pid = p.next_tid
     p.next_tid += 1
-    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "", nofile: 20000, nofile_max: 20000 }
+    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "", nofile: 20000, nofile_max: 20000, cmd: "" }
     // Any free place but the one whose things are loaded right now: switching away must put those back there.
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && i != p.task && k == NONE { k = i } }
@@ -2699,7 +2795,7 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
         ring_alarms(mut p, now)
         Hw.ser_drain()
         show(mut con, false)
-        if p.disk.changes != p.keep.saved { let _ = keep_sync(mut p.keep, p.disk, mut con, false) }
+        if p.disk.changes != p.keep.saved { let _ = save_files(mut p, mut con, false) }
         let count = p.threads.len()
         let i = NONE
         for k in 0..count {
@@ -2887,7 +2983,7 @@ fn settle_front(mut p: Proc, mut con: Con) needs { Hw, std.Unsafe } {
         p.threads = []
     }
     // What the program left is saved before the prompt comes back.
-    let _ = keep_sync(mut p.keep, p.disk, mut con, true)
+    let _ = save_files(mut p, mut con, true)
 }
 
 /// Runs one program in front, from the prompt, until it ends. Returns its exit code.

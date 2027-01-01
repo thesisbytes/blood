@@ -145,7 +145,8 @@ fn release(mut p: Proc, kind: Kind, o: u64, cell: u64) needs { Hw, std.Unsafe } 
             // One end of a socket pair: the other end sees it hang up, and both go once both are closed.
             p.objs[o].closed = true
             p.objs[peer].gen += 1
-            if p.objs[peer].closed {
+            // "Closed" is also what shutdown() sets on an end that is still open: only an end nobody holds is gone.
+            if p.objs[peer].closed && p.objs[peer].readers == 0 && p.objs[peer].writers == 0 {
                 p.objs[o] = empty_obj()
                 p.objs[peer] = empty_obj()
             }

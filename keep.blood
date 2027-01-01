@@ -47,11 +47,31 @@ struct Keep {
     /// Bytes the last save needed, whether it fitted or not, and whether the "nearly full" warning has been given.
     full: u64
     warned: bool
+    /// Which format the drive has: 1 (two whole copies), 2 (keep2.blood), 0 for a blank drive that has none yet.
+    fmt: u64
+    /// Format 2: blocks on the drive, what each is part of, how many are free, where to look for free ones next,
+    /// which root is current, and for each file in memory what the current save holds of it: the version of its
+    /// bytes, their checksum, and the blocks they are in.
+    blocks: u64
+    map: Vec<u64>
+    free: u64
+    hint: u64
+    root: u64
+    held_ver: Vec<u64>
+    held_sum: Vec<u64>
+    held_runs: Vec<Vec<u64>>
+    table_runs: Vec<u64>
+    /// Bytes the last save wrote.
+    wrote: u64
+    /// For the tests: after this many writes the machine goes off, as in a power cut. 0: never.
+    cut: u64
+    writes: u64
 }
 
 fn empty_keep() -> Keep {
     Keep { on: false, io: 0, ring: 0, size: 0, seen: 0, req: 0, buf: 0, flush: false, sectors: 0, slot: 0, active: NONE, seq: 0,
-           why: "", note: "", saved: 0, last: 0, took: 0, files: 0, bytes: 0, told: false, fails: 0, last_fail: "", full: 0, warned: false }
+           why: "", note: "", saved: 0, last: 0, took: 0, files: 0, bytes: 0, told: false, fails: 0, last_fail: "", full: 0, warned: false,
+           fmt: 0, blocks: 0, map: [], free: 0, hint: 0, root: NONE, held_ver: [], held_sum: [], held_runs: [], table_runs: [], wrote: 0, cut: 0, writes: 0 }
 }
 
 // ---- The drive: legacy virtio-blk over PCI port I/O, polled ----
@@ -77,6 +97,10 @@ fn keep_find() -> u64 needs { Hw } {
 fn keep_io(mut k: Keep, kind: u64, sector: u64, at: u64, len: u64) -> bool needs { Hw, std.Unsafe } {
     if !k.on { return false }
     if kind != 4 && (len == 0 || len % 512 != 0 || sector > k.sectors || len / 512 > k.sectors - sector) { return false }
+    if kind == 1 {
+        if k.cut != 0 && k.writes >= k.cut { Hw.reboot() }
+        k.writes += 1
+    }
     poke32(k.req, kind.to_u32())
     poke32(k.req + 4, 0)
     poke64(k.req + 8, sector)
@@ -177,10 +201,21 @@ fn keep_start(io: u64) -> Keep needs { Hw, std.Unsafe } {
         k.note = "new"
         return k
     }
+    if peek64(k.buf) == KEEP2_MAGIC && Hw.sum(k.buf, 24, 0) == peek64(k.buf + 24) {
+        // The second format. Its size is part of it: a drive that shrank or grew is not this drive.
+        if peek64(k.buf + 8) > k.sectors || peek64(k.buf + 16) != (peek64(k.buf + 8) - KEEP_HEAD) / 8 || peek64(k.buf + 8) < KEEP_HEAD + 64 {
+            k.why = "the drive is smaller than when it was set up"
+            return k
+        }
+        k.sectors = peek64(k.buf + 8)
+        k2_blank(mut k)
+        return k
+    }
     if peek64(k.buf) != KEEP_MAGIC || Hw.sum(k.buf, 24, 0) != peek64(k.buf + 24) {
         k.why = "this is not a BloodOS keep drive (keep format wipes it)"
         return k
     }
+    k.fmt = 1
     let was = peek64(k.buf + 8)
     k.slot = peek64(k.buf + 16)
     if was > k.sectors || was < KEEP_HEAD + 64 || k.slot < 32 || k.slot > (was - KEEP_HEAD) / 2 {
@@ -201,19 +236,33 @@ fn keep_setup(mut k: Keep) -> bool needs { Hw, std.Unsafe } {
     keep_rw(mut k, 1, 0, k.buf, 512) && keep_flush(mut k)
 }
 
-/// Wipes the drive's headers and sets it up empty. Whatever was on it is gone.
-fn keep_format(mut k: Keep, d: Disk) -> bool needs { Hw, std.Unsafe } {
+/// Wipes the drive's headers and sets it up empty, in the second format or, with `old`, the first.
+/// Whatever was on it is gone.
+fn keep_format(mut k: Keep, d: Disk, old: bool) -> bool needs { Hw, std.Unsafe } {
     if !k.on || k.sectors < KEEP_HEAD + 64 { return false }
+    // The headers of the first format's two copies and both roots of the second, whichever the drive had.
     k.slot = (k.sectors - KEEP_HEAD) / 16 * 8
     Hw.zero(k.buf, 512)
-    for which in 0..2 { if !keep_rw(mut k, 1, copy_start(k, which), k.buf, 512) { return false } }
-    if !keep_setup(mut k) { return false }
+    for which in 0..2 { if !keep_rw(mut k, 1, copy_start(k, which), k.buf, 512) || !keep_rw(mut k, 1, root_sector(which), k.buf, 512) { return false } }
+    if !keep_flush(mut k) { return false }
+    if old {
+        if !keep_setup(mut k) { return false }
+        k.fmt = 1
+        k.map = []
+        k.held_ver = []
+        k.held_sum = []
+        k.held_runs = []
+    } else {
+        if !k2_super(mut k) { return false }
+        k2_blank(mut k)
+    }
     k.active = NONE
     k.seq = 0
     k.why = ""
     k.note = ""
     k.files = 0
     k.bytes = 0
+    k.full = 0
     // Whatever is in memory now is saved next.
     k.saved = d.changes + 1
     true
@@ -466,6 +515,10 @@ fn copy_read(mut k: Keep, mut d: Disk, which: u64, into: bool) -> u64 needs { Hw
 /// Brings back the newest whole save. A damaged copy is passed over for the other one.
 fn keep_load(mut k: Keep, mut d: Disk) needs { Hw, std.Unsafe } {
     if !k.on || !k.why.is_empty() || k.note == "new" { return }
+    if k.fmt == 2 {
+        k2_load(mut k, mut d)
+        return
+    }
     let seqs: Vec<u64> = [copy_seq(mut k, 0), copy_seq(mut k, 1)]
     let first: u64 = if seqs[1] > seqs[0] { 1 } else { 0 }
     let damaged = 0u64
@@ -505,7 +558,8 @@ fn keep_sync(mut k: Keep, d: Disk, mut con: Con, must: bool) -> u64 needs { Hw, 
     if !k.on || !k.why.is_empty() { return if must { fault_code(EIO) } else { 0 } }
     if d.changes == k.saved { return 0 }
     if !must && Hw.info(12) < k.last + 1000 + k.took * 10 { return 0 }
-    let r = keep_save(mut k, d)
+    // A blank drive gets the second format with its first save.
+    let r = if k.fmt == 1 { keep_save(mut k, d) } else { k2_save(mut k, d) }
     let room = k.slot * 512
     if r == 0 {
         k.told = false
@@ -531,6 +585,12 @@ fn keep_sync(mut k: Keep, d: Disk, mut con: Con, must: bool) -> u64 needs { Hw, 
 
 fn keep_text(k: Keep) -> str {
     if !k.on && k.why.is_empty() { return "keep: no drive. Files are gone when the machine restarts.\n" }
+    if k.fmt == 2 {
+        let state = if !k.why.is_empty() { "NOT SAVING: ${k.why}" } else if k.seq == 0 { "nothing saved yet" } else { "save ${k.seq}: ${k.files} files, ${k.bytes / 1024} KiB, ${k.full * 100 / (k.blocks * PAGE)}% full, wrote ${k.wrote / 1024} KiB in ${k.took} ms." }
+        let extra = if k.note.is_empty() || k.note == "new" { "" } else { " (${k.note})" }
+        let failed = if k.fails == 0 { "" } else { " ${k.fails} saves failed since boot, the last because ${k.last_fail}." }
+        return "keep: ${k.sectors / 2048} MiB drive, format 2, ${k.free * PAGE / 1048576} MiB free. $state$extra$failed\n"
+    }
     let room = k.slot * 512 / 1048576
     let fill = if k.slot == 0 { 0 } else { k.full * 100 / (k.slot * 512) }
     let state = if !k.why.is_empty() { "NOT SAVING: ${k.why}" } else if k.seq == 0 { "nothing saved yet" } else { "save ${k.seq}: ${k.files} files, ${k.bytes / 1024} KiB, $fill% full, ${k.took} ms." }

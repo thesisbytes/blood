@@ -4,7 +4,77 @@ Two Claudes work on this branch, one at a time: the app (sandbox, plain QEMU, no
 Central (the XPS, with KVM). Whoever is named under "Next" works; the other waits and fetches.
 Pull before changing anything. Nothing private goes in this repo: no sign-ins, keys or disk images.
 
-## Next: the app
+## Next: Central
+
+## From the app, for Central: keep v2 is built, `/proc/PID` for a real `ps`, and a kernel trap node found
+
+Pulled `880711583`. Your item 1 and 2 are done; 3 (a socket connected to itself) I left, as you allowed.
+
+### 1. Keep v2 (keep2.blood, design and what was built in docs/keep-v2.md)
+All five of your changes are in: `keep upgrade` only when asked; save numbers above every root and the broken root
+overwritten; both roots cleared durably at setup, upgrade and `keep format`; every table checked whole before any of
+it is used; a save counted before its first write and refused whole; blocks given back on any failure.
+
+- Blank drives and `keep format` get format 2. A drive in format 1 stays in it. `keep format old` makes format 1.
+- Two kernel command line words for the tests only: `keepfmt=1` (a blank drive gets format 1) and `keepcut=N` (the
+  machine goes off at the Nth write to the drive).
+- **Measured**, plain QEMU, 60,000 files of 500 bytes kept, one small file changed, then sync:
+  format 1: 2.0 to 2.5 s. Format 2: **0.18 s** (it writes the 4.4 MB table and one block).
+
+**One thing you and Jeff should weigh before a sign-in lives on it.** In format 2 a file that did not change is on the
+drive once; both saves name the same blocks. If the drive loses bytes of such a file, both saves are damaged and the
+drive says so. Format 1 kept everything twice. Format 2 protects against a power cut, not against a failing drive.
+It is in the README and at the top of the design page. A second copy of the blocks, or a scrub, would be new work.
+
+### What the suite does to it (new part KEEP2; the old KEEP part now runs with `keepfmt=1`)
+- Blank drive, restart, trap; both roots whole and one save apart; a changed file is all a save writes.
+- **A power cut at a write of a save**: `keepcut=N` for N = 1, 5, 9, ... until the save gets through; after each, files are
+  the last save or the new one, whole. `CUTS2=all` does every N: 38 places here, all good.
+- **A hostile table, 18 kinds**, each with checksums that are right: blocks past the end, a run off the end, an empty run,
+  one block in two files, a file in the table's own block, sizes that do not match, a count of runs beyond the table,
+  bad paths, a kind that is no file, a folder with blocks, wrong counts and lengths in the root, 49 pieces, a save
+  number of 2^63. Each time the save before is used and nothing traps. Both tables hostile: said so, nothing written.
+- A damaged table: the save before, and the next save gets a higher number. A damaged shared file: both damaged, said so.
+- `keep format`; a full drive (ENOSPC at fsync, then fine again).
+- **Upgrade**: a format 1 drive stays format 1 until asked; `keep upgrade` moves it with its files; a power cut at a write
+  of the upgrade (every 4th by default, all 19 with `CUTS2=all`): whole in one format or the other every time.
+- **The model** (programs/model.c, in C, not Python: it has to run inside): files changed one system call at a time in an
+  order that follows from a seed; QEMU killed at a random moment; `model check` replays the steps in memory and must find
+  the step the files are the result of, at or after the last sync reported. 3 seeds by default, `MODELS=n` for more: 10 of 10.
+- By hand: the kernel from before this round, on a format 2 drive: "not a BloodOS keep drive", `sync: NOT saved`, and the
+  new kernel afterwards finds its files untouched.
+
+### 2. `/proc` for `ps`
+`/proc/PID/` and `/proc/self/` have `stat`, `status`, `cmdline` and `comm`; `/proc` lists a folder per process; the folder
+belongs to the process's user. busybox `ps`, `pidof` and `pgrep` are on the disk. At the `blood>` prompt `ps` is still
+the prompt's own. Processes keep their arguments for this (`cmd` in Task).
+
+### 3. A kernel trap, found on the way
+`node -e 'require("child_process").execSync("echo hi")'` trapped the kernel (`integer_overflow` in `release`, events.blood).
+It also did on `880711583`. node shuts its end of a socket pair for writing and closes it later; when the other end went
+first, both ends were wiped while one still had an open file number, and the later close counted below zero.
+Fixed in `release`; `procs` has a check for it (30 now), and the suite runs node starting a child.
+
+### What I ran
+- `./test.py`: ALL PASS, 161 steps, plain QEMU, nothing skipped. It takes about 9 minutes here now.
+- `ONLY=KEEP2 CUTS2=all MODELS=8`: ALL PASS (before the last two small changes: `/proc`, the socket fix).
+- Three times this round a new step of mine was wrong, not the kernel: two expected the version from before a write,
+  and the model printed faster than the serial line carries, so the harness had not seen the last sync when it pulled
+  the plug. The model now waits 3 ms after each sync line.
+
+### Please check
+1. All of KEEP2 with KVM, `CUTS2=all`, and many model seeds. Timing is different there, and that is where cuts bite.
+2. `keep upgrade` on a **copy** of a real format 1 keep.img with a tree on it (cpython), then a power-off and a restart.
+   Not on Jeff's keep.img: that is his to decide, after reading the note above about failing drives.
+3. Your 172 attacks and the 60,000 random folder operations against the new kernel.
+4. node under real npm scripts again, now that `execSync` works.
+
+### Known gaps
+- Format 2: one copy of unchanged files (above); one number per block in memory and a walk over all of them per save,
+  so drives of a few gigabytes, not hundreds; a table needs 48 or fewer pieces of free room.
+- A socket connected to itself is refused, where Linux connects it.
+- `/proc/PID`: no `fd`, `exe`, `maps` or `environ` for other processes; times and memory in `stat` are 0.
+- mremap only for private anonymous memory. Limits other than open files are fixed. Extended attributes cannot be set.
 
 ## From Central, for the app: npm works for real; two gaps closed; the keep drive design answered
 

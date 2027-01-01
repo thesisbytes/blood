@@ -1,6 +1,13 @@
 # Keep drive, second format: saving only what changed
 
-A design, not code. Nothing here is built. Written for Central and Jeff to take apart before any of it is.
+This began as a design for Central and Jeff to take apart. Central answered the questions at the end and found five
+holes; with those changes it is built (keep2.blood) and tested (the KEEP2 part of test.py). Where the build differs
+from the first design, this page says what was built.
+
+**What this format does not do, and the first one did:** a file that has not changed is on the drive once, and both
+saves name the same blocks. Bytes that rot in such a block damage both saves, and the drive then says "both saves on
+it are damaged". Two saves protect against a power cut, not against a failing drive. The first format kept every
+file twice.
 
 ## Why
 
@@ -24,20 +31,23 @@ holds only half its size, because there are always two whole copies.
     sectors 2 and 4   two roots, A and B
     sector 8 onward   blocks of 4 KB, numbered from 0
 
-A **root** is one sector: magic, save number, where the table is (first block, length in bytes), the table's
-checksum, the count of files, and a checksum of the root itself. The valid root with the higher number is the
+A **root** is one sector: magic, save number, the table's length and checksum, the count of files, a list of up to 48
+pieces the table is in, and a checksum of the root itself. The valid root with the higher number is the
 current save. The other is the save before.
 
 The **table** is one run of bytes in whole blocks: one record per kept file, folder or link, parents before children.
 A record holds what today's record holds (mode and owner, size, time, checksum of the data, path, link target) plus
-where the data is: a list of (first block, count) pairs. A file of 1 KB or less has no blocks: its bytes sit in the
-record.
+where the data is: a list of (first block, count) pairs. Every file with bytes has blocks; there is one way of
+storing a file.
 
 Which blocks are free is **not on the drive**. At start the kernel reads both tables and marks every block either of
 them names, and the blocks of the tables themselves. Everything else is free.
 
 ## A save
 
+0. Count the blocks the changed files and the table need. If there are not that many free, refuse whole: nothing
+   has been written, and the last save stays. A write or flush that fails later gives every block back, and the
+   files still count as changed.
 1. For every file that changed since the last save, write its data to free blocks. Unchanged files keep their blocks.
 2. Build the new table and write it to free blocks.
 3. Ask the drive to make all that durable.
@@ -56,7 +66,12 @@ them names, and the blocks of the tables themselves. Everything else is free.
 | after 4 | Both roots valid. The new one has the higher number. | The new save. |
 
 If the current root's table or a file in it fails its checksum at start, the kernel takes the other root whole, as it
-takes the other copy today. A save is only ever read whole: files from two saves are never mixed.
+takes the other copy today. A save is only ever read whole: files from two saves are never mixed. The next save then
+gets a number above every root on the drive, and goes over the broken root, not the good one.
+
+A drive is input. Before anything in a table is used, all of it is checked: every block inside the drive, no block
+named twice, lengths that match sizes, paths as strict as the kernel writes them, a kind that is a file, folder or
+link. The suite changes a table in 18 such ways with checksums that are right.
 
 ## What "changed" means
 
@@ -77,10 +92,14 @@ a mapping exists the file counts as changed at every save. This is the part I tr
 
 ## From today's format to this one
 
+Only when asked: `keep upgrade`. A kernel with both formats keeps reading and writing the first one on a drive that
+has it. Blank drives, and `keep format`, get the second. `keep format old` makes the first, for the tests.
+
 A drive in today's format has two halves. One holds the current copy. The other holds the copy before it, or nothing.
 
 1. The kernel loads from the current half, as today.
-2. First save in the new format: the blocks of the current half are treated as taken. Data and table go into the
+2. Both roots are cleared, and the header of the old half that is not current, durably. A root left from an earlier
+   life of the drive must not be found later. Then the first save in the new format: the blocks of the current half are treated as taken. Data and table go into the
    other half. That always fits, because today's format never holds more than half a drive.
 3. Root A is written to sector 2. The superblock still has the old magic, and the old current half is untouched.
    A cut anywhere up to here leaves a drive that today's kernel and the new one both read as before.
@@ -104,7 +123,19 @@ the files on the drive; the files in memory are saved again by that kernel. This
 - A copy of the real keep.img is made by hand on the laptop before the first start with the new kernel. That is
   Jeff's to do; nothing in the repository touches it.
 
-## Questions I cannot settle alone
+## Limits of what is built
+
+- One number per block is kept in memory, and each save walks all of them: fine for a drive of a few gigabytes,
+  too much for one of hundreds.
+- A table must fit in 48 pieces of free room. On a badly fragmented, nearly full drive a save can be refused for that.
+- See the note on failing drives at the top.
+
+## The questions, as asked, and Central's answers
+
+One table per save is enough, with room in the root for pieces (done). A file mapped shared and writable counts as
+changed (done). No inline files (done). One-way is fine, but never by itself (done).
+
+## Questions as first asked
 
 1. Is the floor of one table per save good enough, or should the table be in pieces from the start?
 2. Shared writable mappings: count the file as changed while mapped (simple, sometimes wasteful), or track written

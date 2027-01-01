@@ -168,15 +168,21 @@ it is never part of `disk.img` or the iso.
 
 - Kept: every file, folder and link made or changed since boot, with its mode. Not kept: anything under
   `/tmp`, and deleting or re-moding a file that came on `disk.img`.
-- The drive holds two whole copies. A save writes all kept files to the copy not in use, makes that
-  durable, then writes its header with a checksum of everything. A power cut at any moment leaves the last
-  finished save, or the one before it, whole; a file is never a mix of old and new.
+- There are two formats. A blank drive gets the second (keep2.blood, `docs/keep-v2.md`): a save writes only
+  the files that changed, and a list of all files, to blocks no earlier save uses, and then one sector that
+  names the new save. The first format holds two whole copies and writes everything at every save. A drive in the
+  first format stays in it until `keep upgrade`, which is one-way: a kernel from before the second format
+  then refuses the drive (it says it is not a keep drive, and writes nothing).
+- In both, a power cut at any moment leaves the last finished save, or the one before it, whole; a file is
+  never a mix of old and new.
+- The second format keeps an unchanged file on the drive once. If the drive itself loses bytes of such a
+  file, both saves are damaged. The first format kept everything twice.
 - When it saves: at `fsync`, `fdatasync`, `sync` (done before they return); when a program ends; after a
   shell command; and about once a second while a program is changing files (less often when saves are slow,
   so saving takes about a tenth of the time). After a kernel trap, files are as of the last save.
-- Every save writes everything again, so it suits megabytes, not gigabytes.
+- In the first format every save writes everything again, so it suits megabytes, not gigabytes.
 - A new blank drive is taken into use. A drive that is not BloodOS's, that shrank, or whose two copies are
-  both damaged is not written to; `keep` says why, and `keep format` wipes it. One damaged copy: the other
+  both damaged is not written to; `keep` says why, and `keep format` wipes it (`keep format old` for the first format). One damaged copy: the other
   is used. If the kept files outgrow the drive, `fsync` fails with ENOSPC and a red line says so.
 - Only QEMU's virtio drive works. There is no driver for a real disk, so on a real PC there is no keep drive.
 

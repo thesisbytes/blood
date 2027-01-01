@@ -74,11 +74,11 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users"):
+for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model"):
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
             specs.append(f"/bin/{prog}=build/t/{prog}"); break
-if len(specs) == 15:
+if len(specs) == 16:
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs, "/bin/sync=@hello"], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("size", b"size: "), ("sync", b"sync: there is no keep drive"), ("missing", b"system call"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
@@ -86,8 +86,8 @@ if len(specs) == 15:
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
                   ("hostile storm", b"hostile: storm survived"), ("hostile names", b"hostile: names stopped in time"), ("hello", b"hello from a Linux program!"),
-                  ("procs", b"procs: 29/29 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("trap memory", b"arena_out_of_memory"), ("mem", b"heap: "), ("trap memory", b"clotted, and restarted"), ("hello", b"hello from a Linux program!"), ("ptys careless", b""), ("users", b"users: 38/38 passed"), ("ptys bigwrite", b"bigwrite: wrote 100000 of 100000"), ("ptys bigwritev", b"bigwritev: wrote 100000 of 100000"), ("serve self", b"serve: 20/20 passed"), ("serve nocard", b"connect unreachable, datagram harmless"), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
-                  ("procs", b"procs: 29/29 passed"), ("hello", b"hello from a Linux program!"),
+                  ("procs", b"procs: 30/30 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("trap memory", b"arena_out_of_memory"), ("mem", b"heap: "), ("trap memory", b"clotted, and restarted"), ("hello", b"hello from a Linux program!"), ("ptys careless", b""), ("users", b"users: 38/38 passed"), ("ptys bigwrite", b"bigwrite: wrote 100000 of 100000"), ("ptys bigwritev", b"bigwritev: wrote 100000 of 100000"), ("serve self", b"serve: 20/20 passed"), ("serve nocard", b"connect unreachable, datagram harmless"), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
+                  ("procs", b"procs: 30/30 passed"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
                   ("trap", b"clotted, and restarted"), ("df", b"disk: 0 KiB used of"), ("files make", b"files: made"), ("files check", b"files: persisted and removed"),
@@ -156,11 +156,12 @@ if len(specs) == 15:
     # The keep drive: files survive restarts, traps and power cuts (QEMU killed outright), and a damaged,
     # foreign, shrunken or full drive is refused or worked around, never a reason to trap.
     import random
-    print("KEEP"); kimg = "build/t/keep.img"; kept_ok = True
-    def keep_run(cmds, cut=None, img=kimg, secs=120):
+    # The first format, which new drives no longer get: "keepfmt=1" asks the kernel for it.
+    print("KEEP"); kimg = "build/t/keep.img"; kept_ok = True; kfmt = "keepfmt=1"
+    def keep_run(cmds, cut=None, img=kimg, secs=120, words="", kill=None):
         d = tempfile.mkdtemp(); s = d + "/ser"
         p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-m", "512", "-display", "none", "-no-reboot", "-serial", f"unix:{s},server=on,wait=off",
-                              "-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img",
+                              "-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img", "-append", (kfmt + " " + words).strip() or "none",
                               "-drive", f"file={img},if=none,format=raw,id=keep", "-device", "virtio-blk-pci,drive=keep"], stderr=subprocess.DEVNULL)
         for _ in range(100):
             try: c = socket.socket(socket.AF_UNIX); c.connect(s); break
@@ -169,9 +170,12 @@ if len(specs) == 15:
         def until(want, t):
             nonlocal log; end = time.time() + t; n = len(log)
             while time.time() < end:
-                try: log += c.recv(65536)
-                except socket.timeout: pass
+                try: got = c.recv(65536)
+                except socket.timeout: got = None
+                except OSError: got = b""
+                if got: log += got
                 if want in log[n:]: return True
+                if got == b"" and p.poll() is not None: return False    # the machine went off
             return False
         alive = until(PROMPT, secs)
         for line in cmds:
@@ -181,6 +185,9 @@ if len(specs) == 15:
         if alive and cut:   # start writing for ever, and pull the plug at some moment after a known save
             for ch in b"keeps loop %d\r" % cut[0]: c.sendall(bytes([ch])); time.sleep(.003)
             alive = until(b"keeps: synced %d" % (cut[0] + 1), secs); time.sleep(cut[1]); until(b"\x00never", .05)
+        if alive and kill:  # the same with any program: start it, wait for a line of its, and pull the plug a moment later
+            for ch in kill[0].encode() + b"\r": c.sendall(bytes([ch])); time.sleep(.003)
+            alive = until(kill[1], secs); time.sleep(kill[2]); until(b"\x00never", .05)
         p.kill(); p.wait()
         return log if alive else log + b"\nDID NOT ANSWER"
     def step(name, good):
@@ -233,6 +240,140 @@ if len(specs) == 15:
     out = keep_run(["keep", "write x.txt y"])
     step("a tiny drive is refused", b"too small" in out and b"trap:" not in out and b"DID NOT" not in out)
     os.remove(kimg); good &= kept_ok
+    # ---- The second format (keep2.blood, docs/keep-v2.md): what a blank drive gets ----
+    print("KEEP2"); kfmt = ""; kept_ok = True; import struct, shutil as sh2
+    every = 1 if os.environ.get("CUTS2") == "all" else int(os.environ.get("CUTS2", "4"))
+    def ksum(b, h=0):    # the kernel's checksum (hw_sum in clot.c)
+        M = (1 << 64) - 1; n = len(b)
+        for (w,) in struct.iter_unpack("<Q", b[:n & ~7]): h = ((h ^ w) * 0x100000001B3) & M; h ^= h >> 29
+        for x in b[n & ~7:]: h = ((h ^ x) * 0x100000001B3) & M
+        return h ^ (h >> 32) ^ n
+    def roots(img):      # both roots of a drive, each with its table if it is one
+        f = open(img, "rb").read(); out = []
+        for w in (0, 1):
+            r = f[(2 + 2 * w) * 512:(3 + 2 * w) * 512]
+            if r[:8] != b"BLODROT2" or ksum(r[:504]) != int.from_bytes(r[504:], "little"): out.append(None); continue
+            seq, tlen, tsum, count, pieces = struct.unpack("<5Q", r[8:48]); runs = struct.unpack("<%dQ" % pieces, r[64:64 + 8 * pieces])
+            table = b"".join(f[4096 + (x >> 32) * 4096:4096 + ((x >> 32) + (x & 0xFFFFFFFF)) * 4096] for x in runs)
+            recs = []; at = 0
+            while at + 40 <= tlen and len(recs) < count:
+                pl, ll, nr = struct.unpack("<HHI", table[at + 32:at + 40]); recs.append((at, pl, ll, nr)); at += 40 + pl + ll + 8 * nr
+            out.append(dict(seq=seq, tlen=tlen, count=count, runs=runs, table=bytearray(table), recs=recs, whole=ksum(table) == tsum))
+        return out
+    def put_root(img, w, r, seq=None, tlen=None, count=None, pieces=None):   # writes a changed table back, with sums that are right
+        with open(img, "r+b") as f:
+            at = 0
+            for x in r["runs"]:
+                n = (x & 0xFFFFFFFF) * 4096; f.seek(4096 + (x >> 32) * 4096); f.write(r["table"][at:at + n]); at += n
+            head = struct.pack("<8s5Q16x", b"BLODROT2", r["seq"] if seq is None else seq, r["tlen"] if tlen is None else tlen, ksum(bytes(r["table"])),
+                               r["count"] if count is None else count, len(r["runs"]) if pieces is None else pieces) + struct.pack("<%dQ" % len(r["runs"]), *r["runs"])
+            head = head.ljust(504, b"\0"); f.seek((2 + 2 * w) * 512); f.write(head + struct.pack("<Q", ksum(head)))
+    blank(64)
+    out = keep_run(["keep", "keeps write 1", "keeps check", "write note.txt kept words", "sync", "keep"])
+    step("a blank drive gets the second format", b"format 2" in out and b"sync: saved" in out and version(out) == 1)
+    out = keep_run(["keeps check", "cat note.txt", "trap", "keeps check", "cat note.txt", "keep", "keeps write 2", "keeps write 3", "write note.txt three", "keeps write 4", "keep"])
+    step("files are there after a restart and after a trap", out.count(b"keeps: whole, 12 files, version 1") == 2 and out.count(b"kept words") >= 2 and b"DAMAGED" not in out)
+    rs = roots(kimg)
+    step("both roots are whole, one save apart, and a changed file is all a save writes",
+         all(rs) and all(r["whole"] for r in rs) and abs(rs[0]["seq"] - rs[1]["seq"]) == 1 and re.search(rb"wrote (4|8|12) KiB", out.split(b"three")[-1]) is not None)
+    good_img = kimg + ".good"; sh2.copy(kimg, good_img); new = 0 if rs[0]["seq"] > rs[1]["seq"] else 1; blocks = (os.path.getsize(kimg) // 512 - 8) // 8
+    # A power cut at every write of a save, or every few (CUTS2=all for every one): the files are version 4 or 5, whole.
+    cuts = 0; n = 1; whole = True
+    while whole and n < 400:
+        sh2.copy(good_img, kimg); out = keep_run(["keeps write 5"], words="keepcut=%d" % n); done = b"keeps: wrote 5" in out
+        if b"DID NOT ANSWER" not in out: break
+        back = keep_run(["keeps check", "keep"]); v = version(back); whole = v in ((5,) if done else (4, 5)) and b"DAMAGED" not in back and b"DID NOT" not in back and b"trap:" not in back
+        if not whole: print("     cut at write", n, "found", v, back[-300:])
+        cuts += 1; n += every
+    step("power cut at a write of a save, %d places: the last save or the new one, whole" % cuts, whole and cuts >= 3)
+    # A drive is input. The newest table is changed in ways a broken or hostile drive might show, with checksums that are
+    # right, so only the checks on the table itself can catch it: each time the save before must be used, and nothing trapped.
+    def hostile(name, change, both=False, **root):
+        sh2.copy(good_img, kimg); rr = roots(kimg)
+        for w in ((0, 1) if both else (new,)):
+            r = rr[w]; files = [x for x in r["recs"] if x[3] > 0]; change(r["table"], r["recs"], files); put_root(kimg, w, r, **root)
+        out = keep_run(["keep", "keeps check", "write x.txt y", "keep"])
+        fine = b"trap:" not in out and b"DID NOT" not in out and b"DAMAGED" not in out
+        if both: fine = fine and out.count(b"NOT SAVING: both saves") >= 2 and b"keeps: no files" in out
+        else: fine = fine and b"the one before it" in out and version(out) in (3, 4)
+        if not fine: print("     hostile drive:", name, out[-400:])
+        return fine
+    run_at = lambda rec, j=0: rec[0] + 40 + rec[1] + rec[2] + 8 * j
+    def poke(t, at, fmt, v): t[at:at + struct.calcsize(fmt)] = struct.pack(fmt, v)
+    bad = [("a block past the end of the drive", lambda t, a, f: poke(t, run_at(f[0]), "<Q", ((blocks + 5) << 32) | 1), {}),
+           ("a run that runs off the end", lambda t, a, f: poke(t, run_at(f[0]), "<Q", ((blocks - 1) << 32) | 0xFFFFFFFF), {}),
+           ("a run of no blocks", lambda t, a, f: poke(t, run_at(f[0]), "<Q", (7 << 32)), {}),
+           ("one block in two files", lambda t, a, f: poke(t, run_at(f[0]), "<Q", struct.unpack("<Q", t[run_at(f[1]):run_at(f[1]) + 8])[0]), {}),
+           ("a file in the table's own block", lambda t, a, f: poke(t, run_at(f[0]), "<Q", (rs[new]["runs"][0] & ~0xFFFFFFFF) | 1), {}),
+           ("a size its blocks do not cover", lambda t, a, f: poke(t, f[0][0] + 8, "<Q", struct.unpack("<Q", t[f[0][0] + 8:f[0][0] + 16])[0] + 3 * 4096), {}),
+           ("a size beyond anything", lambda t, a, f: poke(t, f[0][0] + 8, "<Q", 1 << 60), {}),
+           ("more runs than the table has room for", lambda t, a, f: poke(t, f[0][0] + 36, "<I", 0xFFFFFFFF), {}),
+           ("a path with // in it", lambda t, a, f: poke(t, f[0][0] + 40 + 6, "<B", 0x2F), {}),
+           ("a path that does not start at /", lambda t, a, f: poke(t, f[0][0] + 40, "<B", 0x78), {}),
+           ("a path of no letters", lambda t, a, f: poke(t, f[0][0] + 32, "<H", 0), {}),
+           ("a kind of file that is none", lambda t, a, f: poke(t, f[0][0], "<H", 0x61A4), {}),
+           ("a folder with blocks", lambda t, a, f: poke(t, f[0][0], "<H", 0x41ED), {}),
+           ("more files than the table lists", lambda t, a, f: None, dict(count=rs[new]["count"] + 1)),
+           ("a table longer than the drive", lambda t, a, f: None, dict(tlen=1 << 50)),
+           ("a table shorter than its entries", lambda t, a, f: None, dict(tlen=rs[new]["tlen"] - 9)),
+           ("more pieces than a root can list", lambda t, a, f: None, dict(pieces=49)),
+           ("a save number no drive reaches", lambda t, a, f: None, dict(seq=1 << 63))]
+    failed = [name for name, change, root in bad if not hostile(name, change, **root)]
+    step("a hostile table, %d kinds: the save before is used, nothing trapped" % len(bad), not failed)
+    step("both tables hostile: said so, nothing written, no trap", hostile("both", bad[0][1], both=True))
+    # Plain damage. Bytes flipped in the newest table: the save before is used. Bytes flipped in a file both saves share:
+    # neither is whole, and that is said. (Unlike the first format, a file that did not change is on the drive once.)
+    sh2.copy(good_img, kimg)
+    with open(kimg, "r+b") as f:
+        for x in rs[new]["runs"]: f.seek(4096 + (x >> 32) * 4096 + random.randrange(2000)); f.write(os.urandom(3))
+    out = keep_run(["keep", "keeps check", "keeps write 6", "keep"]); out2 = keep_run(["keeps check", "keep"])
+    step("a damaged table is passed over for the save before, and the next save gets a new number",
+         b"the one before it" in out and b"DAMAGED" not in out and version(out2) == 6 and b"trap:" not in out + out2
+         and max(r["seq"] for r in roots(kimg) if r) > max(r["seq"] for r in rs))
+    sh2.copy(good_img, kimg); rr = roots(kimg); named = [set(), set()]
+    for w, r in enumerate(rr):
+        for at, pl, ll, nr in r["recs"]:
+            for j in range(nr):
+                x = struct.unpack("<Q", r["table"][at + 40 + pl + ll + 8 * j:at + 48 + pl + ll + 8 * j])[0]; named[w].update(range(x >> 32, (x >> 32) + (x & 0xFFFFFFFF)))
+    shared = sorted(named[0] & named[1])
+    with open(kimg, "r+b") as f:
+        for b in shared[:3]: f.seek(4096 + b * 4096 + random.randrange(4000)); f.write(os.urandom(3))
+    out = keep_run(["keep", "keeps check", "write x.txt y", "keep"])
+    step("a damaged file that both saves share: said so, nothing written, no trap", bool(shared) and out.count(b"NOT SAVING: both saves") >= 2 and b"keeps: no files" in out and b"trap:" not in out)
+    out = keep_run(["keep format", "keeps write 5", "keep"]); out2 = keep_run(["keeps check", "keep"])
+    step("keep format wipes it and it works again", b"keep: wiped" in out and version(out2) == 5 and b"format 2" in out2)
+    blank(3)
+    out = keep_run(["keeps fill 3", "keep", "keeps write 2", "keeps check"]); out2 = keep_run(["keeps check"])
+    step("a full drive says ENOSPC at fsync, and takes files again once they fit", b"fsync says -1 (errno 28)" in out and b"trap:" not in out and version(out2) == 2)
+    # From the first format to the second: only when asked, and whole in one of the two at every write on the way.
+    blank(64); kfmt = "keepfmt=1"; out = keep_run(["keeps write 7", "write note.txt from the old format", "sync", "keep"]); kfmt = ""
+    old_img = kimg + ".old"; sh2.copy(kimg, old_img)
+    out2 = keep_run(["keep", "keeps check", "keeps write 8", "keep"])
+    step("a drive in the first format stays in it until asked", b"format 2" not in out + out2 and b"room for" in out2 and version(out2) == 7 and b"keeps: wrote 8" in out2 and open(kimg, "rb").read(8) == b"BLODKEP1")
+    sh2.copy(old_img, kimg); out = keep_run(["keep upgrade", "keep", "keeps check", "keeps write 9", "keeps write 10", "keep"]); out2 = keep_run(["keeps check", "cat note.txt", "keep", "keep upgrade"])
+    step("keep upgrade moves it, and the files with it", b"upgraded to format 2" in out and version(out) == 7 and version(out2) == 10 and b"from the old format" in out2
+         and b"format 2" in out2 and b"already has the new format" in out2 and open(kimg, "rb").read(8) == b"BLODKEP2")
+    cuts = 0; n = 1; whole = True
+    while whole and n < 400:
+        sh2.copy(old_img, kimg); out = keep_run(["keep upgrade"], words="keepcut=%d" % n)
+        if b"DID NOT ANSWER" not in out: break
+        back = keep_run(["keeps check", "cat note.txt", "keep"]); whole = version(back) == 7 and b"from the old format" in back and b"DAMAGED" not in back and b"DID NOT" not in back and b"trap:" not in back and b"NOT SAVING" not in back
+        if not whole: print("     cut at write", n, "of the upgrade:", back[-300:])
+        cuts += 1; n += every
+    step("power cut at a write of the upgrade, %d places: whole in one format or the other" % cuts, whole and cuts >= 3)
+    # The model: files changed one system call at a time, the plug pulled at a random moment, and what comes back must be
+    # the result of some step, not earlier than the last sync the program reported.
+    rounds = 0
+    for seed in range(1, 1 + int(os.environ.get("MODELS", "3"))):
+        blank(64); out = keep_run([], kill=("model run %d" % seed, b"model: synced 33", .3 + random.random() * 2.5))
+        synced = [int(x) for x in re.findall(rb"model: synced (\d+)", out)]
+        back = keep_run(["model check %d %d" % (seed, (max(synced) if synced else 0) + 3000), "keep"]); m = re.search(rb"model: state of step (\d+) to (\d+)", back)
+        if synced and m and int(m[2]) >= max(synced) and b"trap:" not in back and b"DID NOT" not in back: rounds += 1
+        else: print("     model, seed", seed, "synced", synced[-2:], back[-300:]); break
+    step("the model, %d runs cut at a random moment: what comes back is a step at or after the last sync" % rounds, rounds == int(os.environ.get("MODELS", "3")))
+    for f in (kimg, good_img, old_img):
+        if os.path.exists(f): os.remove(f)
+    good &= kept_ok
 else:
     print("LINUX\n   skipped: no C compiler")
 # remote/blood-vm itself, on a terminal of its own: a long paste must come in once, whole and in order. (Typing that
@@ -348,6 +489,9 @@ if b"/bin/claude" in head:
     if any(n.endswith(b"/ensurepip/__init__.py") for n in head): daily += [("bash -c 'python3 -m venv /tmp/v && /tmp/v/bin/pip --version'", b"from /tmp/v/lib/python3")]
     # A package made, packed and installed by npm without any network, then used by node.
     if b"/bin/npm" in head: daily += [("bash -c 'mkdir -p /tmp/pk/left /tmp/pk/app && cd /tmp/pk/left && echo \"{\\\"name\\\":\\\"left\\\",\\\"version\\\":\\\"1.0.0\\\",\\\"main\\\":\\\"i.js\\\"}\" > package.json && echo \"module.exports = s => s + s.length\" > i.js && npm pack --silent >/dev/null && cd ../app && npm init -y >/dev/null && npm install --offline --no-audit --no-fund ../left/left-1.0.0.tgz >/dev/null 2>&1; node -e \"console.log(require(\\\"left\\\")(\\\"npm-\\\") + \\\"/\\\" + require(\\\"os\\\").cpus().length)\"'", b"npm-4/1\r\n")]
+    # A real ps, run from a shell: it reads /proc/PID/stat and cmdline. And node starting a child and reading what it says.
+    daily += [("bash -c 'sleep 30 & sleep 1; ps | grep -c \"^ *$! .*sleep 30\"; tr \"\\0\" \" \" < /proc/$!/cmdline; echo; kill $!'", b"1\r\nsleep 30 \r\n")]
+    if b"/bin/node" in head: daily += [("node -e 'console.log(require(\"child_process\").execSync(\"echo from-a-child\").toString().trim() + \"!\")'", b"from-a-child!\r\n")]
     # Every folder lists itself and the one above it first.
     daily += [("bash -c 'mkdir /tmp/dots && cd /tmp/dots && touch x && echo $(ls -a | tr \"\\n\" \" \")'", b". .. x\r\n")]
     if b"/usr/lib/git-core/git-remote-http" in head and shutil.which("git"):

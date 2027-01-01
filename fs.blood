@@ -31,9 +31,16 @@ struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, r
 /// `kids[n]`: the nodes directly inside folder `n`, in rising order, so that listing a folder, asking whether it
 /// is empty and moving it cost as much as the folder is big, not as much as the whole disk. `dead`: the deleted
 /// nodes still waiting for their last user.
-struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, heads: Vec<u64>, dead: Vec<u64> }
+struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, heads: Vec<u64>, dead: Vec<u64>, vers: Vec<u64> }
 
-fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [] } }
+fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [], vers: [] } }
+
+/// Notes that a file's bytes changed: `vers[n]` is the change count at its last change. The keep drive writes a file
+/// again only when this has moved since it was saved.
+fn stamp(mut d: Disk, n: u64) {
+    while d.vers.len() <= n { d.vers.push(0) }
+    d.vers[n] = d.changes
+}
 
 /// What a file or folder costs besides its bytes: its name, its entry, its place in the index.
 const NODE_COST: u64 = 512
@@ -170,6 +177,7 @@ fn disk_create(mut d: Disk, path: str, mode: u64, link: str) -> u64 needs { Hw }
     }
     kid_add(mut d, up, n)
     d.changes += 1
+    stamp(mut d, n)
     d.made += 1
     d.used += NODE_COST
     n
@@ -201,6 +209,7 @@ fn disk_reserve(mut d: Disk, n: u64, need: u64) -> u64 needs { Hw, std.Unsafe } 
 fn disk_resize(mut d: Disk, n: u64, size: u64) -> u64 needs { Hw, std.Unsafe } {
     if size > MAX_SIZE { return fault_code(EFBIG) }
     d.changes += 1
+    stamp(mut d, n)
     let old = d.nodes[n].size
     if size < old && d.nodes[n].ram {
         if size == 0 {
@@ -235,6 +244,7 @@ fn disk_write(mut d: Disk, n: u64, pos: u64, from: u64, len: u64) -> u64 needs {
     if pos > MAX_SIZE || len > MAX_SIZE { return fault_code(EFBIG) }
     let end = pos + len
     d.changes += 1
+    stamp(mut d, n)
     let size = d.nodes[n].size
     let r = disk_reserve(mut d, n, if end > size { end } else { size })
     if r != 0 { return r }

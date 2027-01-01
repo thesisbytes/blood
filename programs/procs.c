@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/epoll.h>
@@ -212,6 +213,13 @@ int main(int argc, char **argv) {
     ask.rlim_cur = 40; ask.rlim_max = 2000000; int beyond = setrlimit(RLIMIT_NOFILE, &ask) == -1 && errno == EPERM;
     setrlimit(RLIMIT_NOFILE, &lim);
     check("the open-file limit is kept and enforced", lowered && full && top == 39 && far && seen && upside && beyond);
+
+    // A socket pair whose one end was shut for writing and is still open when the other end goes: closing it later is an
+    // ordinary close. (node does this with a child's input; it used to trap the kernel.)
+    int spr[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, spr); shutdown(spr[0], SHUT_WR);
+    long at_end = read(spr[1], buf, 1); close(spr[1]); int late = close(spr[0]);
+    int sq[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, sq);
+    check("a shut end outlives its other end", at_end == 0 && late == 0 && sq[0] >= 0 && write(sq[0], "x", 1) == 1 && read(sq[1], buf, 1) == 1); close(sq[0]); close(sq[1]);
 
     // Many short-lived children, to catch leaks: 300 by vfork and exec.
     int okc = 0;

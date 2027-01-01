@@ -1,0 +1,548 @@
+/// The keep drive's second format: a save writes only the files that changed. See docs/keep-v2.md.
+///
+/// On the drive: a superblock in sector 0, two roots in sectors 2 and 4, and from sector 8 blocks of 4 KB.
+/// A root names one save: its number and where its table is. The table lists every kept file with the blocks its
+/// bytes are in. Nothing is changed in place: a save writes changed files and its table to blocks that neither
+/// the current save nor the one before it names, makes them durable, and only then writes the root that is not
+/// current. So after a power cut the files are those of the last finished save, or the one before.
+///
+/// Which blocks are free is not on the drive. It is worked out at start from the two tables.
+namespace bloodos
+
+const KEEP2_MAGIC: u64 = 0x3250454B444F4C42     // "BLODKEP2"
+const ROOT_MAGIC: u64 = 0x32544F52444F4C42      // "BLODROT2"
+/// Pieces a table can be in. The root holds the list.
+const ROOT_EXTS: u64 = 48
+/// The fixed part of one record in the table.
+const REC: u64 = 40
+/// In `Keep.map`, per block: named by the current save, by the one before, or being written by this one.
+const IN_NOW: u64 = 1
+const IN_BEFORE: u64 = 2
+const IN_NEW: u64 = 4
+
+fn run_of(first: u64, count: u64) -> u64 { (first << 32) | count }
+fn run_first(run: u64) -> u64 { run >> 32 }
+fn run_count(run: u64) -> u64 { run & 0xFFFFFFFF }
+fn block_sector(b: u64) -> u64 { KEEP_HEAD + b * 8 }
+fn root_sector(which: u64) -> u64 { 2 + which * 2 }
+
+fn ver_of(d: Disk, n: u64) -> u64 { if n < d.vers.len() { d.vers[n] } else { 0 } }
+
+/// Takes `want` free blocks, in as few runs as the drive allows, and marks them as being written.
+/// The caller has checked that there are enough.
+fn k2_take(mut k: Keep, want: u64, mut fresh: Vec<u64>) -> Vec<u64> {
+    let runs: Vec<u64> = []
+    let left = want
+    let b = k.hint
+    let looked = 0u64
+    let first = NONE
+    let count = 0u64
+    while left > 0 && looked < k.blocks + 1 {
+        if b >= k.blocks {
+            if first != NONE {
+                runs.push(run_of(first, count))
+                first = NONE
+            }
+            b = 0
+        }
+        if k.map[b] == 0 {
+            k.map[b] = IN_NEW
+            if first == NONE {
+                first = b
+                count = 0
+            }
+            count += 1
+            left -= 1
+        } else if first != NONE {
+            runs.push(run_of(first, count))
+            first = NONE
+        }
+        b += 1
+        looked += 1
+    }
+    if first != NONE { runs.push(run_of(first, count)) }
+    k.hint = b
+    k.free -= want - left
+    for r in runs { fresh.push(r) }
+    runs
+}
+
+/// Gives back blocks a save took and will not use after all.
+fn k2_untake(mut k: Keep, fresh: Vec<u64>) {
+    for r in fresh {
+        for b in run_first(r)..run_first(r) + run_count(r) {
+            if k.map[b] == IN_NEW {
+                k.map[b] = 0
+                k.free += 1
+            }
+        }
+    }
+}
+
+/// Moves `bytes` between memory at `mem` and the blocks of `runs`, in order. `kind` 0 reads, 1 writes.
+fn k2_move(mut k: Keep, kind: u64, runs: Vec<u64>, mem: u64, bytes: u64) -> bool needs { Hw, std.Unsafe } {
+    let done = 0u64
+    for r in runs {
+        if done >= bytes { break }
+        let len = least(run_count(r) * PAGE, bytes - done)
+        if !keep_rw(mut k, kind, block_sector(run_first(r)), mem + done, len) { return false }
+        done += len
+    }
+    done >= bytes
+}
+
+/// Clears both roots and writes the superblock of this format. The roots go first and durably: a root left from
+/// an earlier life of the drive must never be found under a fresh superblock.
+fn k2_setup(mut k: Keep) -> bool needs { Hw, std.Unsafe } {
+    Hw.zero(k.buf, 512)
+    if !keep_rw(mut k, 1, root_sector(0), k.buf, 512) || !keep_rw(mut k, 1, root_sector(1), k.buf, 512) || !keep_flush(mut k) { return false }
+    k2_super(mut k)
+}
+
+fn k2_super(mut k: Keep) -> bool needs { Hw, std.Unsafe } {
+    Hw.zero(k.buf, 512)
+    poke64(k.buf, KEEP2_MAGIC)
+    poke64(k.buf + 8, k.sectors)
+    poke64(k.buf + 16, (k.sectors - KEEP_HEAD) / 8)
+    poke64(k.buf + 24, Hw.sum(k.buf, 24, 0))
+    keep_rw(mut k, 1, 0, k.buf, 512) && keep_flush(mut k)
+}
+
+/// Sets up what is kept in memory about a drive of this format with nothing on it.
+fn k2_blank(mut k: Keep) {
+    k.fmt = 2
+    k.blocks = (k.sectors - KEEP_HEAD) / 8
+    k.slot = k.blocks * 8
+    k.map = []
+    for _ in 0..k.blocks { k.map.push(0) }
+    k.free = k.blocks
+    k.hint = 0
+    k.root = NONE
+    k.held_ver = []
+    k.held_sum = []
+    k.held_runs = []
+    k.table_runs = []
+}
+
+/// Saves what changed. Returns 0, or ENOSPC, EIO or ENOMEM; then the drive still holds the last save whole, every
+/// block this save took is free again, and every file still counts as changed.
+fn k2_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
+    if !k.on || !k.why.is_empty() { return fault_code(EIO) }
+    let began = Hw.info(12)
+    if k.note == "new" {
+        if !k2_setup(mut k) { return fault_code(EIO) }
+        k2_blank(mut k)
+        k.note = ""
+    }
+    // Parents before children, so loading can make each folder before what is in it.
+    let order: Vec<u64> = []
+    let deepest = 0u64
+    let depths: Vec<u64> = []
+    let picked: Vec<u64> = []
+    for n in 0..d.nodes.len() {
+        if !kept(d, n) { continue }
+        let dp = depth_of(d.nodes[n].path)
+        if dp > deepest { deepest = dp }
+        picked.push(n)
+        depths.push(dp)
+    }
+    for dp in 1..deepest + 1 { for i in 0..picked.len() { if depths[i] == dp { order.push(picked[i]) } } }
+    // Which files must be written again, and how many blocks that takes. Nothing is written before it is known to fit.
+    let fresh: Vec<u64> = []
+    let runs: Vec<Vec<u64>> = []
+    let again: Vec<bool> = []
+    let need = 0u64
+    let data_len = 0u64
+    for n in order {
+        let file = d.nodes[n].mode & 0xF000 == 0x8000
+        let blocks = if file { page_up(d.nodes[n].size) / PAGE } else { 0 }
+        data_len += blocks * PAGE
+        let had = 0u64
+        if n < k.held_runs.len() { for r in k.held_runs[n] { had += run_count(r) } }
+        let same = n < k.held_ver.len() && k.held_ver[n] != NONE && k.held_ver[n] == ver_of(d, n) && had == blocks
+        again.push(blocks > 0 && !same)
+        if blocks > 0 && !same { need += blocks }
+    }
+    if need > k.free {
+        k.full = (k.blocks - k.free + need) * PAGE
+        return fault_code(ENOSPC)
+    }
+    let table_len = 0u64
+    for i in 0..order.len() {
+        let n = order[i]
+        let mine: Vec<u64> = if again[i] { k2_take(mut k, page_up(d.nodes[n].size) / PAGE, mut fresh) } else if n < k.held_runs.len() && d.nodes[n].mode & 0xF000 == 0x8000 && d.nodes[n].size > 0 { k.held_runs[n].clone() } else { [] }
+        table_len += REC + d.nodes[n].path.len() + d.nodes[n].link.len() + mine.len() * 8
+        runs.push(move mine)
+    }
+    let table_room = page_up(table_len)
+    if table_room / PAGE > k.free {
+        k.full = (k.blocks - k.free + table_room / PAGE) * PAGE
+        k2_untake(mut k, fresh)
+        return fault_code(ENOSPC)
+    }
+    let table_runs = k2_take(mut k, table_room / PAGE, mut fresh)
+    if table_runs.len() > ROOT_EXTS {
+        // Free room in too many small pieces for the root to list. Rare; the next save, with other blocks free, may fit.
+        k2_untake(mut k, fresh)
+        return fault_code(ENOSPC)
+    }
+    let table = if table_room > 0 { Hw.file_pages(table_room / PAGE) } else { 0 }
+    if table_room > 0 && table == 0 {
+        k2_untake(mut k, fresh)
+        return fault_code(ENOMEM)
+    }
+    // The files first, and their checksums into the table as they go.
+    let ok = true
+    let sums: Vec<u64> = []
+    let at = table
+    for i in 0..order.len() {
+        let n = order[i]
+        let node = d.nodes[n]
+        let file = node.mode & 0xF000 == 0x8000
+        let sum = 0u64
+        if again[i] {
+            sum = data_sum(d, n)
+            if ok { ok = k2_move(mut k, 1, runs[i], node.data, page_up(node.size)) }
+        } else if file && node.size > 0 {
+            sum = k.held_sum[n]
+        }
+        sums.push(sum)
+        // The owner and group ride above the mode: user in bits 16 to 39, group from bit 40.
+        poke64(at, (node.mode & 0xFFFF) | ((node.uid & 0xFFFFFF) << 16) | ((node.gid & 0xFFFFFF) << 40))
+        poke64(at + 8, if file { node.size } else { 0 })
+        poke64(at + 16, node.mtime)
+        poke64(at + 24, sum)
+        poke16(at + 32, node.path.len().to_u16())
+        poke16(at + 34, node.link.len().to_u16())
+        poke32(at + 36, runs[i].len().to_u32())
+        at += REC
+        for j in 0..node.path.len() { poke8(at + j, node.path.byte(j)) }
+        at += node.path.len()
+        for j in 0..node.link.len() { poke8(at + j, node.link.byte(j)) }
+        at += node.link.len()
+        for r in runs[i] {
+            poke64(at, r)
+            at += 8
+        }
+    }
+    if ok && table_room > 0 { ok = k2_move(mut k, 1, table_runs, table, table_room) }
+    ok = ok && keep_flush(mut k)
+    let which: u64 = if k.root == 0 { 1 } else { 0 }
+    if ok {
+        Hw.zero(k.buf, 512)
+        poke64(k.buf, ROOT_MAGIC)
+        poke64(k.buf + 8, k.seq + 1)
+        poke64(k.buf + 16, table_len)
+        poke64(k.buf + 24, if table_room > 0 { Hw.sum(table, table_room, 0) } else { 0 })
+        poke64(k.buf + 32, order.len())
+        poke64(k.buf + 40, table_runs.len())
+        for i in 0..table_runs.len() { poke64(k.buf + 64 + i * 8, table_runs[i]) }
+        poke64(k.buf + 504, Hw.sum(k.buf, 504, 0))
+        ok = keep_rw(mut k, 1, root_sector(which), k.buf, 512) && keep_flush(mut k)
+    }
+    if table_room > 0 { Hw.free(table, table_room / PAGE) }
+    if !ok {
+        k2_untake(mut k, fresh)
+        return fault_code(EIO)
+    }
+    // It is on the drive. What was current is now the save before; what was the save before is free.
+    for b in 0..k.blocks { k.map[b] = if k.map[b] & IN_NOW != 0 { IN_BEFORE } else { 0 } }
+    k.held_ver = []
+    k.held_sum = []
+    k.held_runs = []
+    for _ in 0..d.nodes.len() {
+        k.held_ver.push(NONE)
+        k.held_sum.push(0)
+        k.held_runs.push([])
+    }
+    let wrote = table_room
+    for i in 0..order.len() {
+        let n = order[i]
+        if again[i] { wrote += page_up(d.nodes[n].size) }
+        for r in runs[i] { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = k.map[b] | IN_NOW } }
+        k.held_ver[n] = ver_of(d, n)
+        k.held_sum[n] = sums[i]
+        k.held_runs[n] = runs[i].clone()
+    }
+    for r in table_runs { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = IN_NOW } }
+    k.table_runs = move table_runs
+    k2_count(mut k)
+    k.root = which
+    k.seq += 1
+    k.files = order.len()
+    k.bytes = data_len
+    k.wrote = wrote
+    k.saved = d.changes
+    k.last = Hw.info(12)
+    k.took = k.last - began
+    0
+}
+
+/// Counts free blocks and the blocks of the current save.
+fn k2_count(mut k: Keep) {
+    let free = 0u64
+    let now = 0u64
+    for b in 0..k.blocks {
+        if k.map[b] == 0 { free += 1 }
+        if k.map[b] & IN_NOW != 0 { now += 1 }
+    }
+    k.free = free
+    k.full = now * PAGE
+}
+
+/// Reads one root. Returns its save number, or 0 if it is not a root.
+fn k2_root(mut k: Keep, which: u64) -> u64 needs { Hw, std.Unsafe } {
+    if !keep_rw(mut k, 0, root_sector(which), k.buf, 512) { return 0 }
+    if peek64(k.buf) != ROOT_MAGIC || Hw.sum(k.buf, 504, 0) != peek64(k.buf + 504) { return 0 }
+    let seq = peek64(k.buf + 8)
+    if seq >> 62 != 0 { 0 } else { seq }
+}
+
+/// Whether these runs lie inside the drive and name no block that `seen` already has. Marks them in `seen`.
+fn k2_runs_ok(k: Keep, runs: Vec<u64>, mut seen: Vec<u64>) -> bool {
+    for r in runs {
+        let first = run_first(r)
+        let count = run_count(r)
+        if count == 0 || first >= k.blocks || count > k.blocks - first { return false }
+        for b in first..first + count {
+            if seen[b] != 0 { return false }
+            seen[b] = 1
+        }
+    }
+    true
+}
+
+/// Works through the save that root `which` names. A drive is input: nothing in it is trusted before it is checked.
+/// `what` 0: check every table entry and every file's bytes. 1: put the files in memory. 2: only note its blocks
+/// as belonging to the save before. Returns 0 if the save is damaged, 1 if all is well, 2 if some files did not
+/// fit in memory, 3 if the table names something that has no folder to go in.
+fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, std.Unsafe } {
+    if k2_root(mut k, which) == 0 { return 0 }
+    let table_len = peek64(k.buf + 16)
+    let table_sum = peek64(k.buf + 24)
+    let count = peek64(k.buf + 32)
+    let pieces = peek64(k.buf + 40)
+    if pieces > ROOT_EXTS || table_len > k.blocks * PAGE || count > table_len / REC { return 0 }
+    let table_runs: Vec<u64> = []
+    for i in 0..pieces { table_runs.push(peek64(k.buf + 64 + i * 8)) }
+    let seen: Vec<u64> = []
+    for _ in 0..k.blocks { seen.push(0) }
+    if !k2_runs_ok(k, table_runs, mut seen) { return 0 }
+    let table_room = page_up(table_len)
+    let have = 0u64
+    for r in table_runs { have += run_count(r) }
+    if have * PAGE != table_room { return 0 }
+    let table = if table_room > 0 { Hw.file_pages(table_room / PAGE) } else { 0 }
+    if table_room > 0 && table == 0 { return 0 }
+    let result = 1u64
+    if table_room > 0 && (!k2_move(mut k, 0, table_runs, table, table_room) || Hw.sum(table, table_room, 0) != table_sum) { result = 0 }
+    // First the whole table, before anything is done with any of it.
+    let at = table
+    for _ in 0..count {
+        if result == 0 { break }
+        if at + REC > table + table_len {
+            result = 0
+            break
+        }
+        let mode = peek64(at) & 0xFFFF
+        let size = peek64(at + 8)
+        let path_len = peek16(at + 32)
+        let link_len = peek16(at + 34)
+        let n_runs = peek32(at + 36)
+        let kind = mode & 0xF000
+        if path_len == 0 || path_len > MAX_PATH || link_len > MAX_PATH || n_runs > k.blocks || at + REC + path_len + link_len + n_runs * 8 > table + table_len {
+            result = 0
+            break
+        }
+        let path = text_at(at + REC, path_len)
+        if !path.starts_with("/") || path.contains("//") || path.byte(path_len - 1) == '/' || (kind != 0x8000 && kind != 0x4000 && kind != 0xA000) { result = 0 }
+        let runs: Vec<u64> = []
+        let blocks = 0u64
+        for j in 0..n_runs {
+            let r = peek64(at + REC + path_len + link_len + j * 8)
+            blocks += run_count(r)
+            runs.push(r)
+        }
+        if size > k.blocks * PAGE || blocks != (if kind == 0x8000 { page_up(size) / PAGE } else { 0 }) || !k2_runs_ok(k, runs, mut seen) { result = 0 }
+        at += REC + path_len + link_len + n_runs * 8
+    }
+    if result == 1 && at != table + table_len { result = 0 }
+    // Then the files.
+    at = table
+    for _ in 0..count {
+        if result != 1 { break }
+        let packed = peek64(at)
+        let mode = packed & 0xFFFF
+        let uid = (packed >> 16) & 0xFFFFFF
+        let gid = packed >> 40
+        let size = peek64(at + 8)
+        let mtime = peek64(at + 16)
+        let sum = peek64(at + 24)
+        let path_len = peek16(at + 32)
+        let link_len = peek16(at + 34)
+        let n_runs = peek32(at + 36)
+        let path = text_at(at + REC, path_len)
+        let link = text_at(at + REC + path_len, link_len)
+        let runs: Vec<u64> = []
+        for j in 0..n_runs { runs.push(peek64(at + REC + path_len + link_len + j * 8)) }
+        at += REC + path_len + link_len + n_runs * 8
+        let kind = mode & 0xF000
+        let len = page_up(size)
+        if what == 2 {
+            for r in runs { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = k.map[b] | IN_BEFORE } }
+        } else if what == 0 {
+            // The bytes, in the same pieces as `data_sum` sums them, gathered from the file's runs.
+            let h = 0u64
+            let done = 0u64
+            let r = 0u64
+            let r_done = 0u64
+            while done < len && result == 1 {
+                let n = least(len - done, KEEP_CHUNK)
+                let got = 0u64
+                while got < n && result == 1 {
+                    let step = least(n - got, run_count(runs[r]) * PAGE - r_done)
+                    if !keep_rw(mut k, 0, block_sector(run_first(runs[r])) + r_done / 512, k.buf + got, step) { result = 0 }
+                    got += step
+                    r_done += step
+                    if r_done == run_count(runs[r]) * PAGE {
+                        r += 1
+                        r_done = 0
+                    }
+                }
+                h = Hw.sum(k.buf, n, h)
+                done += n
+            }
+            if size > 0 && h != sum { result = 0 }
+        } else if kind == 0x4000 || kind == 0xA000 {
+            let n = d.index.lookup(path) ?? NONE
+            if n == NONE { n = disk_create(mut d, path, mode, if kind == 0xA000 { link } else { "" }) }
+            if n >> 63 == 1 { result = if n == fault_code(ENOSPC) { 2 } else { 3 } } else {
+                d.nodes[n].uid = uid
+                d.nodes[n].gid = gid
+            }
+        } else {
+            let n = d.index.lookup(path) ?? NONE
+            if n == NONE { n = disk_create(mut d, path, mode, "") }
+            if n >> 63 == 1 && n != fault_code(ENOSPC) {
+                result = 3
+            } else if n >> 63 == 1 || is_dir(d, n) || disk_resize(mut d, n, 0) != 0 || disk_resize(mut d, n, size) != 0 {
+                result = 2
+            } else {
+                if size > 0 && !k2_move(mut k, 0, runs, d.nodes[n].data, len) {
+                    result = 0
+                    break
+                }
+                if size > 0 && size < len { Hw.zero(d.nodes[n].data + size, len - size) }
+                d.nodes[n].mode = mode
+                d.nodes[n].uid = uid
+                d.nodes[n].gid = gid
+                d.nodes[n].mtime = mtime
+                // It is on the drive exactly as it is in memory now: the next save leaves it where it is.
+                while k.held_ver.len() <= n {
+                    k.held_ver.push(NONE)
+                    k.held_sum.push(0)
+                    k.held_runs.push([])
+                }
+                k.held_ver[n] = ver_of(d, n)
+                k.held_sum[n] = sum
+                for r in runs { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = k.map[b] | IN_NOW } }
+                k.held_runs[n] = move runs
+            }
+        }
+        if what == 1 {
+            k.files += 1
+            k.bytes += len
+        }
+    }
+    if result != 0 && what != 0 {
+        let bit = if what == 1 { IN_NOW } else { IN_BEFORE }
+        for r in table_runs { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = k.map[b] | bit } }
+        if what == 1 { k.table_runs = table_runs.clone() }
+    }
+    if table_room > 0 { Hw.free(table, table_room / PAGE) }
+    result
+}
+
+/// Brings back the newest whole save. A damaged one is passed over for the other.
+fn k2_load(mut k: Keep, mut d: Disk) needs { Hw, std.Unsafe } {
+    let seqs: Vec<u64> = [k2_root(mut k, 0), k2_root(mut k, 1)]
+    // The next save gets a number above every root that is there, also one whose files turn out damaged: a number
+    // is never given twice.
+    k.seq = if seqs[0] > seqs[1] { seqs[0] } else { seqs[1] }
+    let first: u64 = if seqs[1] > seqs[0] { 1 } else { 0 }
+    let damaged = 0u64
+    // Not a root: blank is fine; anything else was one once. Roots are written in turn, so a broken one is the newest.
+    for which in 0..2 { if seqs[which] == 0 && keep_rw(mut k, 0, root_sector(which), k.buf, 512) && !all_zero(k.buf, 512) { damaged += 1 } }
+    for turn in 0..2 {
+        let which = if turn == 0 { first } else { 1 - first }
+        if seqs[which] == 0 { continue }
+        if k2_pass(mut k, mut d, which, 0) != 1 {
+            damaged += 1
+            continue
+        }
+        k.files = 0
+        k.bytes = 0
+        let got = k2_pass(mut k, mut d, which, 1)
+        // The next save goes over the other root: the damaged one, if this is the one before it.
+        k.root = which
+        if got == 3 { k.why = "its list names something that cannot be put back (no folder to put it in); nothing will be saved, so nothing is lost" }
+        else if got != 1 { k.why = "not every kept file fits in memory; nothing will be saved, so nothing is lost" }
+        if damaged > 0 { k.note = "the newest save was damaged; this is the one before it" }
+        // The save before this one stays whole until the next save is on the drive.
+        if turn == 0 && seqs[1 - which] != 0 { let _ = k2_pass(mut k, mut d, 1 - which, 2) }
+        k2_count(mut k)
+        k.saved = d.changes
+        return
+    }
+    if damaged == 2 { k.why = "both saves on it are damaged (keep format wipes it)" }
+    else if damaged == 1 { k.note = "its only save was damaged and is ignored" }
+    k.saved = d.changes
+}
+
+/// Moves a drive in the first format to this one. Only ever done when asked (`keep upgrade`). The old save stays
+/// where it is, untouched, until the second save in the new format; a power cut anywhere on the way leaves a drive
+/// that is whole in one format or the other. Returns "" or what went wrong.
+fn k2_upgrade(mut k: Keep, d: Disk) -> str needs { Hw, std.Unsafe } {
+    if !k.on { return "there is no keep drive" }
+    if !k.why.is_empty() { return "the drive is not being saved to: ${k.why}" }
+    if k.fmt == 2 { return "the drive already has the new format" }
+    if k.note == "new" { return "the drive is blank; its first save uses the new format anyway" }
+    // Everything as it is now, in the old format first: from here on both formats hold the same files.
+    if d.changes != k.saved || k.active == NONE {
+        if keep_save(mut k, d) != 0 { return "saving in the old format failed; nothing was changed" }
+    }
+    let old_slot = k.slot
+    let old_active = k.active
+    let old_seq = k.seq
+    // Roots left from an earlier life of this drive, and the old copy that is not current: gone, durably, first.
+    Hw.zero(k.buf, 512)
+    if !keep_rw(mut k, 1, root_sector(0), k.buf, 512) || !keep_rw(mut k, 1, root_sector(1), k.buf, 512)
+        || !keep_rw(mut k, 1, copy_start(k, 1 - old_active), k.buf, 512) || !keep_flush(mut k) { return "the drive failed; it is still in the old format" }
+    k2_blank(mut k)
+    // The old current copy is not touched, nor the first block of the other half (an old kernel reads it as "no
+    // copy here"). Both count as the save before, so they are free again after the second new save.
+    let from = (KEEP_HEAD + old_active * old_slot - KEEP_HEAD) / 8
+    for b in from..least(from + (old_slot + 7) / 8, k.blocks) { k.map[b] = IN_NOW }
+    let other = (1 - old_active) * old_slot / 8
+    if other < k.blocks { k.map[other] = IN_NOW }
+    k2_count(mut k)
+    k.seq = 0
+    let r = k2_save(mut k, d)
+    if r == 0 && k2_super(mut k) { return "" }
+    // Back to the old format in memory; on the drive its current copy was never touched.
+    let why = if r == fault_code(ENOSPC) { "the files do not fit beside the old copy" } else if r != 0 { "the drive failed" } else { "" }
+    if r == 0 {
+        k.why = "the drive failed while its format was being changed; restart to see which format it has"
+        return k.why.clone()
+    }
+    k.fmt = 1
+    k.slot = old_slot
+    k.active = old_active
+    k.seq = old_seq
+    k.map = []
+    k.held_ver = []
+    k.held_sum = []
+    k.held_runs = []
+    k.table_runs = []
+    "$why; the drive is still in the old format"
+}

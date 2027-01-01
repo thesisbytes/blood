@@ -1,0 +1,82 @@
+// A model of a folder of files, for the keep drive: `model run SEED` changes files one system call at a time, in an
+// order that follows from the seed alone, and syncs now and then. `model check SEED` looks at what is in the folder
+// and replays the same steps in memory to find the step whose result it is. After a power cut the files must be
+// exactly as they were after some step, and not an earlier one than the last sync that was reported.
+//   model run SEED       change files for ever; prints "model: synced STEP" after each sync
+//   model check SEED     prints "model: state of step LOW to HIGH" or "model: NO STEP MATCHES"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#define FILES 16
+#define MOST 40000
+static const char *dir = "/root/model";
+struct file { int there, other; long len; unsigned char *b; unsigned long sum; };
+static struct file sim[FILES], real[FILES];
+static unsigned long rnd_state;
+static unsigned long rnd(void) { rnd_state ^= rnd_state << 13; rnd_state ^= rnd_state >> 7; rnd_state ^= rnd_state << 17; return rnd_state; }
+static unsigned long sum_of(const unsigned char *b, long n) { unsigned long h = 1469598103934665603ul; for (long i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ul; return h ^ n; }
+static void name_of(char *out, int j, int other) { sprintf(out, "%s/%c%d", dir, other ? 'y' : 'x', j); }
+// One step: decides what to do from the random numbers, does it in memory, and for real if `live`.
+static void step(int live) {
+    unsigned long r = rnd(); int j = r % FILES, what = (r >> 8) % 10; struct file *f = &sim[j]; char name[64], to[64];
+    long off = (r >> 16) % 30000, len = 1 + (r >> 32) % 9000; unsigned char fill = r >> 48;
+    name_of(name, j, f->other);
+    if (what < 2) {            // make it, if it is not there
+        if (!f->there) { f->there = 1; f->len = 0; f->sum = sum_of(f->b, 0); }
+        if (live) { int d = open(name, O_CREAT | O_WRONLY, 0644); if (d >= 0) close(d); }
+    } else if (what < 7) {     // write a piece
+        if (!f->there) return;
+        if (off > f->len) memset(f->b + f->len, 0, off - f->len);
+        for (long i = 0; i < len; i++) f->b[off + i] = fill + i;
+        if (off + len > f->len) f->len = off + len;
+        f->sum = sum_of(f->b, f->len);
+        if (live) { int d = open(name, O_WRONLY); if (d >= 0) { if (pwrite(d, f->b + off, len, off) != len) { puts("model: short write"); exit(1); } close(d); } }
+    } else if (what == 7) {    // cut it short, or make it longer with nothing
+        if (!f->there) return;
+        if (off > f->len) memset(f->b + f->len, 0, off - f->len);
+        f->len = off; f->sum = sum_of(f->b, f->len);
+        if (live) truncate(name, off);
+    } else if (what == 8) {    // give it its other name
+        if (!f->there) return;
+        f->other = !f->other; name_of(to, j, f->other);
+        if (live) rename(name, to);
+    } else {                   // remove it
+        if (!f->there) return;
+        f->there = 0;
+        if (live) unlink(name);
+    }
+}
+int main(int argc, char **argv) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    if (argc < 3) { puts("usage: model run SEED | model check SEED"); return 2; }
+    rnd_state = 88172645463325252ul ^ (strtoul(argv[2], 0, 10) * 2654435761ul);
+    for (int j = 0; j < FILES; j++) { sim[j].b = calloc(1, MOST); real[j].b = calloc(1, MOST); }
+    if (!strcmp(argv[1], "run")) {
+        mkdir(dir, 0755);
+        for (long s = 1;; s++) {
+            step(1);
+            if (s % 11 == 0) { int d = open(dir, O_RDONLY); int e = fsync(d); close(d); if (e) { printf("model: sync failed at step %ld\n", s); return 1; } printf("model: synced %ld\n", s); usleep(3000); }   // no faster than the line can be read: whoever pulls the plug must have seen the last sync
+        }
+    }
+    // What is there now. A file under both names, or anything else in the folder, is no state the steps can make.
+    for (int j = 0; j < FILES; j++) for (int o = 0; o < 2; o++) {
+        char name[64]; name_of(name, j, o); int d = open(name, O_RDONLY); if (d < 0) continue;
+        if (real[j].there) { printf("model: NO STEP MATCHES: file %d is there under both names\n", j); return 1; }
+        real[j].there = 1; real[j].other = o; real[j].len = read(d, real[j].b, MOST); close(d);
+        if (real[j].len < 0) real[j].len = 0;
+        real[j].sum = sum_of(real[j].b, real[j].len);
+    }
+    long low = -1, high = -1, most = argc > 3 ? atol(argv[3]) : 200000;
+    for (long s = 0; s <= most; s++) {
+        if (s) step(0);
+        int same = 1;
+        for (int j = 0; j < FILES && same; j++)
+            same = sim[j].there == real[j].there && (!sim[j].there || (sim[j].other == real[j].other && sim[j].len == real[j].len && sim[j].sum == real[j].sum));
+        if (same) { if (low < 0) low = s; high = s; }
+    }
+    if (high < 0) { puts("model: NO STEP MATCHES"); return 1; }
+    printf("model: state of step %ld to %ld\n", low, high); return 0;
+}

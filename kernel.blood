@@ -449,7 +449,7 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         return
     }
     // `sync` here is the prompt's own even with a /bin/sync on the disk: only ours can say whether it was saved.
-    if !cmd.contains("/") && cmd != "sync" && sh.p.disk.index.contains("/bin/$cmd") {
+    if !cmd.contains("/") && cmd != "sync" && cmd != "ps" && sh.p.disk.index.contains("/bin/$cmd") {
         let words = split_words(line)
         if Hw.info(20) == 0 { return print(mut con, "this CPU is too old to run Linux programs\n") }
         let _ = run_linux(mut con, mut keys, mut sh.p, sh.env, words, 0, [])
@@ -577,14 +577,18 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         },
         "sync" => {
             // Before pulling the plug: everything written is on the keep drive when this returns.
-            let r = keep_sync(mut sh.p.keep, sh.p.disk, mut con, true)
+            let r = save_files(mut sh.p, mut con, true)
             if !sh.p.keep.on && sh.p.keep.why.is_empty() { print(mut con, "sync: there is no keep drive; files live in memory only\n") }
             else if r != 0 || !sh.p.keep.why.is_empty() { print(mut con, "sync: NOT saved\n") }
             else { print(mut con, "sync: saved\n") }
         },
         "keep" => {
-            if rest == "format" {
-                if keep_format(mut sh.p.keep, sh.p.disk) { print(mut con, "keep: wiped. What is in memory now is saved next.\n") } else { print(mut con, "keep: no drive to wipe, or it failed\n") }
+            if rest == "format" || rest == "format old" {
+                if keep_format(mut sh.p.keep, sh.p.disk, rest == "format old") { print(mut con, "keep: wiped. What is in memory now is saved next.\n") } else { print(mut con, "keep: no drive to wipe, or it failed\n") }
+            } else if rest == "upgrade" {
+                // The first format to the second, only ever when asked. One way: an older kernel refuses the drive afterwards.
+                let why = k2_upgrade(mut sh.p.keep, sh.p.disk)
+                if why.is_empty() { print(mut con, "keep: upgraded to format 2. The old copy stays on the drive until the save after next.\n") } else { print(mut con, "keep: not upgraded: $why\n") }
             } else {
                 print(mut con, keep_text(sh.p.keep))
             }
@@ -694,6 +698,19 @@ pub fn kmain() {
         let sh = Shell { p: new_proc(new_disk(), net_start(card), keep_start(drive)), env: [], history: [] }
         if Hw.info(20) != 0 { ask_size(mut sh.p, false) }
         keep_load(mut sh.p.keep, mut sh.p.disk)
+        // For the tests: "keepcut=N" on the kernel's command line switches the machine off at the Nth write to the drive.
+        if sh.p.words.contains("keepcut=") {
+            let at = 0u64
+            for i in 0..sh.p.words.len() - 8 { if at == 0 && sh.p.words[i..i + 8] == "keepcut=" { at = i + 8 } }
+            let n = 0u64
+            while at < sh.p.words.len() && sh.p.words.byte(at) >= '0' && sh.p.words.byte(at) <= '9' {
+                n = n * 10 + (sh.p.words.byte(at) - '0').to_u64()
+                at += 1
+            }
+            sh.p.keep.cut = n
+        }
+        // Also for the tests: "keepfmt=1" gives a blank drive the first format, which otherwise no new drive gets.
+        if sh.p.words.contains("keepfmt=1") && sh.p.keep.note == "new" { sh.p.keep.fmt = 1 }
         clear(mut con)
         if Hw.info(8) == 0 {
             banner(mut con)
@@ -707,7 +724,7 @@ pub fn kmain() {
         // A machine started with a public key starts its SSH server by itself, so a restart needs nobody here.
         if Hw.info(20) != 0 && sh.p.words.contains("sshkey=") && sh.p.disk.index.contains("/bin/start-sshd") {
             run(mut con, mut keys, mut sh, "start-sshd")
-            let _ = keep_sync(mut sh.p.keep, sh.p.disk, mut con, true)
+            let _ = save_files(mut sh.p, mut con, true)
         }
         status(mut con)
         prompt(mut con)
@@ -746,7 +763,7 @@ pub fn kmain() {
                 } else if !entered.is_empty() {
                     sh.history.push(entered.clone())
                     run(mut con, mut keys, mut sh, entered)
-                    let _ = keep_sync(mut sh.p.keep, sh.p.disk, mut con, true)
+                    let _ = save_files(mut sh.p, mut con, true)
                 }
                 recall = sh.history.len()
                 line = ""
