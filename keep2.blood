@@ -13,6 +13,9 @@ const KEEP2_MAGIC: u64 = 0x3250454B444F4C42     // "BLODKEP2"
 const ROOT_MAGIC: u64 = 0x32544F52444F4C42      // "BLODROT2"
 /// Pieces a table can be in. The root holds the list.
 const ROOT_EXTS: u64 = 48
+/// The most blocks a drive of this format has: 16 GB. What each block is part of is kept in memory, and walked
+/// through at every save. Files live in memory anyway, so more room than this could not be filled.
+const K2_MOST: u64 = 4194304
 /// The fixed part of one record in the table.
 const REC: u64 = 40
 /// In `Keep.map`, per block: named by the current save, by the one before, or being written by this one.
@@ -94,6 +97,7 @@ fn k2_move(mut k: Keep, kind: u64, runs: Vec<u64>, mem: u64, bytes: u64) -> bool
 /// Clears both roots and writes the superblock of this format. The roots go first and durably: a root left from
 /// an earlier life of the drive must never be found under a fresh superblock.
 fn k2_setup(mut k: Keep) -> bool needs { Hw, std.Unsafe } {
+    k2_cap(mut k)
     Hw.zero(k.buf, 512)
     if !keep_rw(mut k, 1, root_sector(0), k.buf, 512) || !keep_rw(mut k, 1, root_sector(1), k.buf, 512) || !keep_flush(mut k) { return false }
     k2_super(mut k)
@@ -107,6 +111,9 @@ fn k2_super(mut k: Keep) -> bool needs { Hw, std.Unsafe } {
     poke64(k.buf + 24, Hw.sum(k.buf, 24, 0))
     keep_rw(mut k, 1, 0, k.buf, 512) && keep_flush(mut k)
 }
+
+/// Of a bigger drive only the first 16 GB are used.
+fn k2_cap(mut k: Keep) { k.sectors = least(k.sectors, KEEP_HEAD + K2_MOST * 8) }
 
 /// Sets up what is kept in memory about a drive of this format with nothing on it.
 fn k2_blank(mut k: Keep) {
@@ -124,9 +131,35 @@ fn k2_blank(mut k: Keep) {
     k.table_runs = []
 }
 
+/// Lets go of the save before the current one, so that its blocks can be used: the other root is made to name the
+/// current save too, under the next number. Without this a drive could be stuck: a save that does not fit
+/// is never made, and only a new save would free what the one before it holds. False if that frees nothing.
+fn k2_let_go(mut k: Keep) -> bool needs { Hw, std.Unsafe } {
+    if k.root == NONE { return false }
+    let some = false
+    for b in 0..k.blocks { if k.map[b] == IN_BEFORE { some = true } }
+    if !some || k2_root(mut k, k.root) == 0 { return false }
+    poke64(k.buf + 8, k.seq + 1)
+    poke64(k.buf + 504, Hw.sum(k.buf, 504, 0))
+    let other = 1 - k.root
+    if !keep_rw(mut k, 1, root_sector(other), k.buf, 512) || !keep_flush(mut k) { return false }
+    for b in 0..k.blocks { k.map[b] = if k.map[b] & IN_NOW != 0 { IN_NOW | IN_BEFORE } else { 0 } }
+    k.root = other
+    k.seq += 1
+    k2_count(mut k)
+    true
+}
+
+/// Saves what changed, letting go of the save before the current one if there is no room otherwise.
+fn k2_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
+    let r = k2_try(mut k, d)
+    if r == fault_code(ENOSPC) && k2_let_go(mut k) { r = k2_try(mut k, d) }
+    r
+}
+
 /// Saves what changed. Returns 0, or ENOSPC, EIO or ENOMEM; then the drive still holds the last save whole, every
 /// block this save took is free again, and every file still counts as changed.
-fn k2_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
+fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     if !k.on || !k.why.is_empty() { return fault_code(EIO) }
     let began = Hw.info(12)
     if k.note == "new" {
@@ -175,16 +208,35 @@ fn k2_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
         runs.push(move mine)
     }
     let table_room = page_up(table_len)
-    if table_room / PAGE > k.free {
-        k.full = (k.blocks - k.free + table_room / PAGE) * PAGE
+    // Room for one more table stays free, whatever else is on the drive: removing files is a save too, and on a drive
+    // that is full to the last block it could never be made.
+    if data_len / PAGE + 2 * (table_room / PAGE) + 2 > k.blocks || table_room / PAGE > k.free {
+        let used = (k.blocks - k.free + table_room / PAGE) * PAGE
+        let least_need = data_len + 2 * table_room + 2 * PAGE
+        k.full = if used > least_need { used } else { least_need }
         k2_untake(mut k, fresh)
         return fault_code(ENOSPC)
     }
     let table_runs = k2_take(mut k, table_room / PAGE, mut fresh)
+    // Free room in too many small pieces for the root to list: the list goes into blocks of its own, and the root
+    // names those. Else a drive full of small holes could not be saved to, however much room it has.
+    let list_runs: Vec<u64> = []
+    let list_sum = 0u64
     if table_runs.len() > ROOT_EXTS {
-        // Free room in too many small pieces for the root to list. Rare; the next save, with other blocks free, may fit.
-        k2_untake(mut k, fresh)
-        return fault_code(ENOSPC)
+        let list_len = page_up(table_runs.len() * 8)
+        let list = if list_len / PAGE > k.free { 0 } else { Hw.file_pages(list_len / PAGE) }
+        if list != 0 {
+            list_runs = k2_take(mut k, list_len / PAGE, mut fresh)
+            for i in 0..table_runs.len() { poke64(list + i * 8, table_runs[i]) }
+            list_sum = Hw.sum(list, list_len, 0)
+            let wrote = list_runs.len() <= ROOT_EXTS && k2_move(mut k, 1, list_runs, list, list_len)
+            Hw.free(list, list_len / PAGE)
+            if !wrote { list = 0 }
+        }
+        if list == 0 {
+            k2_untake(mut k, fresh)
+            return fault_code(ENOSPC)
+        }
     }
     let table = if table_room > 0 { Hw.file_pages(table_room / PAGE) } else { 0 }
     if table_room > 0 && table == 0 {
@@ -235,8 +287,11 @@ fn k2_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
         poke64(k.buf + 16, table_len)
         poke64(k.buf + 24, if table_room > 0 { Hw.sum(table, table_room, 0) } else { 0 })
         poke64(k.buf + 32, order.len())
-        poke64(k.buf + 40, table_runs.len())
-        for i in 0..table_runs.len() { poke64(k.buf + 64 + i * 8, table_runs[i]) }
+        let named = if list_runs.is_empty() { table_runs.clone() } else { list_runs.clone() }
+        poke64(k.buf + 40, named.len())
+        poke64(k.buf + 48, if list_runs.is_empty() { 0 } else { table_runs.len() })
+        poke64(k.buf + 56, list_sum)
+        for i in 0..named.len() { poke64(k.buf + 64 + i * 8, named[i]) }
         poke64(k.buf + 504, Hw.sum(k.buf, 504, 0))
         ok = keep_rw(mut k, 1, root_sector(which), k.buf, 512) && keep_flush(mut k)
     }
@@ -264,6 +319,7 @@ fn k2_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
         k.held_sum[n] = sums[i]
         k.held_runs[n] = runs[i].clone()
     }
+    for r in list_runs { table_runs.push(r) }
     for r in table_runs { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = IN_NOW } }
     k.table_runs = move table_runs
     k2_count(mut k)
@@ -323,11 +379,30 @@ fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, s
     let count = peek64(k.buf + 32)
     let pieces = peek64(k.buf + 40)
     if pieces > ROOT_EXTS || table_len > k.blocks * PAGE || count > table_len / REC { return 0 }
+    let listed = peek64(k.buf + 48)
+    let list_sum = peek64(k.buf + 56)
     let table_runs: Vec<u64> = []
     for i in 0..pieces { table_runs.push(peek64(k.buf + 64 + i * 8)) }
+    let list_runs: Vec<u64> = []
     let seen: Vec<u64> = []
     for _ in 0..k.blocks { seen.push(0) }
     if !k2_runs_ok(k, table_runs, mut seen) { return 0 }
+    if listed != 0 {
+        // The root names the blocks of the list, and the list those of the table.
+        if listed > k.blocks { return 0 }
+        let list_len = page_up(listed * 8)
+        let got = 0u64
+        for r in table_runs { got += run_count(r) }
+        if got * PAGE != list_len { return 0 }
+        let list = Hw.file_pages(list_len / PAGE)
+        if list == 0 { return 0 }
+        list_runs = move table_runs
+        table_runs = []
+        let ok = k2_move(mut k, 0, list_runs, list, list_len) && Hw.sum(list, list_len, 0) == list_sum
+        if ok { for i in 0..listed { table_runs.push(peek64(list + i * 8)) } }
+        Hw.free(list, list_len / PAGE)
+        if !ok || !k2_runs_ok(k, table_runs, mut seen) { return 0 }
+    }
     let table_room = page_up(table_len)
     let have = 0u64
     for r in table_runs { have += run_count(r) }
@@ -456,6 +531,7 @@ fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, s
     }
     if result != 0 && what != 0 {
         let bit = if what == 1 { IN_NOW } else { IN_BEFORE }
+        for r in list_runs { table_runs.push(r) }
         for r in table_runs { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = k.map[b] | bit } }
         if what == 1 { k.table_runs = table_runs.clone() }
     }
@@ -506,6 +582,7 @@ fn k2_upgrade(mut k: Keep, d: Disk) -> str needs { Hw, std.Unsafe } {
     if !k.on { return "there is no keep drive" }
     if !k.why.is_empty() { return "the drive is not being saved to: ${k.why}" }
     if k.fmt == 2 { return "the drive already has the new format" }
+    if k.sectors > KEEP_HEAD + K2_MOST * 8 { return "the drive is bigger than the new format handles (16 GB)" }
     if k.note == "new" { return "the drive is blank; its first save uses the new format anyway" }
     // Everything as it is now, in the old format first: from here on both formats hold the same files.
     if d.changes != k.saved || k.active == NONE {

@@ -3,6 +3,8 @@
 //   keeps loop      writes version after version for ever, saying "synced N" after each one is on the drive
 //   keeps check     every file must be whole and of one version; says which versions it found
 //   keeps fill MB   writes one file of that many megabytes and reports what fsync says
+//   keeps holes     fills the drive with small files until it is full, removes every other one, and goes on: every
+//                   save must work while there is room. "keeps holes check" counts them and reads each
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +13,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <dirent.h>
 
 #define FILES 12
 static char dir[] = "/root/kept";
@@ -36,6 +39,49 @@ static int write_all(int v) {
     int d = open(dir, O_RDONLY); int s = fsync(d); close(d);
     if (s != 0) { printf("keeps: sync failed (errno %d)\n", errno); return 1; }
     return 0;
+}
+
+// Small files fill the drive, and every other one goes: the free blocks lie one by one. Then empty files with very long
+// names make the table grow, which has to go into those.
+#define MANY 20000
+static char here[MANY], deep[700];
+static void hole_folders(void) {
+    strcpy(deep, "/root/holes"); mkdir(deep, 0755);
+    for (int i = 0; i < 2; i++) { int n = strlen(deep); deep[n] = '/'; memset(deep + n + 1, 'd', 200); deep[n + 201] = 0; mkdir(deep, 0755); }
+}
+static void hole_name(char *out, int k) { sprintf(out, "/root/holes/%06d", k); }
+static int hole_make(int k) { char n[1024]; hole_name(n, k); int f = open(n, O_CREAT | O_WRONLY | O_TRUNC, 0644); if (f < 0) return -1; dprintf(f, "%d", k); close(f); here[k] = 1; return 0; }
+static void hole_drop(int k) { char n[1024]; hole_name(n, k); unlink(n); here[k] = 0; }
+static int hole_sync(void) { int d = open("/root/holes", O_RDONLY), s = fsync(d); close(d); return s; }
+static int holes(void) {
+    int k = 0, count = 0, full = 0; hole_folders();
+    while (k < MANY - 100 && !full) { for (int i = 0; i < 100; i++, count++) if (hole_make(k++)) { puts("keeps: holes: memory is full"); return 1; } full = hole_sync() != 0; }
+    if (!full) { puts("keeps: holes: the drive is too big for this"); return 1; }
+    for (int j = k; full && j > 0;) { for (int i = 0; i < 25 && j > 0; i++, count--) hole_drop(--j); full = hole_sync() != 0; }
+    int most = count;
+    for (int round = 0; round < 6; round++) {
+        for (int i = 0, odd = 0; i < k; i++) if (here[i] && (odd ^= 1)) { hole_drop(i); count--; }
+        if (hole_sync()) { printf("keeps: holes: NOT SAVED at %d of %d files (errno %d)\n", count, most, errno); return 1; }
+        while (count < most * 6 / 10 && k < MANY) { hole_make(k++); count++; }
+        if (hole_sync()) { printf("keeps: holes: NOT SAVED at %d of %d files again (errno %d)\n", count, most, errno); return 1; }
+    }
+    while (k < MANY && hole_sync() == 0) for (int i = 0; i < 25; i++) { hole_make(k++); count++; }
+    for (int i = 0, odd = 0; i < k; i++) if (here[i] && (odd ^= 1)) { hole_drop(i); count--; }
+    if (hole_sync()) { printf("keeps: holes: NOT SAVED after removing from a full drive (errno %d)\n", errno); return 1; }
+    for (int i = 0; i < 600; i++) { char n[1024]; int at = sprintf(n, "%s/%04d", deep, i); memset(n + at, 'n', 200); n[at + 200] = 0; int f = open(n, O_CREAT | O_WRONLY, 0644); if (f < 0) { puts("keeps: holes: no long name"); return 1; } close(f); }
+    if (hole_sync()) { printf("keeps: holes: NOT SAVED with long names, %d files (errno %d)\n", count, errno); return 1; }
+    printf("keeps: holes: %d files left of %d\n", count, most); return 0;
+}
+static int holes_check(void) {
+    hole_folders(); int names = 0; DIR *e2 = opendir(deep); while (e2 && readdir(e2)) names++; if (names != 602) { printf("keeps: holes: DAMAGED: %d long names\n", names - 2); return 1; }
+    DIR *d = opendir("/root/holes"); int count = 0; if (!d) { puts("keeps: holes: no folder"); return 1; }
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] == '.' || e->d_name[0] == 'd') continue;
+        char n[1024], b[32] = {0}; snprintf(n, sizeof n, "/root/holes/%s", e->d_name); int f = open(n, O_RDONLY); read(f, b, 31); close(f);
+        if (atoi(b) != atoi(e->d_name) || !b[0]) { printf("keeps: holes: DAMAGED: %.6s says %s\n", e->d_name, b); return 1; }
+        count++;
+    }
+    printf("keeps: holes: %d files left, whole\n", count); return 0;
 }
 
 int main(int argc, char **argv) {
@@ -74,5 +120,6 @@ int main(int argc, char **argv) {
         printf("keeps: wrote %ld MB, fsync says %d (errno %d)\n", done >> 20, s, s ? e : 0);
         unlink("/root/kept/big"); return 0;
     }
-    puts("usage: keeps write N | loop | check | fill MB"); return 2;
+    if (!strcmp(mode, "holes")) return argc > 2 ? holes_check() : holes();
+    puts("usage: keeps write N | loop | check | fill MB | holes [check]"); return 2;
 }

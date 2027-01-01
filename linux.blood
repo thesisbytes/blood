@@ -502,10 +502,12 @@ fn save_files(mut p: Proc, mut con: Con, must: bool) -> u64 needs { Hw, std.Unsa
         let mapped: Vec<u64> = []
         for v in p.vmas { if v.shared && v.prot & 2 != 0 && v.node != NONE { mapped.push(v.node) } }
         for s in p.spaces { if s.used { for v in s.vmas { if v.shared && v.prot & 2 != 0 && v.node != NONE { mapped.push(v.node) } } } }
+        // A number nothing else gets, before or after: a file mapped twice, or a save that failed, must not make it
+        // look unchanged. Unmapping will have to do this too, once writable mappings of files are there.
+        if !mapped.is_empty() { p.disk.changes += 2 }
         for n in mapped {
             while p.disk.vers.len() <= n { p.disk.vers.push(0) }
-            // One bit flips each time: never the value the last save saw, and never one a new file could get.
-            p.disk.vers[n] = p.disk.vers[n] ^ 0x4000000000000000
+            p.disk.vers[n] = p.disk.changes
         }
     }
     keep_sync(mut p.keep, p.disk, mut con, must)

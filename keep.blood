@@ -207,6 +207,10 @@ fn keep_start(io: u64) -> Keep needs { Hw, std.Unsafe } {
             k.why = "the drive is smaller than when it was set up"
             return k
         }
+        if peek64(k.buf + 16) > K2_MOST {
+            k.why = "the drive says it is bigger than this format can be"
+            return k
+        }
         k.sectors = peek64(k.buf + 8)
         k2_blank(mut k)
         return k
@@ -253,6 +257,7 @@ fn keep_format(mut k: Keep, d: Disk, old: bool) -> bool needs { Hw, std.Unsafe }
         k.held_sum = []
         k.held_runs = []
     } else {
+        k2_cap(mut k)
         if !k2_super(mut k) { return false }
         k2_blank(mut k)
     }

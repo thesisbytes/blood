@@ -127,7 +127,12 @@ the files on the drive; the files in memory are saved again by that kernel. This
 
 - One number per block is kept in memory, and each save walks all of them: fine for a drive of a few gigabytes,
   too much for one of hundreds.
-- A table must fit in 48 pieces of free room. On a badly fragmented, nearly full drive a save can be refused for that.
+- A table in more than 48 pieces has the list of them in blocks of its own, which the root names instead (offset 48: how
+  many pieces, 0 if the root lists them itself; offset 56: the list's checksum). That list must fit in 48 pieces.
+- When a save does not fit, the save before the current one is let go of first: the other root is made to name the current
+  save too, under the next number, in one sector write. After that only one set of files is on the drive until the next save.
+- Every save leaves room for one more table, so that removing files can always be saved.
+- Only the first 16 GB of a drive are used.
 - See the note on failing drives at the top.
 
 ## The questions, as asked, and Central's answers

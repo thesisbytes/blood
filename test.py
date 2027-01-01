@@ -345,6 +345,34 @@ if len(specs) == 16:
     blank(3)
     out = keep_run(["keeps fill 3", "keep", "keeps write 2", "keeps check"]); out2 = keep_run(["keeps check"])
     step("a full drive says ENOSPC at fsync, and takes files again once they fit", b"fsync says -1 (errno 28)" in out and b"trap:" not in out and version(out2) == 2)
+    # A drive full of small holes. The save before the last must not hold on to room for ever, and a table in more pieces
+    # than the root can name gets a list of its own; that list is input too.
+    blank(12); out = keep_run(["keeps holes", "keep"]); left = re.search(rb"holes: (\d+) files left of", out); raw = open(kimg, "rb").read()
+    heads = [raw[(2 + 2 * w) * 512:(3 + 2 * w) * 512] for w in (0, 1)]; seqs = [int.from_bytes(h[8:16], "little") for h in heads]; top = seqs.index(max(seqs)); listed = int.from_bytes(heads[top][48:56], "little")
+    out2 = keep_run(["keeps holes check", "keep", "keeps write 3", "keeps holes check"]); out3 = keep_run(["keeps holes check", "keeps check"])
+    fine = left is not None and (b"holes: " + left[1] + b" files left, whole") in out2 and (b"holes: " + left[1] + b" files left, whole") in out3 and version(out3) == 3 and b"trap:" not in out + out2 + out3
+    if not fine: print("     holes:", out[-300:], out2[-300:], out3[-300:])
+    step("a drive full of holes still saves, and the table's list is found again (%d pieces)" % listed, fine and listed > 48)
+    def bad_list(name, entry=None, n=None):
+        b = bytearray(raw); h = bytearray(heads[top]); x = struct.unpack("<Q", h[64:72])[0]; at = 4096 + (x >> 32) * 4096; size = (listed * 8 + 4095) // 4096 * 4096
+        if int.from_bytes(h[40:48], "little") != 1: return True    # the list itself in pieces: not taken apart here
+        if entry is not None: b[at + 8:at + 16] = struct.pack("<Q", entry)
+        if n is not None: h[48:56] = struct.pack("<Q", n)
+        h[56:64] = struct.pack("<Q", ksum(bytes(b[at:at + size]))); h[504:512] = struct.pack("<Q", ksum(bytes(h[:504]))); b[(2 + 2 * top) * 512:(3 + 2 * top) * 512] = h
+        open(kimg, "wb").write(b); o = keep_run(["keep", "keeps holes check", "keep"]); ok = b"trap:" not in o and b"DID NOT" not in o and (b"the one before it" in o or b"both saves on it are damaged" in o)
+        if not ok: print("     hostile list:", name, o[-300:])
+        return ok
+    step("a hostile list: passed over, nothing trapped", listed > 48 and all([bad_list("past the end", entry=(1 << 40) | 1), bad_list("itself", entry=(struct.unpack("<Q", heads[top][64:72])[0] & ~0xFFFFFFFF) | 1),
+         bad_list("an endless run", entry=(5 << 32) | 0xFFFFFFFF), bad_list("too long", n=1 << 60), bad_list("one more", n=listed + 1)]))
+    # Power cuts while the drive is full and the save before the last is let go of to make room.
+    whole = True; cuts = 0
+    for n in random.sample(range(20, 900), int(os.environ.get("HOLECUTS", "4"))):
+        blank(12); keep_run(["keeps holes"], words="keepcut=%d" % n); o = keep_run(["keeps holes check", "keep", "keeps write 2", "keep"]); cuts += 1
+        if b"trap:" in o or b"DID NOT" in o or b"damaged" in o or b"NOT SAVING" in o or b" says " in o: whole = False; print("     cut at write", n, o[-400:])
+    step("power cut on a full drive, %d places: the files that are there are whole, and no save is damaged" % cuts, whole)
+    # A huge drive (a file with nothing in it): only the first 16 GB are used, and nothing runs out of memory.
+    blank(1 << 20); out = keep_run(["keeps write 4", "keep"]); out2 = keep_run(["keeps check"])
+    step("a drive of 1 TB: the first 16 GB are used", b"16384 MiB drive, format 2" in out and version(out2) == 4 and b"trap:" not in out + out2); os.remove(kimg)
     # From the first format to the second: only when asked, and whole in one of the two at every write on the way.
     blank(64); kfmt = "keepfmt=1"; out = keep_run(["keeps write 7", "write note.txt from the old format", "sync", "keep"]); kfmt = ""
     old_img = kimg + ".old"; sh2.copy(kimg, old_img)
@@ -521,7 +549,7 @@ if b"/bin/claude" in head:
                   # Nobody reads the serial line for 8 seconds while a program floods it: a clock in the background must not lose time.
                   ("bash -c 'tmux new -d \"while sleep 1; do date +%s >> /root/clock; done\"'", b""),
                   ("flood", b"yyyy", 8.0),
-                  ("bash -c 'tmux kill-server; awk \"NR>1 && \\$1-p>3 {bad++} {p=\\$1} END {print (NR>3 ? \\\"gaps\\\" : \\\"short\\\"), bad+0}\" /root/clock'", b"gaps 0"),
+                  ("bash -c 'tmux kill-server; awk \"NR>1 && \\$1-p>3 {bad++} {p=\\$1} END {print (NR>3 ? \\\"gaps\\\" : \\\"short\\\"), bad+0}\" /root/clock; cat /root/clock; date +%s'", b"gaps 0"),
                   # Keys typed while a program runs, and not read by it, go to the prompt afterwards.
                   ("bash -c 'sleep 3'", b"hello from a Linux program", b"hello\r", b"sleep 3"),
                   # A terminal's own answers are not typing, and Ctrl-C throws away what was typed before it.
