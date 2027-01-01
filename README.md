@@ -74,7 +74,14 @@ writable mapping of a file is refused (ENODEV) rather than silently being a priv
 Ctrl-C stops a program, or reaches it as SIGINT or as a key if it asks for that. Ctrl-C three times within
 a second always stops it, whatever it does with the key.
 
-Not yet: listening sockets, IPv6, sendfile (refused, so programs fall back to read and write). The `blood>`
+Programs can listen for TCP connections (bind, listen, accept), on every address, on the machine's own, or
+on 127.0.0.1, which is reachable only from inside BloodOS: connections to 127.0.0.1 and to the machine's own
+address never leave it. A port nobody listens on answers "refused" at once. A listener keeps at most 16
+connections waiting and drops further SYNs silently. From outside, nothing is reachable unless QEMU is told
+to forward a port: `BLOODOS_FORWARD="2222:22" remote/blood-vm` lets the machine running QEMU, and only it
+(127.0.0.1), reach port 22 inside as its own port 2222.
+
+Not yet: IPv6, sendfile (refused, so programs fall back to read and write). The `blood>`
 prompt takes lines up to 4000 characters, several `NAME=value` in front, and `#!` scripts by path.
 `errors PROGRAM` shows the system calls that failed, and every socket call.
 `trace:41,42 PROGRAM` shows only those call numbers. A missing system call prints once as

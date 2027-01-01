@@ -1951,8 +1951,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         42 => if unix_obj(p, a) != NONE { unix_connect(mut p, a, b, c) } else { net_connect(mut p, a, b, c) },
         49 => if unix_obj(p, a) != NONE { unix_bind(mut p, a, b, c) } else { net_bind(mut p, a, b, c) },
-        50 => if unix_obj(p, a) != NONE { unix_listen(mut p, a) } else if net_fd(p, a) >> 63 == 1 { net_fd(p, a) } else { fault_code(EOPNOTSUPP) },
-        43 | 288 => if unix_obj(p, a) != NONE { unix_accept(mut p, a, b, c, if n == 288 { d } else { 0 }) } else if net_fd(p, a) >> 63 == 1 { net_fd(p, a) } else { fault_code(EOPNOTSUPP) },
+        50 => if unix_obj(p, a) != NONE { unix_listen(mut p, a) } else { net_listen(mut p, a, b & 0xFFFFFFFF) },
+        43 | 288 => if unix_obj(p, a) != NONE { unix_accept(mut p, a, b, c, if n == 288 { d } else { 0 }) } else { net_accept(mut p, a, b, c, if n == 288 { d } else { 0 }) },
         44 => {
             if net_fd(p, a) >> 63 == 0 { return net_write(mut p, a, b, c, d, e, f) }
             let r = send_fd(mut p, mut con, a, b, c, d)

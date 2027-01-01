@@ -473,9 +473,35 @@ fn net_bind(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsa
     let ip = 0u64
     let port = 0u64
     if !load_addr(mut p, at, len, mut ip, mut port) { return fault_code(EAFNOSUPPORT) }
-    if port != 0 && port_taken(p.net, port, p.net.socks[i].tcp) { return fault_code(98) }
+    // Only this machine's own addresses: any (0.0.0.0), its real one, or 127.x.x.x, which stays inside.
+    if ip != 0 && ip != p.net.ip && ip >> 24 != 127 { return fault_code(99) }
+    if p.net.socks[i].lport != 0 || p.net.socks[i].state != 0 { return fault_code(EINVAL) }
+    if port != 0 && port_bound(p.net, port, p.net.socks[i].tcp) { return fault_code(98) }
+    p.net.socks[i].lip = ip
     if port == 0 { sock_port(mut p.net, i) } else { p.net.socks[i].lport = port }
     0
+}
+
+fn net_listen(mut p: Proc, fd: u64, backlog: u64) -> u64 {
+    let i = net_fd(p, fd)
+    if i >> 63 == 1 { return i }
+    sock_listen(mut p.net, i, backlog)
+}
+
+fn net_accept(mut p: Proc, fd: u64, at: u64, len_at: u64, flags: u64) -> u64 needs { Hw, std.Unsafe } {
+    let i = net_fd(p, fd)
+    if i >> 63 == 1 { return i }
+    if p.net.socks[i].state != 3 { return fault_code(EINVAL) }
+    let c = sock_accept(mut p.net, i)
+    if c == NONE { return if p.fds[fd].flags & 0x800 != 0 { fault_code(EAGAIN) } else { BLOCK } }
+    let made = new_fd(mut p, 0, Fd { kind: .Net, node: c, pos: 0, flags: 2 | (flags & 0x800), text: "", cell: NONE, cloexec: flags & 0x80000 != 0 })
+    if made >> 63 == 1 {
+        // No file number for it: the connection is closed again.
+        sock_close(mut p.net, c)
+        return made
+    }
+    if at != 0 && len_at != 0 { let _ = store_addr(mut p, at, len_at, p.net.socks[c].rip, p.net.socks[c].rport) }
+    made
 }
 
 /// getsockname and getpeername.
@@ -483,7 +509,8 @@ fn net_name(mut p: Proc, fd: u64, at: u64, len_at: u64, peer: bool) -> u64 needs
     let i = net_fd(p, fd)
     if i >> 63 == 1 { return i }
     if peer && p.net.socks[i].rport == 0 { return fault_code(ENOTCONN) }
-    let ip = if peer { p.net.socks[i].rip } else { p.net.ip }
+    let bound = p.net.socks[i].lip
+    let ip = if peer { p.net.socks[i].rip } else if bound != 0 { bound } else if p.net.socks[i].rip >> 24 == 127 { p.net.socks[i].rip } else { p.net.ip }
     let port = if peer { p.net.socks[i].rport } else { p.net.socks[i].lport }
     if store_addr(mut p, at, len_at, ip, port) { 0 } else { fault_code(EFAULT) }
 }

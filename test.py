@@ -38,6 +38,9 @@ def boot(name, args, mem, steps, shots=None, keyboard=False):
             if i % 200 == 199:    # a long line: keep reading its echo, or the echo backs up and the typing with it
                 try: buf += c.recv(65536)
                 except socket.timeout: pass
+        if more and callable(more[0]):    # wait for it to be ready, let the function work on it from outside, then expect the end
+            ok = wait(more[1], 60) and more[0](c); ok = ok and wait(want, 30) and wait(PROMPT, 30)
+            print("  ", "ok  " if ok else "FAIL", line, "(tried from outside)"); continue
         if more and isinstance(more[0], bytes):    # wait for it to be ready, then send these bytes in one burst, as a paste does
             buf = b""    # the ready text must come from this program, not be left over from an earlier one
             for again in more[2:]:    # typed when each of the earlier texts shows, the rest below
@@ -71,11 +74,11 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys"):
+for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve"):
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
             specs.append(f"/bin/{prog}=build/t/{prog}"); break
-if len(specs) == 13:
+if len(specs) == 14:
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("size", b"size: "), ("missing", b"system call"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
@@ -120,8 +123,30 @@ if len(specs) == 13:
         steps.append((f"fetch made.up.name.test {port} /small.txt", b"made.up.name.test is 10.0.2.2"))
     except OSError:
         dns = None
+    # Incoming connections: QEMU forwards two ports of this machine (127.0.0.1 only) to ports 7000 and 7001 inside.
+    import socket as so2
+    def free_port():
+        s = so2.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+    def ask(port, text):
+        try:
+            s = so2.create_connection(("127.0.0.1", port), timeout=10); s.sendall(text); got = b""
+            while not got.endswith(b"\n"):
+                r = s.recv(100)
+                if not r: break
+                got += r
+            s.close(); return got
+        except OSError: return b""
+    in1, in2 = free_port(), free_port()
+    def outside(c):      # three callers one after another, then the word that ends it
+        good = all(ask(in1, b"hello %d\n" % i) == b"HELLO %d\n" % i for i in range(3))
+        return good and ask(in1, b"quit\n") == b"bye\n"
+    def inside_only(c):  # bound to 127.0.0.1 inside BloodOS: from outside nothing answers; then Ctrl-C
+        got = ask(in2, b"hello\n"); c.sendall(b"\x03"); return got == b""
+    steps += [("serve self", b"serve: 16/16 passed"), ("serve 7000", b"told to quit", outside, b"listening on 7000"),
+              ("serve 7001 127.0.0.1", b"^C", inside_only, b"listening on 7001"), ("net", b"net: virtio card")]
     subprocess.run(["./mkimage.py", "build/test-net.img", *specs], check=True, stdout=subprocess.DEVNULL)
-    good &= boot("NET", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-net.img", "-nic", "user,model=virtio-net-pci"], "512", steps)
+    good &= boot("NET", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-net.img", "-nic",
+                         f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{in1}-:7000,hostfwd=tcp:127.0.0.1:{in2}-:7001"], "512", steps)
     if dns is None: print("   skipped: name lookup (needs root, to answer DNS on port 53)")
     # The keep drive: files survive restarts, traps and power cuts (QEMU killed outright), and a damaged,
     # foreign, shrunken or full drive is refused or worked around, never a reason to trap.

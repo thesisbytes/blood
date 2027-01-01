@@ -14,7 +14,12 @@ while :; do
   A=(-accel tcg -cpu max); [ -w /dev/kvm ] && [ "${BLOODOS_ACCEL:-}" != tcg ] && A=(-accel kvm -cpu host)
   M=(-m 256); [ -f "$D/disk.img" ] && M=(-m 2G -initrd "$D/disk.img")
   echo "Booting $K   (Ctrl-A then X powers off)"
-  N=(-nic user,model=virtio-net-pci); [ "${BLOODOS_NET:-}" = none ] && N=(-nic none)
+  # Nothing inside is reachable from outside unless asked: BLOODOS_FORWARD="2222:22 8080:80" lets this
+  # machine, and only this machine (127.0.0.1), reach port 22 inside on its own port 2222, and so on.
+  F=; for f in ${BLOODOS_FORWARD:-}; do
+    case $f in *[!0-9:]*|*:*:*|:*|*:|"") echo "BLOODOS_FORWARD: '$f' is not HOSTPORT:PORT" >&2; exit 2;; *:*) F="$F,hostfwd=tcp:127.0.0.1:${f%%:*}-:${f##*:}";; *) echo "BLOODOS_FORWARD: '$f' is not HOSTPORT:PORT" >&2; exit 2;; esac
+  done
+  N=(-nic "user,model=virtio-net-pci$F"); [ "${BLOODOS_NET:-}" = none ] && N=(-nic none)
   P=${BLOODOS_KEEP:-$D/keep.img}; S=()
   if [ "$P" != none ]; then
     # Made only if nothing is there: set -C refuses to write over a file that appeared meanwhile.

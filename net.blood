@@ -51,6 +51,11 @@ struct NetSock {
     tries: u64
     drop_at: u64
     dgrams: Vec<Dgram>
+    /// `lip`: the local address it is bound to (0: any). `parent`: for a connection that arrived and has not
+    /// been accepted yet, the listener it belongs to. `backlog`: how many of those a listener keeps.
+    lip: u64
+    parent: u64
+    backlog: u64
 }
 
 struct Net {
@@ -78,13 +83,15 @@ struct Net {
     ticked: u64
     sent: u64
     got: u64
+    /// Packets to this machine's own addresses, waiting to be taken in again.
+    looped: Vec<Vec<u8>>
 }
 
 fn empty_net() -> Net {
     Net {
         on: false, io: 0, mac: 0, ip: 0x0A00020F, gw: 0x0A000202, mask: 0xFFFFFF00, dns: 0x0A000203,
         rx_ring: 0, rx_size: 0, rx_seen: 0, rx_bufs: 0, tx_ring: 0, tx_size: 0, tx_seen: 0, tx_bufs: 0, tx_free: [],
-        arp: Map.new(), held: [], socks: [], next_port: 49152, ident: 1, ticked: 0, sent: 0, got: 0,
+        arp: Map.new(), held: [], socks: [], next_port: 49152, ident: 1, ticked: 0, sent: 0, got: 0, looped: [],
     }
 }
 
@@ -92,7 +99,7 @@ fn empty_sock() -> NetSock {
     NetSock {
         used: false, tcp: false, refs: 0, gen: 0, err: 0, state: 0, lport: 0, rip: 0, rport: 0, rx: [], head: 0, peer_fin: false,
         out: [], sent: 0, fin_wanted: false, fin_sent: false, fin_acked: false, una: 0, rcv: 0, wnd: 0, mss: MSS,
-        rto: 300, rto_at: NONE, tries: 0, drop_at: NONE, dgrams: [],
+        rto: 300, rto_at: NONE, tries: 0, drop_at: NONE, dgrams: [], lip: 0, parent: NONE, backlog: 0,
     }
 }
 
@@ -264,12 +271,19 @@ fn ip_out(mut n: Net, dst: u64, proto: u64, body: Vec<u8>) needs { Hw, std.Unsaf
     h.push(64)
     h.push(proto.to_u8())
     push16(mut h, 0)
-    push32(mut h, n.ip)
+    // To 127.x.x.x or to our own address: the packet never leaves. It comes back in on the next poll,
+    // from the address it was sent to, so both ends know each other by the same name.
+    let own = dst >> 24 == 127 || dst == n.ip
+    push32(mut h, if dst >> 24 == 127 { dst } else { n.ip })
     push32(mut h, dst)
     let sum = checksum(h, 0)
     h[10] = (sum >> 8).to_u8()
     h[11] = (sum & 255).to_u8()
     h.push_bytes(body)
+    if own {
+        if n.looped.len() < 256 { n.looped.push(move h) }
+        return
+    }
     let local = dst == BROADCAST || (dst & n.mask) == (n.ip & n.mask)
     hop_out(mut n, if local { dst } else { n.gw }, 0x0800, h)
 }
@@ -319,7 +333,45 @@ fn tcp_push(mut n: Net, i: u64) needs { Hw, std.Unsafe } {
     }
 }
 
-fn tcp_in(mut n: Net, src: u64, t: Vec<u8>) needs { Hw, std.Unsafe } {
+/// Answers a segment nobody is waiting for with a reset, so the sender hears "refused" at once.
+fn tcp_refuse(mut n: Net, src: u64, t: Vec<u8>, len: u64) needs { Hw, std.Unsafe } {
+    let flags = t[13].to_u64()
+    if flags & 4 != 0 { return }
+    let r: Vec<u8> = []
+    push16(mut r, be16(t, 2))
+    push16(mut r, be16(t, 0))
+    push32(mut r, if flags & 16 != 0 { be32(t, 8) } else { 0 })
+    push32(mut r, seq_add(be32(t, 4), len + (if flags & 2 != 0 { 1 } else { 0 }) + (if flags & 1 != 0 { 1 } else { 0 })))
+    r.push(0x50)
+    r.push(if flags & 16 != 0 { 4 } else { 0x14 })
+    push16(mut r, 0)
+    push32(mut r, 0)
+    let from = if src >> 24 == 127 { src } else { n.ip }
+    let sum = checksum(r, (from >> 16) + (from & 0xFFFF) + (src >> 16) + (src & 0xFFFF) + 6 + r.len())
+    r[16] = (sum >> 8).to_u8()
+    r[17] = (sum & 255).to_u8()
+    ip_out(mut n, src, 6, r)
+}
+
+/// How many connections to listener `i` have arrived and not been accepted, half-open ones included.
+fn tcp_pending(n: Net, i: u64) -> u64 {
+    let c = 0u64
+    for s in n.socks { if s.used && s.parent == i { c += 1 } }
+    c
+}
+
+/// The largest segment the other side takes, from the options of its SYN.
+fn tcp_mss(t: Vec<u8>, off: u64) -> u64 {
+    let mss = MSS
+    let o = 20u64
+    while o + 4 <= off {
+        if t[o] == 2 { mss = least(MSS, be16(t, o + 2)) }
+        if t[o] < 2 { o += 1 } else if t[o + 1] < 2 { break } else { o += t[o + 1].to_u64() }
+    }
+    if mss < 64 { 536 } else { mss }
+}
+
+fn tcp_in(mut n: Net, src: u64, dst: u64, t: Vec<u8>) needs { Hw, std.Unsafe } {
     if t.len() < 20 { return }
     let off = (t[12].to_u64() >> 4) * 4
     if off < 20 || off > t.len() { return }
@@ -331,9 +383,53 @@ fn tcp_in(mut n: Net, src: u64, t: Vec<u8>) needs { Hw, std.Unsafe } {
     let len = t.len() - off
     let i = NONE
     for k in 0..n.socks.len() {
-        if n.socks[k].used && n.socks[k].tcp && n.socks[k].state != 0 && n.socks[k].lport == dport && n.socks[k].rip == src && n.socks[k].rport == sport { i = k }
+        if n.socks[k].used && n.socks[k].tcp && n.socks[k].state != 0 && n.socks[k].state != 3 && n.socks[k].lport == dport && n.socks[k].rip == src && n.socks[k].rport == sport { i = k }
     }
-    if i == NONE { return }
+    if i == NONE {
+        // Nobody has this connection. A SYN for a listener starts one; anything else is refused.
+        let to = NONE
+        for k in 0..n.socks.len() {
+            if n.socks[k].used && n.socks[k].tcp && n.socks[k].state == 3 && n.socks[k].lport == dport && (n.socks[k].lip == 0 || n.socks[k].lip == dst) { to = k }
+        }
+        if to == NONE || flags & 0x17 != 2 { return tcp_refuse(mut n, src, t, len) }
+        // A full queue drops the SYN without a word: the sender tries again, and a flood gets nothing to aim at.
+        if tcp_pending(n, to) >= n.socks[to].backlog { return }
+        let c = sock_new(mut n, true)
+        if c == NONE { return }
+        n.socks[c].refs = 0
+        n.socks[c].parent = to
+        n.socks[c].lport = dport
+        n.socks[c].lip = dst
+        n.socks[c].rip = src
+        n.socks[c].rport = sport
+        n.socks[c].rcv = seq_add(seq, 1)
+        n.socks[c].una = Hw.random() & 0xFFFFFFFF
+        n.socks[c].wnd = be16(t, 14)
+        n.socks[c].mss = tcp_mss(t, off)
+        n.socks[c].state = 4
+        n.socks[c].rto = 1000
+        n.socks[c].rto_at = Hw.info(12) + 1000
+        tcp_out(mut n, c, 0x12, n.socks[c].una, 0, 0)
+        return
+    }
+    if n.socks[i].state == 4 {
+        // Half open: waiting for the other side to confirm our SYN.
+        if flags & 4 != 0 {
+            n.socks[i] = empty_sock()
+            return
+        }
+        if flags & 2 != 0 { return tcp_out(mut n, i, 0x12, n.socks[i].una, 0, 0) }
+        if flags & 16 == 0 || ack != seq_add(n.socks[i].una, 1) { return }
+        n.socks[i].una = ack
+        n.socks[i].wnd = be16(t, 14)
+        n.socks[i].state = 2
+        n.socks[i].tries = 0
+        n.socks[i].rto = 300
+        n.socks[i].rto_at = NONE
+        let to = n.socks[i].parent
+        if to != NONE && to < n.socks.len() { n.socks[to].gen += 1 }
+        // The same segment may carry the first bytes: go on as for any open connection.
+    }
     if flags & 4 != 0 {
         n.socks[i].err = if n.socks[i].state == 1 { ECONNREFUSED } else { ECONNRESET }
         n.socks[i].state = 7
@@ -346,13 +442,7 @@ fn tcp_in(mut n: Net, src: u64, t: Vec<u8>) needs { Hw, std.Unsafe } {
         n.socks[i].rcv = seq_add(seq, 1)
         n.socks[i].una = ack
         n.socks[i].wnd = be16(t, 14)
-        // The other side's largest segment, if it says. Options: kind 2, length 4.
-        let o = 20u64
-        while o + 4 <= off {
-            if t[o] == 2 { n.socks[i].mss = least(MSS, be16(t, o + 2)) }
-            if t[o] < 2 { o += 1 } else if t[o + 1] < 2 { break } else { o += t[o + 1].to_u64() }
-        }
-        if n.socks[i].mss < 64 { n.socks[i].mss = 536 }
+        n.socks[i].mss = tcp_mss(t, off)
         n.socks[i].state = 2
         n.socks[i].tries = 0
         n.socks[i].rto = 300
@@ -409,6 +499,17 @@ fn tcp_timers(mut n: Net) needs { Hw, std.Unsafe } {
         if !n.socks[i].used || !n.socks[i].tcp { continue }
         if n.socks[i].rto_at != NONE && now >= n.socks[i].rto_at {
             n.socks[i].tries += 1
+            if n.socks[i].state == 4 {
+                // A half-open connection gets its SYN-ACK a few more times, then it is forgotten.
+                if n.socks[i].tries > 3 {
+                    n.socks[i] = empty_sock()
+                    continue
+                }
+                n.socks[i].rto = least(n.socks[i].rto * 2, 4000)
+                n.socks[i].rto_at = now + n.socks[i].rto
+                tcp_out(mut n, i, 0x12, n.socks[i].una, 0, 0)
+                continue
+            }
             if n.socks[i].tries > 7 {
                 n.socks[i].err = ETIMEDOUT
                 n.socks[i].state = 7
@@ -426,6 +527,11 @@ fn tcp_timers(mut n: Net) needs { Hw, std.Unsafe } {
                     tcp_push(mut n, i)
                 }
             }
+        }
+        if n.socks[i].parent != NONE {
+            // Waiting to be accepted. One that failed meanwhile is dropped; the rest wait for accept.
+            if n.socks[i].state == 7 { n.socks[i] = empty_sock() }
+            continue
         }
         if n.socks[i].refs == 0 {
             let finished = n.socks[i].state != 2 || (n.socks[i].fin_acked && n.socks[i].peer_fin)
@@ -460,11 +566,21 @@ fn net_in(mut n: Net, f: Vec<u8>) needs { Hw, std.Unsafe } {
     let head = (f[14].to_u64() & 15) * 4
     let total = be16(f, 16)
     let dst = be32(f, 30)
+    // From the wire only what is addressed to this machine by its real address: 127.x.x.x never comes in.
     if head < 20 || total < head || 14 + total > f.len() || (dst != n.ip && dst != BROADCAST) { return }
     if be16(f, 20) & 0x3FFF != 0 { return }
-    let src = be32(f, 26)
-    let body = f.slice(14 + head, 14 + total)
-    match f[23] {
+    ip_in(mut n, f.slice(14, 14 + total))
+}
+
+/// One IP packet for this machine, from the wire or looped back.
+fn ip_in(mut n: Net, f: Vec<u8>) needs { Hw, std.Unsafe } {
+    if f.len() < 20 { return }
+    let head = (f[0].to_u64() & 15) * 4
+    if head < 20 || head > f.len() { return }
+    let src = be32(f, 12)
+    let dst = be32(f, 16)
+    let body = f.slice(head, f.len())
+    match f[9] {
         1 => {
             // Answer pings.
             if body.len() < 8 || body[0] != 8 { return }
@@ -476,7 +592,7 @@ fn net_in(mut n: Net, f: Vec<u8>) needs { Hw, std.Unsafe } {
             body[3] = (sum & 255).to_u8()
             ip_out(mut n, src, 1, body)
         },
-        6 => tcp_in(mut n, src, body),
+        6 => tcp_in(mut n, src, dst, body),
         17 => {
             if body.len() < 8 { return }
             let port = be16(body, 2)
@@ -495,6 +611,11 @@ fn net_in(mut n: Net, f: Vec<u8>) needs { Hw, std.Unsafe } {
 /// Takes in whatever the card has received and runs the timers. Called from the scheduler, often.
 fn net_poll(mut n: Net) needs { Hw, std.Unsafe } {
     if !n.on { return }
+    // Packets we sent to ourselves. What they cause to be sent waits for the next round.
+    if !n.looped.is_empty() {
+        let mine = std.mem.replace(mut n.looped, [])
+        for f in mine { ip_in(mut n, f) }
+    }
     let used = used_ring(n.rx_ring, n.rx_size)
     let avail = n.rx_ring + n.rx_size * 16
     let any = false
@@ -565,12 +686,19 @@ fn sock_connect(mut n: Net, i: u64, ip: u64, port: u64, wait: bool) -> u64 needs
     if n.socks[i].state == 7 {
         let e = n.socks[i].err
         n.socks[i].err = 0
+        // A connect that failed leaves the socket as it was before: not connected, free to try again.
+        if n.socks[i].rx.len() == n.socks[i].head && n.socks[i].out.is_empty() {
+            n.socks[i].state = 0
+            n.socks[i].rip = 0
+            n.socks[i].rport = 0
+        }
         return fault_code(if e == 0 { ECONNREFUSED } else { e })
     }
     if n.socks[i].state == 2 { return if wait { 0 } else { fault_code(EISCONN) } }
     if n.socks[i].state == 1 { return if wait { BLOCK } else { fault_code(EALREADY) } }
-    // No listeners here, and nothing answers on this machine's own addresses.
-    if ip >> 24 == 127 || ip == n.ip || ip == 0 || port == 0 { return fault_code(ECONNREFUSED) }
+    if port == 0 || n.socks[i].state == 3 { return fault_code(ECONNREFUSED) }
+    // 0.0.0.0 means this machine, as on Linux.
+    let ip = if ip == 0 { 0x7F000001 } else { ip }
     sock_port(mut n, i)
     n.socks[i].rip = ip
     n.socks[i].rport = port
@@ -659,6 +787,11 @@ fn sock_waiting(n: Net, i: u64) -> u64 {
 fn sock_events(n: Net, i: u64) -> u64 {
     if !n.socks[i].tcp { return if n.socks[i].dgrams.is_empty() { 4 } else { 5 } }
     if n.socks[i].state == 7 { return 0x1D }
+    if n.socks[i].state == 3 {
+        // A listener is readable when a finished connection waits to be accepted.
+        for s in n.socks { if s.used && s.parent == i && s.state == 2 { return 1 } }
+        return 0
+    }
     if n.socks[i].state != 2 { return 0 }
     let bits = 0u64
     if n.socks[i].rx.len() > n.socks[i].head || n.socks[i].peer_fin { bits = bits | 1 }
@@ -678,6 +811,14 @@ fn sock_shut(mut n: Net, i: u64) needs { Hw, std.Unsafe } {
 fn sock_close(mut n: Net, i: u64) needs { Hw, std.Unsafe } {
     n.socks[i].refs -= 1
     if n.socks[i].refs > 0 { return }
+    if n.socks[i].state == 3 {
+        // A listener goes: whoever connected and was never accepted is reset.
+        for k in 0..n.socks.len() {
+            if !n.socks[k].used || n.socks[k].parent != i { continue }
+            if n.socks[k].state == 2 || n.socks[k].state == 4 { tcp_out(mut n, k, 0x14, seq_add(n.socks[k].una, n.socks[k].sent), 0, 0) }
+            n.socks[k] = empty_sock()
+        }
+    }
     if !n.socks[i].tcp || n.socks[i].state != 2 {
         n.socks[i] = empty_sock()
         return
@@ -697,3 +838,37 @@ fn net_reset(mut n: Net) needs { Hw, std.Unsafe } {
 }
 
 fn ip_text(ip: u64) -> str { "${ip >> 24}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}" }
+
+/// listen(): the socket starts taking connections on its port.
+fn sock_listen(mut n: Net, i: u64, backlog: u64) -> u64 {
+    if !n.socks[i].tcp { return fault_code(EOPNOTSUPP) }
+    if n.socks[i].state == 3 {
+        n.socks[i].backlog = if backlog < 1 { 1 } else { least(backlog, 16) }
+        return 0
+    }
+    if n.socks[i].state != 0 { return fault_code(EINVAL) }
+    sock_port(mut n, i)
+    n.socks[i].state = 3
+    n.socks[i].backlog = if backlog < 1 { 1 } else { least(backlog, 16) }
+    0
+}
+
+/// The oldest finished connection waiting on listener `i`, handed over; NONE if there is none.
+fn sock_accept(mut n: Net, i: u64) -> u64 {
+    for k in 0..n.socks.len() {
+        if n.socks[k].used && n.socks[k].parent == i && n.socks[k].state == 2 {
+            n.socks[k].parent = NONE
+            n.socks[k].refs = 1
+            return k
+        }
+    }
+    NONE
+}
+
+/// Whether a program may bind this port: not while a listener or an unconnected bound socket has it.
+fn port_bound(n: Net, port: u64, tcp: bool) -> bool {
+    for s in n.socks {
+        if s.used && s.tcp == tcp && s.lport == port && s.parent == NONE && (!tcp || s.state == 0 || s.state == 3) { return true }
+    }
+    false
+}
