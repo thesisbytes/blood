@@ -123,6 +123,9 @@ struct Proc {
     /// The service whose process the processor is working for (0: none), and since when, in microseconds.
     ran_svc: u64
     ran_from: u64
+    /// That process: its place in `tasks` (NONE: none is being worked for) and its number.
+    ran_task: u64
+    ran_pid: u64
     escaped: bool
     rows: u64
     cols: u64
@@ -1374,7 +1377,7 @@ fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, from: u64) ->
             let me = p.task
             let cur = p.cur
             let ctx = p.ctx
-            let said = if line.is_empty() { services_text(p) } else { service_do(mut p, mut con, line[0..cut].clone(), line[cut..line.len()].trim()) }
+            let said = if line.is_empty() { services_text(p) } else { service_do(mut p, mut con, if me < p.tasks.len() { p.tasks[me].svc } else { 0 }, line[0..cut].clone(), line[cut..line.len()].trim()) }
             if p.task != me { switch_task(mut p, me) }
             p.cur = cur
             p.ctx = ctx
@@ -2688,8 +2691,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             8
         },
         217 => list_dir(mut p, a, b, c),
-        // Clocks 2 and 3: the time the processor ran this process's own code (not the kernel's for it).
-        228 => if (a == 2 || a == 3) && p.task < p.tasks.len() { put_time(mut p, b, p.tasks[p.task].cpu * 1000, 1) } else { put_time(mut p, b, now_ns(p, a == 0 || a == 5), 1) },
+        // Clocks 2 and 3: the time the processor worked for this process, the kernel's work for it and this call with it.
+        228 => if (a == 2 || a == 3) && p.task < p.tasks.len() { put_time(mut p, b, (p.tasks[p.task].cpu + (if p.ran_task == p.task { Hw.info(26) - p.ran_from } else { 0 })) * 1000, 1) } else { put_time(mut p, b, now_ns(p, a == 0 || a == 5), 1) },
         229 => if b == 0 { 0 } else { put_time(mut p, b, 1000000, 1) },
         257 => {
             let path = at_path(mut p, a, b)
@@ -2979,7 +2982,7 @@ fn new_proc(move disk: Disk, move net: Net, move keep: Keep) -> Proc needs { Hw,
     let p = Proc {
         ctx: 0, threads: [], cur: 0, next_tid: 100, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: move disk, net: move net, keep: move keep, ptys: [], objs: [], tasks: [], spaces: [], task: 0, space: NONE, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
         brk_base: 0, brk: 0, top: 0x500000000000, alive: false, code: 0, trace: false, errors: false, only: [], raw: false, escape: 0, typed: [],
-        calls: 0, faults: 0, boot_time: 0, main: NONE, words: boot_words(), asking: false, rr_start: 0, rr_stuck: 0, rr_polled: 0, ran_svc: 0, ran_from: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, ahead: [], locks: [], lock_waits: [], services: [], services_off: false, services_looked: 0, vmin: 1, vtime: 0,
+        calls: 0, faults: 0, boot_time: 0, main: NONE, words: boot_words(), asking: false, rr_start: 0, rr_stuck: 0, rr_polled: 0, ran_svc: 0, ran_from: 0, ran_task: NONE, ran_pid: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, ahead: [], locks: [], lock_waits: [], services: [], services_off: false, services_looked: 0, vmin: 1, vtime: 0,
     }
     p.boot_time = p.disk.boot
     p
@@ -3232,11 +3235,11 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
         p.cur = i
         p.ctx = p.threads[i].ctx
         p.ran_svc = if p.task < p.tasks.len() { p.tasks[p.task].svc } else { 0 }
+        p.ran_task = p.task
+        p.ran_pid = if p.task < p.tasks.len() { p.tasks[p.task].pid } else { 0 }
         p.ran_from = Hw.info(26)
         let again = p.threads[i].state == 4
-        let entered = Hw.info(26)
         let why = if again { 256 } else if sane(p.ctx) { Hw.enter(p.ctx) } else { 13 }
-        if !again && p.task < p.tasks.len() { p.tasks[p.task].cpu += Hw.info(26) - entered }
         if why == 32 {
             if fg { poll_input(mut p, mut con, mut keys) }
             p.rr_start = i + 1

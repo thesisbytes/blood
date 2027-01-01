@@ -12,6 +12,10 @@
 //                     asked to end does a second of computing first and says how that went
 //   svc share NAME S LOW HIGH   whether service NAME had between LOW and HIGH percent of the processor over S seconds,
 //                     going by what `services` says
+//   svc again NAME    deaf to being told to end: computes, and asks for its own restart (it is service NAME) over and over
+//   svc leave         leaves two deaf children computing and ends after eleven seconds, over and over
+//   svc total NAME S LOW HIGH   as share, but over all runs of the service in those S seconds
+//   svc clock         whether a process's own clock counts the system calls made for it
 //   svc work MOST     three seconds of computing, and whether they took under MOST seconds
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +67,25 @@ int main(int argc, char **argv) {
         if (a < 0 || b < 0 || t1 <= t0) { printf("svc: services says nothing of %s's processor time\n", argv[2]); return 1; }
         double had = (b - a) * 100 / (t1 - t0); int fine = had >= atof(argv[4]) && had <= atof(argv[5]);
         printf("svc: %s had %s %s%% and %s%% of the processor (%.1f%% over %.1f s)\n", argv[2], fine ? "between" : "NOT between", argv[4], argv[5], had, t1 - t0); return !fine;
+    }
+    if (!strcmp(mode, "again") && argc > 2) {
+        signal(SIGTERM, SIG_IGN); double t0 = clock_of(CLOCK_MONOTONIC); while (clock_of(CLOCK_MONOTONIC) < t0 + .3) compute(20000);
+        char line[80]; snprintf(line, sizeof line, "%s restart\n", argv[2]); int f = open("/proc/services", O_RDWR); if (f < 0 || write(f, line, strlen(line)) < 0) printf("svc: cannot ask\n"); for (;;) compute(1000000);
+    }
+    if (!strcmp(mode, "leave")) {
+        for (int i = 0; i < 2; i++) if (fork() == 0) { signal(SIGTERM, SIG_IGN); for (;;) compute(1000000); }
+        sleep(11); return 0;
+    }
+    if (!strcmp(mode, "total") && argc > 5) {
+        double had = 0, last = used_by(argv[2]), t0 = clock_of(CLOCK_MONOTONIC), t = t0; if (last < 0) last = 0;
+        while ((t = clock_of(CLOCK_MONOTONIC)) < t0 + atoi(argv[3])) { usleep(100000); double b = used_by(argv[2]); if (b < 0) continue; had += b >= last ? b - last : b; last = b; }
+        had = had * 100 / (t - t0); int fine = had >= atof(argv[4]) && had <= atof(argv[5]);
+        printf("svc: %s had %s %s%% and %s%% of the processor in all its runs (%.1f%% over %.1f s)\n", argv[2], fine ? "between" : "NOT between", argv[4], argv[5], had, t - t0); return !fine;
+    }
+    if (!strcmp(mode, "clock")) {
+        static char mb[8 << 20]; double own = clock_of(CLOCK_PROCESS_CPUTIME_ID), t0 = clock_of(CLOCK_MONOTONIC);
+        while (clock_of(CLOCK_MONOTONIC) < t0 + 1) { int f = open("/tmp/clock", O_CREAT | O_WRONLY | O_TRUNC, 0644); write(f, mb, sizeof mb); close(f); } unlink("/tmp/clock");
+        own = clock_of(CLOCK_PROCESS_CPUTIME_ID) - own; printf("svc: a second of writing counts %s (%.2f)\n", own > .2 && own < 1.2 ? "as processor time" : "WRONG", own); return 0;
     }
     if (!strcmp(mode, "work") && argc > 2) {    // svc work MOST
         // Sized by the program's own processor time, so that it is the same piece of work on a fast machine and a slow one.

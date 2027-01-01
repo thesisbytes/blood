@@ -59,10 +59,12 @@ struct Service {
     cpu_mark: u64
     cpu_mark_at: u64
     cpu_rate: u64
+    /// Somebody outside the service told it to end: the limit does not hold while it does.
+    cpu_free: bool
 }
 
 fn svc_refused(name: str, why: str) -> Service {
-    Service { name: name.clone(), run: [], user: "root", uid: 0, gid: 0, dir: "/", again: true, port: 0, pid: 0, state: 3, since: 0, next: 0, quick: 0, failing: false, kick: false, ask: false, end_at: 0, hand: false, log: NONE, status: 0, why: why.clone(), memory: 0, mem_pages: 0, mem_at: 0, mem_said: false, every: 0, at: 0, due: 0, cpu: 0, cpu_used: 0, cpu_win: 0, cpu_at: 0, cpu_mark: 0, cpu_mark_at: 0, cpu_rate: 0 }
+    Service { name: name.clone(), run: [], user: "root", uid: 0, gid: 0, dir: "/", again: true, port: 0, pid: 0, state: 3, since: 0, next: 0, quick: 0, failing: false, kick: false, ask: false, end_at: 0, hand: false, log: NONE, status: 0, why: why.clone(), memory: 0, mem_pages: 0, mem_at: 0, mem_said: false, every: 0, at: 0, due: 0, cpu: 0, cpu_used: 0, cpu_win: 0, cpu_at: 0, cpu_mark: 0, cpu_mark_at: 0, cpu_rate: 0, cpu_free: false }
 }
 
 fn svc_name_ok(name: str) -> bool {
@@ -372,7 +374,9 @@ fn service_start(mut p: Proc, mut con: Con, i: u64) needs { Hw, std.Unsafe } {
     p.services[i].state = 1
     p.services[i].since = now
     p.services[i].cpu_used = 0
-    p.services[i].cpu_win = 0
+    // What the last run took beyond its share is still owed, or ending and starting again would be a way around the limit.
+    if p.services[i].cpu_free { p.services[i].cpu_win = 0 }
+    p.services[i].cpu_free = false
     p.services[i].cpu_mark = 0
     p.services[i].cpu_rate = 0
     p.services[i].kick = false
@@ -475,7 +479,7 @@ fn services_text(p: Proc) -> str needs { Hw } {
             5 => if live > 0 { "running: its start is done, $live of its programs are there" } else if s.every != 0 || s.at != 0 { "its last run ended with status ${(s.status >> 8) & 255}" } else { "ended with status ${(s.status >> 8) & 255}, not to be started again" },
             _ => "not started",
         }
-        if live > 0 && (s.state == 1 || s.state == 5) {
+        if live > 0 {
             // Processor time of this run, its share over the last second, and its limit if it has one.
             let rate = if s.cpu_rate > 1000 { 1000 } else { s.cpu_rate }
             let limit = if s.cpu == 0 { "" } else { " of its ${s.cpu}%" }
@@ -504,23 +508,29 @@ fn svc_charge(mut p: Proc, s: u64, us: u64) {
     if p.services[s - 1].cpu != 0 { p.services[s - 1].cpu_win += us }
 }
 
-/// Books the time since a thread was picked to its service. Called before anything else is done with the processor.
+/// Books the time since a thread was picked to its process and its service: its own code and the kernel's work for it.
+/// Called before anything else is done with the processor.
 fn svc_settle(mut p: Proc) needs { Hw } {
-    if p.ran_svc == 0 { return }
+    if p.ran_task == NONE { return }
     let t = Hw.info(26)
-    if t > p.ran_from { svc_charge(mut p, p.ran_svc, t - p.ran_from) }
+    if t > p.ran_from {
+        if p.ran_task < p.tasks.len() && p.tasks[p.ran_task].pid == p.ran_pid { p.tasks[p.ran_task].cpu += t - p.ran_from }
+        svc_charge(mut p, p.ran_svc, t - p.ran_from)
+    }
+    p.ran_task = NONE
     p.ran_svc = 0
 }
 
 /// Whether the process `task` must wait because its service has had its share. `now` in microseconds.
-/// Not while the service is being stopped: it has five seconds to end by itself, and those are not made fewer.
+/// Not while the service is being stopped from outside: it has five seconds to end by itself, and those are not made
+/// fewer. What a service leaves behind when it ends by itself stays under the limit.
 fn svc_held(mut p: Proc, task: u64, now: u64) -> bool {
     if task >= p.tasks.len() { return false }
     let s = p.tasks[task].svc
     if s == 0 || s > p.services.len() { return false }
     let i = s - 1
     let share = p.services[i].cpu
-    if share == 0 || share >= 100 || p.services[i].ask || p.services[i].end_at != 0 { return false }
+    if share == 0 || share >= 100 || (p.services[i].cpu_free && (p.services[i].ask || p.services[i].end_at != 0)) { return false }
     let may = share * (CPU_WIN / 100)
     let began = p.services[i].cpu_at
     if now < began || now - began > CPU_WIN * 1000 {
@@ -535,8 +545,8 @@ fn svc_held(mut p: Proc, task: u64, now: u64) -> bool {
     p.services[i].cpu_win >= may
 }
 
-/// `service NAME stop|start|restart`. Returns what to say.
-fn service_do(mut p: Proc, mut con: Con, name: str, what: str) -> str needs { Hw, std.Unsafe } {
+/// `service NAME stop|start|restart`. Returns what to say. `by`: the number of the service that asks, 0 if none does.
+fn service_do(mut p: Proc, mut con: Con, by: u64, name: str, what: str) -> str needs { Hw, std.Unsafe } {
     if what != "stop" && what != "start" && what != "restart" { return "usage: service NAME stop, start or restart\n" }
     let i = NONE
     for j in 0..p.services.len() { if p.services[j].name == name { i = j } }
@@ -548,6 +558,8 @@ fn service_do(mut p: Proc, mut con: Con, name: str, what: str) -> str needs { Hw
         p.services.push(move s)
     }
     if i == NONE { return "no such service: $name (services lists them)\n" }
+    // A service that asks for its own end goes on under its limit: asking again and again must not be a way around it.
+    p.services[i].cpu_free = by != i + 1
     let live = svc_live(p, i)
     let running = p.services[i].state == 1 || (p.services[i].state == 5 && live > 0)
     if what == "stop" {

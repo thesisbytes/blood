@@ -217,6 +217,8 @@ if len(specs) == len(PROGS):
             "over": "run /bin/svc stay\ncpu 101%\n", "bare": "run /bin/svc stay\ncpu 20\n", "all": "run /bin/svc stay\ncpu 100%\n"}
     for name, text in cpus.items(): open("build/t/services/cpu-" + name, "w").write(text)
     subprocess.run(["./mkimage.py", "build/test-cpu.img", "/bin/svc=build/t/svc", "/bin/hello=build/t/hello", *["/etc/services/%s=build/t/services/cpu-%s" % (n, n) for n in cpus]], check=True, stdout=subprocess.DEVNULL)
+    for name, text in {"self": "run /bin/svc again self\ncpu 20%\n", "left": "run /bin/svc leave\ncpu 20%\n"}.items(): open("build/t/services/dodge-" + name, "w").write(text)
+    subprocess.run(["./mkimage.py", "build/test-dodge.img", "/bin/svc=build/t/svc", *["/etc/services/%s=build/t/services/dodge-%s" % (n, n) for n in ("self", "left")]], check=True, stdout=subprocess.DEVNULL)
     share = b"REFUSED: cpu is a share of the processor from 1% to 100%, like 20%"
     good &= boot("SERVICES-CPU", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-cpu.img"], "512",
                  [("services", b"lots: " + share), ("services", b"none: " + share), ("services", b"over: " + share), ("services", b"bare: " + share), ("services", b"all: running"),
@@ -230,6 +232,10 @@ if len(specs) == len(PROGS):
                   ("svc work 4", b"svc: three seconds of computing took under 4 s"),
                   ("service hog start", b"hog: started"), ("svc share hog 5 14 22", b"svc: hog had between 14% and 22% of the processor"), ("trap", b"clotted, and restarted"),
                   ("svc share hog 5 14 22", b"svc: hog had between 14% and 22% of the processor")])
+    # Two ways around the limit that there were: asking for one's own restart, and leaving children behind, each worth five free seconds.
+    good &= boot("SERVICES-DODGE", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-dodge.img"], "512",
+                 [("svc clock", b"svc: a second of writing counts as processor time"), ("svc total self 20 10 24", b"svc: self had between 10% and 24% of the processor in all its runs"),
+                  ("svc total left 20 10 24", b"svc: left had between 10% and 24% of the processor in all its runs")])
     # The keep drive: files survive restarts, traps and power cuts (QEMU killed outright), and a damaged,
     # foreign, shrunken or full drive is refused or worked around, never a reason to trap.
     import random

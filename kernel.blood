@@ -548,7 +548,7 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         "services" => print(mut con, services_text(sh.p)),
         "service" => {
             let cut = rest.find(" ") ?? rest.len()
-            print(mut con, service_do(mut sh.p, mut con, rest[0..cut].clone(), rest[cut..rest.len()].trim()))
+            print(mut con, service_do(mut sh.p, mut con, 0, rest[0..cut].clone(), rest[cut..rest.len()].trim()))
         },
         "missing" => {
             if sh.p.warned.is_empty() { print(mut con, "no program has asked for a system call that is not there\n") }
