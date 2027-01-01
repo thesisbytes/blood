@@ -54,7 +54,7 @@ Hard links for plain files, where both names are under `/tmp` or `/dev/shm`. Any
 - **At most 1,000 further names for one file** (EMLINK), so that looking through a file's names stays cheap.
 - Differs from Linux: a second name for a symbolic link is refused (Linux links the link itself).
 
-Tested with `programs/links.c`: 15 fixed checks and a random test (three names in two folders, every answer and every
+Tested with `programs/links.c`: 17 fixed checks and a random test (three names in two folders, every answer and every
 `st_nlink`, size and listing folded into one number) that gives Linux's number for the same seed, and `links edges`
 for the rules above that Linux does not have. Python's `multiprocessing.Queue` and `Pool` work.
 

@@ -128,6 +128,13 @@ int main(int argc, char **argv) {
         int f = open("/tmp/bigfile", O_CREAT | O_WRONLY | O_TRUNC, 0644); while (got < room + 8 && write(f, mb, sizeof mb) == sizeof mb) got++;
         close(f); unlink("/tmp/bigfile"); printf("hostile: one file took %s of the room (%ld of %ld MB)\n", got * 10 >= room * 9 ? "nearly all" : "ONLY A PART", got, room); return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "spare")) {   // a file of more than half the room: what it does not use is there for others
+        struct statfs s; statfs("/tmp", &s); long room = (long)s.f_bavail * s.f_bsize >> 20, want = room * 6 / 10, got = 0, other = 0; static char mb[1 << 20];
+        int f = open("/tmp/spare1", O_CREAT | O_WRONLY | O_TRUNC, 0644); while (got < want && write(f, mb, sizeof mb) == sizeof mb) got++;
+        int g = open("/tmp/spare2", O_CREAT | O_WRONLY | O_TRUNC, 0644); while (other < room && write(g, mb, sizeof mb) == sizeof mb) other++;
+        close(f); close(g); unlink("/tmp/spare1"); unlink("/tmp/spare2");
+        printf("hostile: a big file leaves %s to others (%ld and %ld of %ld MB)\n", got == want && got + other >= room - 24 ? "the rest" : "TOO LITTLE", got, other, room); return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "names")) {
         // Names of a thousand letters until there is no room: the kernel keeps names in its own memory and must say
         // ENOSPC while it still has some. Then renaming the folder above must not make them all longer.

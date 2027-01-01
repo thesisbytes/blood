@@ -507,8 +507,7 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             let n = sh.p.disk.index.lookup(home_path(rest)) ?? NONE
             if n == NONE || sh.p.disk.nodes[n].mode & 0xF000 != 0x8000 {
                 print(mut con, "no such file: $rest\n")
-            } else {
-                disk_drop(mut sh.p.disk, n)
+            } else if disk_unname(mut sh.p.disk, home_path(rest), n) {
                 disk_reap(mut sh.p.disk, n)
             }
         },

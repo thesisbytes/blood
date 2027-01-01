@@ -204,10 +204,12 @@ fn disk_reserve(mut d: Disk, n: u64, need: u64) -> u64 needs { Hw, std.Unsafe } 
     if page_up(need) > room { return fault_code(ENOSPC) }
     let want = least(page_up(if need > cap * 2 { need } else { cap * 2 }), room)
     // Longer where it lies, if what comes after it in memory is free: then nothing moves, and a big file does not
-    // need room for two of itself. First as much as it would like, then just what it needs.
+    // need room for two of itself. Growing here costs no copy, so it takes only a little more than it needs, not
+    // double: what one file holds to spare, nobody else can use.
     if d.nodes[n].ram && cap > 0 {
         let least_more = page_up(need)
-        for target in [want, least_more] {
+        let spare = least(need / 8 + 65536, 16777216)
+        for target in [least(page_up(need + spare), room), least_more] {
             if target > cap && target <= room && Hw.file_extend(d.nodes[n].data, cap / PAGE, target / PAGE) != 0 {
                 d.used = d.used - cap + target
                 d.nodes[n].cap = target

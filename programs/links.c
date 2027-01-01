@@ -19,8 +19,13 @@ static long nlink(const char *name) { struct stat s; return stat(at(name), &s) ?
 static int listed(const char *dir, const char *want) { DIR *d = opendir(at(dir)); int n = 0; for (struct dirent *e; d && (e = readdir(d));) if (!strcmp(e->d_name, want)) n++; if (d) closedir(d); return n; }
 static void put(const char *name, const char *text) { int f = open(at(name), O_CREAT | O_WRONLY | O_TRUNC, 0644); write(f, text, strlen(text)); close(f); }
 static int holds(const char *name, const char *text) { char b[64] = ""; int f = open(at(name), O_RDONLY); if (f < 0) return 0; read(f, b, 63); close(f); return !strcmp(b, text); }
+static long number(const char *dir, const char *name) { DIR *d = opendir(at(dir)); struct dirent *e; long r = -1; while (d && (e = readdir(d))) if (!strcmp(e->d_name, name)) r = e->d_ino; if (d) closedir(d); return r; }
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "pair")) { int f = open("/tmp/pair1", O_CREAT | O_WRONLY, 0644); write(f, "p", 1); close(f); printf("links: pair %d\n", link("/tmp/pair1", "/tmp/pair2")); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "single")) {   // after the kernel prompt's own rm took /tmp/pair1
+        struct stat st; int gone = stat("/tmp/pair1", &st), r = stat("/tmp/pair2", &st); printf("links: single %s\n", gone && !r && st.st_nlink == 1 && st.st_size == 1 && !unlink("/tmp/pair2") ? "right" : "WRONG"); return 0;
+    }
     snprintf(top, sizeof top, "/tmp/links.%d", (int)getpid()); mkdir(top, 0777); mkdir(at("d"), 0777); mkdir(at("e"), 0777);
     if (argc > 3 && !strcmp(argv[1], "rand")) {
         unsigned long s = 88172645463325252ul ^ (strtoul(argv[2], 0, 10) * 2654435761ul), h = 1469598103934665603ul; long n = atol(argv[3]);
@@ -60,6 +65,8 @@ int main(int argc, char **argv) {
     check("a second name", link(at("d/one"), at("e/two")) == 0 && nlink("d/one") == 2 && nlink("e/two") == 2 && holds("e/two", "first"));
     struct stat a, b; stat(at("d/one"), &a); stat(at("e/two"), &b);
     check("both names are the same file", a.st_ino == b.st_ino && listed("d", "one") == 1 && listed("e", "two") == 1);
+    check("a folder tells the file's number for both names", number("d", "one") == (long)a.st_ino && number("e", "two") == (long)a.st_ino);
+    check("a name with a slash at its end", link(at("d/one"), at("e/new/")) == -1 && errno == ENOENT);
     put("e/two", "second"); check("written through one name, read through the other", holds("d/one", "second"));
     check("the name is taken", link(at("d/one"), at("e/two")) == -1 && errno == EEXIST);
     check("no name for what is not there", link(at("d/none"), at("e/x")) == -1 && errno == ENOENT);
