@@ -226,6 +226,9 @@ fn log_of(p: Proc, n: u64) -> u64 {
 /// its end becomes NAME.log.1 and it starts over. Of one write longer than a whole log, the end is kept.
 fn log_write(mut p: Proc, i: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
     let n = p.services[i].log
+    // The log is the kernel's to keep, whoever the service runs as: it may use the room kept for root.
+    let was = p.disk.boss
+    p.disk.boss = true
     let size = p.disk.nodes[n].size
     if size + least(len, LOG_MOST) > LOG_MOST {
         let old = "/var/log/${p.services[i].name}.log.1"
@@ -239,6 +242,7 @@ fn log_write(mut p: Proc, i: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsa
     }
     let most = least(len, LOG_MOST)
     let r = disk_write(mut p.disk, n, p.disk.nodes[n].size, at + (len - most), most)
+    p.disk.boss = was
     if r >> 63 == 1 { r } else { len }
 }
 

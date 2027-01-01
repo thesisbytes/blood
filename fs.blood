@@ -22,7 +22,9 @@ fn room_for_name() -> bool needs { Hw } { Hw.info(25) < Hw.info(24) / 4 * 3 }
 /// the rest, root can still clean up, and the kernel can still save. `boss` says who is asking: true for root and
 /// for the kernel's own work, false while a system call of anybody else runs.
 fn room_for(d: Disk) -> u64 { if d.boss { d.limit } else { d.limit - d.limit / 20 } }
-fn names_for(d: Disk) -> bool needs { Hw } { d.boss || (Hw.info(25) < Hw.info(24) / 80 * 57 && d.made < max_files() - max_files() / 20) }
+/// How full of names the heap may get for whoever asks.
+fn heap_for(d: Disk) -> u64 needs { Hw } { if d.boss { Hw.info(24) / 4 * 3 } else { Hw.info(24) / 80 * 57 } }
+fn names_for(d: Disk) -> bool needs { Hw } { d.boss || (Hw.info(25) < heap_for(d) && d.made < max_files() - max_files() / 20) }
 
 const MAX_PATH: u64 = 1024
 /// Sizes and offsets past this are refused as too big (EFBIG). Below it, not fitting means the disk is full (ENOSPC).
@@ -316,14 +318,16 @@ fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 needs { 
     let .Some(up) = d.index.lookup(parent_of(new)) else { return fault_code(ENOENT) }
     if !is_dir(d, up) { return fault_code(ENOTDIR) }
     let folder = is_dir(d, n)
+    let grows = if new.len() > old.len() { new.len() - old.len() } else { 0 }
+    // A longer name takes room too, also one file's: each is held twice.
+    if grows > 0 && Hw.info(25) + grows * 3 > heap_for(d) { return fault_code(ENOSPC) }
     if folder {
         // Everything inside moves too. Refuse if any path would get too long, before changing anything:
         // otherwise nesting a folder over and over grows paths without limit and eats the kernel's memory.
-        let grows = if new.len() > old.len() { new.len() - old.len() } else { 0 }
         let all = inside(d, n)
         for i in all { if d.nodes[i].path.len() + grows > MAX_PATH { return fault_code(ENAMETOOLONG) } }
         // And all of them longer must still leave the kernel its share of the heap. Each name is held twice.
-        if grows > 0 && Hw.info(25) + all.len() * grows * 3 > Hw.info(24) / 4 * 3 { return fault_code(ENOSPC) }
+        if grows > 0 && Hw.info(25) + all.len() * grows * 3 > heap_for(d) { return fault_code(ENOSPC) }
     }
     if d.index.lookup(new) is .Some(t) {
         if folder && !is_dir(d, t) { return fault_code(ENOTDIR) }
