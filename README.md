@@ -104,7 +104,8 @@ hand after `kill all`. `scp` and `sftp` work. The host key is made on first star
 **Everyday tools.** `mkdisk.sh` also takes, when your machine has them: Python with its standard library
 and pip's bootstrap, so `python3 -m venv` works, git's helper for http and https, and `ssh` and `scp` for going out. Checked against servers on the machine
 running QEMU: `git clone` over http and over https with a verified certificate, clone, commit and push over ssh,
-`scp`, and Python with subprocesses, sqlite and https. A key made inside BloodOS with `ssh-keygen` lives in
+`scp`, and Python with subprocesses, sqlite and https. node and npm come along too when the machine has them;
+an `npm install` without network is part of the tests. A key made inside BloodOS with `ssh-keygen` lives in
 `/root/.ssh`, so it is kept only if there is a keep drive.
 
 Not yet: IPv6, sendfile (refused, so programs fall back to read and write). The `blood>`

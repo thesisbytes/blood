@@ -611,6 +611,16 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         "drip" => drip(mut con, mut keys),
         "selftest" => print(mut con, "SELFTEST ${selftest()}\n"),
         "trap" => {
+            if rest == "memory" {
+                // Takes kernel memory until there is none: the one trap that used to leave no room to start again.
+                print(mut con, "taking all the kernel's memory...\n")
+                let hog: Vec<Vec<u64>> = []
+                while true {
+                    let piece: Vec<u64> = []
+                    for i in 0..100000 { piece.push(i) }
+                    hog.push(move piece)
+                }
+            }
             let v: Vec<u64> = [1, 2, 3]
             print(mut con, "reading past the end of a list...\n")
             print(mut con, "${v[at + rest.len()]}\n")

@@ -117,6 +117,38 @@ static void *pages(u64 k,u8 tag){ if(!k||k>pg_n) return 0;
   for(int pass=0;pass<2;pass++) for(u64 i=pass?0:pg_hint,run=0;i<pg_n;i++){ run=pg_map[i]?0:run+1;
     if(run==k){ u64 s=i+1-k; memset(pg_map+s,tag,k); pg_hint=i+1; heap_used+=k*4096; void*q=(void*)(pg_base+s*4096); memset(q,0,k*4096); return q; } }
   return 0; }
+// ---- Starting afresh after a trap ----
+// Nothing the trapped kernel had on its heap is needed by the next one, and after running out of memory there is no room
+// to start beside it. So just before the first start a picture is taken of everything Blood and its runtime can have
+// written: the runtime's own variables, the heap as far as it is in use (the thread block is in there), and which pages
+// are taken. After a trap all of it is put back. What this file keeps for itself (the clock, the serial line, the
+// console, the log of the trap) is not in the picture and carries on.
+extern u8 __rt_data[], __rt_data_end[], __rt_bss[], __rt_bss_end[];
+static u8 *snap_heap, *snap_map, *snap_rt, *snap_pg; static blk *snap_tail; static u64 snap_len, snap_end, snap_used, snap_mine, snap_pgs;
+static void snap_take(void){
+  blk*t=heap; while(t->next) t=t->next; if(t->used) return;   // the heap always ends in free room this early
+  snap_tail=t; snap_len=(u64)t-(u64)heap; snap_end=(u64)(t+1)+t->size;
+  u64 d=__rt_data_end-__rt_data, b=__rt_bss_end-__rt_bss;
+  for(u64 i=0;i<pg_n;i++) if(pg_map[i]) snap_pgs++;
+  snap_heap=pages((snap_len+4095)/4096+1,3); snap_rt=pages((d+b+4095)/4096+1,3); snap_map=pages((pg_n+4095)/4096+1,3); snap_pg=pages(snap_pgs+1,3);
+  if(!snap_heap||!snap_rt||!snap_map||!snap_pg){ snap_heap=0; return; }
+  memcpy(snap_heap,heap,snap_len); memcpy(snap_rt,__rt_data,d); memcpy(snap_rt+d,__rt_bss,b);
+  for(u64 i=0,k=0;i<pg_n&&k<snap_pgs;i++) if(pg_map[i]&&pg_map[i]!=3) memcpy(snap_pg+4096*k++,(void*)(pg_base+i*4096),4096);
+  memcpy(snap_map,pg_map,pg_n); snap_used=heap_used; snap_mine=heap_mine; }
+static void snap_back(void){
+  if(!snap_heap) return;
+  u64 fl; __asm__ volatile("pushfq; pop %0; cli":"=r"(fl));
+  // No program is left: its half of the address space goes first, its pages with everything else below.
+  for(int i=0;i<192;i++) pml4[i]=0;
+  __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3":::"rax");
+  u64 d=__rt_data_end-__rt_data, b=__rt_bss_end-__rt_bss;
+  memcpy(heap,snap_heap,snap_len); snap_tail->size=snap_end-(u64)(snap_tail+1); snap_tail->next=0; snap_tail->used=0;
+  for(int k=0;k<64;k++) low[k]=heap;
+  memcpy(__rt_data,snap_rt,d); memcpy(__rt_bss,snap_rt+d,b);
+  memcpy(pg_map,snap_map,pg_n); pg_hint=0;
+  for(u64 i=0,k=0;i<pg_n&&k<snap_pgs;i++) if(pg_map[i]&&pg_map[i]!=3) memcpy((void*)(pg_base+i*4096),snap_pg+4096*k++,4096);
+  heap_used=snap_used; heap_mine=snap_mine;
+  if(fl&0x200) __asm__ volatile("sti"); }
 void *mmap(void*a,size_t n,int p,int f,int d,long o){ (void)a;(void)p;(void)o; void*q=0;
   if((f&0x20)&&d<0&&!(f&0x10)) q=pages((n+4095)/4096,1);
   if(!q){ errno_=12; return (void*)-1; } return q; }
@@ -347,5 +379,6 @@ void boot_main(u32 mbp,u32 magic){
   for(void(**f)(void)=__init_start;f<__init_end;f++) if(*f) (*f)();
   // A Blood trap unwinds out of kmain and lands here. The kernel clots, and starts again.
   vcon_init();
-  for(;;){ kmain(); restarts++; const char*m=kblood_last_trap_msg(); if(m) write(2,m,strlen(m)); sputs("[clot] kernel trapped, restarting\n"); if(restarts>1000) die("bled out\n"); }
+  snap_take();
+  for(;;){ kmain(); restarts++; const char*m=kblood_last_trap_msg(); if(m) write(2,m,strlen(m)); sputs("[clot] kernel trapped, restarting\n"); if(restarts>1000) die("bled out\n"); snap_back(); }
 }

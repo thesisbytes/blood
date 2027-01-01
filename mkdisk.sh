@@ -55,6 +55,18 @@ if is_elf /usr/lib/git-core/git-remote-http; then
   set -- "$@" /usr/lib/git-core/git-remote-http=/usr/lib/git-core/git-remote-http /usr/lib/git-core/git-remote-https=/usr/lib/git-core/git-remote-http
 fi
 if is_elf "$(readlink -f "$(command -v ssh || echo /nonexistent)")"; then set -- "$@" /bin/ssh="$(readlink -f "$(command -v ssh)")" /usr/bin/ssh="$(readlink -f "$(command -v ssh)")"; fi   # scp looks for /usr/bin/ssh
+# node and npm, when this machine has them: the program, and npm's own files from beside it.
+NODE=$(readlink -f "$(command -v node || echo /nonexistent)")
+if is_elf "$NODE"; then
+  set -- "$@" /bin/node="$NODE" /usr/bin/node=@/bin/node
+  NPM=$(dirname "$(dirname "$NODE")")/lib/node_modules/npm
+  if [ -f "$NPM/lib/cli.js" ]; then
+    for f in $(find "$NPM" -type f ! -name '* *' ! -path '*/man/*' ! -path '*/docs/*'); do set -- "$@" "/usr/lib/node_modules/npm${f#$NPM}=$f"; done
+    printf '%s\n' '#!/bin/node' "require('/usr/lib/node_modules/npm/lib/cli.js')(process)" > $W/npm
+    printf '%s\n' '#!/bin/node' "require('/usr/lib/node_modules/npm/bin/npx-cli.js')" > $W/npx
+    set -- "$@" /bin/npm=$W/npm /bin/npx=$W/npx
+  fi
+fi
 # Python: the system's interpreter and its standard library, without tests, caches and the graphical parts.
 PY=$(readlink -f /usr/bin/python3 2>/dev/null || true)
 if is_elf "$PY"; then

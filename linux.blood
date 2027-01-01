@@ -280,6 +280,12 @@ fn made_up(p: Proc, path: str) -> Option<str> needs { Hw } {
         "/proc/uptime" => .Some("${Hw.info(12) / 1000}.00 0.00\n"),
         "/proc/meminfo" => .Some("MemTotal: ${Hw.info(6) / 1024} kB\nMemFree: ${(Hw.info(6) - Hw.info(7)) / 1024} kB\nMemAvailable: ${(Hw.info(6) - Hw.info(7)) / 1024} kB\n"),
         "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" => .Some("0\n"),
+        // One processor, as programs count them (node counts the cpuN lines of /proc/stat). The times are in ticks of 10 ms.
+        "/proc/stat" => {
+            let t = Hw.info(12) / 10
+            .Some("cpu  $t 0 0 0 0 0 0 0 0 0\ncpu0 $t 0 0 0 0 0 0 0 0 0\nbtime ${p.boot_time}\n")
+        },
+        "/proc/cpuinfo" => .Some("processor\t: 0\nmodel name\t: BloodOS processor\ncpu MHz\t\t: ${Hw.info(13) / 1000000}.000\n\n"),
         "/proc/self/maps" => {
             let s = ""
             for v in p.vmas {
@@ -674,20 +680,29 @@ fn exec(mut p: Proc, path: str, args: Vec<str>, env: Vec<str>) -> str needs { Hw
     let seed = sp
     let _ = store(mut p, seed, Hw.random())
     let _ = store(mut p, seed + 8, Hw.random())
+    // As Linux lays them out, from low to high: the arguments in order, one right after the other, then the
+    // environment, then the program's name. Programs count on it: to change its title, node writes over its
+    // arguments starting at the first, as far as all of them together are long.
+    sp -= p.exe.len() + 1
+    let name = sp
+    let _ = store_text(mut p, name, p.exe.clone())
+    let long = 0u64
+    for s in args { long += s.len() + 1 }
+    for s in env { long += s.len() + 1 }
+    if long > STACK_SIZE / 2 { return "arguments don't fit" }
+    sp -= long
+    let put = sp
     let words: Vec<u64> = [args.len()]
     for group in 0..2 {
         let n = if group == 0 { args.len() } else { env.len() }
         for i in 0..n {
             let s = if group == 0 { args[i].clone() } else { env[i].clone() }
-            sp -= s.len() + 1
-            if !store_text(mut p, sp, s) { return "arguments don't fit" }
-            words.push(sp)
+            if !store_text(mut p, put, s) { return "arguments don't fit" }
+            words.push(put)
+            put += s.len() + 1
         }
         words.push(0)
     }
-    sp -= p.exe.len() + 1
-    let name = sp
-    let _ = store_text(mut p, name, p.exe.clone())
     sp -= 7
     let platform = sp
     let _ = store_text(mut p, platform, "x86_64")
@@ -1130,8 +1145,23 @@ fn list_dir(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsa
     let used = 0u64
     let cell = p.fds[fd].cell
     let folder = p.fds[fd].node
-    // The place in the listing is a node number: everything below it has been told already.
-    let k = kid_at(p.disk, folder, p.cells[cell])
+    // First the folder itself and the one above it, as Linux lists them: places 0 and 1.
+    while p.cells[cell] < 2 {
+        let dots = p.cells[cell] == 1
+        let size: u64 = 24
+        if used + size > len { return used }
+        if !zero(mut p, at + used, size) { return fault_code(EFAULT) }
+        let above = if dots { p.disk.index.lookup(parent_of(dir)) ?? folder } else { folder }
+        poke64(at + used, above + 2)
+        poke64(at + used + 8, p.cells[cell] + 1)
+        poke16(at + used + 16, size.to_u16())
+        poke8(at + used + 18, 4)
+        let _ = store_text(mut p, at + used + 19, if dots { ".." } else { "." })
+        used += size
+        p.cells[cell] += 1
+    }
+    // After that the place is a node number plus 2: everything below it has been told already.
+    let k = kid_at(p.disk, folder, p.cells[cell] - 2)
     while folder < p.disk.kids.len() && k < p.disk.kids[folder].len() {
         let i = p.disk.kids[folder][k]
         k += 1
@@ -1141,13 +1171,13 @@ fn list_dir(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsa
             if used + size > len { break }
             if !zero(mut p, at + used, size) { return fault_code(EFAULT) }
             poke64(at + used, i + 2)
-            poke64(at + used + 8, i + 1)
+            poke64(at + used + 8, i + 3)
             poke16(at + used + 16, size.to_u16())
             poke8(at + used + 18, (p.disk.nodes[i].mode >> 12).to_u8())
             let _ = store_text(mut p, at + used + 19, name)
             used += size
         }
-        p.cells[cell] = i + 1
+        p.cells[cell] = i + 3
     }
     used
 }
@@ -2387,6 +2417,21 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         // Extended attributes: no file has any. Listing gives an empty list, asking for one says "no such
         // attribute", setting or removing one says "not supported", which is what programs copying files expect.
+        125 => {
+            // capget: root can do everything, anyone else nothing special. Two sets of three words, the newest layout.
+            if !ready(mut p, a, 8, true) { return fault_code(EFAULT) }
+            let known = peek32(a) == 0x20080522 || peek32(a) == 0x20071026 || peek32(a) == 0x19980330
+            if !known {
+                poke32(a, 0x20080522)
+                return fault_code(EINVAL)
+            }
+            if b == 0 { return 0 }
+            let words: u64 = if peek32(a) == 0x19980330 { 3 } else { 6 }
+            if !ready(mut p, b, words * 4, true) { return fault_code(EFAULT) }
+            let all: u32 = if euid(p) == 0 { 0xFFFFFFFF } else { 0 }
+            for w in 0..words { poke32(b + w * 4, if w % 3 == 2 { 0 } else { all }) }
+            0
+        },
         194 | 195 | 196 => 0,
         191 | 192 | 193 => fault_code(61),
         188 | 189 | 190 | 197 | 198 | 199 => fault_code(95),
@@ -2710,7 +2755,7 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
             // rseq is optional everywhere; starting other programs is a known gap, not news.
             // A system call that is not there is remembered for the `missing` command, and shown only when
             // tracing: a line written over a full-screen program helps nobody.
-            if r == fault_code(ENOSYS) && n != 334 && !p.warned.contains(n) && p.warned.len() < 64 { p.warned.push(n) }
+            if r == fault_code(ENOSYS) && n != 334 && n != 425 && !p.warned.contains(n) && p.warned.len() < 64 { p.warned.push(n) }
             // `errors` shows what failed, and every socket call, since those are what one debugs with it.
             let socket_call = p.errors && ((n >= 41 && n <= 55) || n == 307)
             let failed = socket_call || (p.errors && r >> 63 == 1 && r != fault_code(EAGAIN) && r != fault_code(ETIMEDOUT))
@@ -2734,6 +2779,7 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
         // A program may catch its own faults.
         let sig = fault_signal(why)
         if p.acts[sig].handler > 1 && p.threads[i].mask & sig_bit(sig) == 0 {
+            if p.errors || p.trace { paint(mut con, DIM, "[linux] ${p.threads[i].tid}: fault $why at ${hex(addr)}, code ${hex(peek64(p.ctx + 128))}, error $err, handed to the program as signal $sig\n") }
             let _ = deliver(mut p, mut con, i, sig, addr, why, err)
             continue
         }

@@ -31,9 +31,9 @@ struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, r
 /// `kids[n]`: the nodes directly inside folder `n`, in rising order, so that listing a folder, asking whether it
 /// is empty and moving it cost as much as the folder is big, not as much as the whole disk. `dead`: the deleted
 /// nodes still waiting for their last user.
-struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, dead: Vec<u64> }
+struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, heads: Vec<u64>, dead: Vec<u64> }
 
-fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], dead: [] } }
+fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [] } }
 
 /// What a file or folder costs besides its bytes: its name, its entry, its place in the index.
 const NODE_COST: u64 = 512
@@ -41,7 +41,7 @@ const NODE_COST: u64 = 512
 /// Where in folder `up`'s list the first node numbered `from` or higher is.
 fn kid_at(d: Disk, up: u64, from: u64) -> u64 {
     if up >= d.kids.len() { return 0 }
-    let lo = 0u64
+    let lo = d.heads[up]
     let hi = d.kids[up].len()
     while lo < hi {
         let mid = (lo + hi) / 2
@@ -51,11 +51,14 @@ fn kid_at(d: Disk, up: u64, from: u64) -> u64 {
 }
 
 fn kid_add(mut d: Disk, up: u64, n: u64) {
-    while d.kids.len() <= up { d.kids.push([]) }
+    while d.kids.len() <= up {
+        d.kids.push([])
+        d.heads.push(0)
+    }
     d.kids[up].push(n)
     // A new node usually has the highest number and stays last; one that reuses a freed number walks down to its place.
     let i = d.kids[up].len() - 1
-    while i > 0 && d.kids[up][i - 1] > d.kids[up][i] {
+    while i > d.heads[up] && d.kids[up][i - 1] > d.kids[up][i] {
         let t = d.kids[up][i - 1]
         d.kids[up][i - 1] = d.kids[up][i]
         d.kids[up][i] = t
@@ -65,7 +68,23 @@ fn kid_add(mut d: Disk, up: u64, n: u64) {
 
 fn kid_del(mut d: Disk, up: u64, n: u64) {
     let i = kid_at(d, up, n)
-    if up < d.kids.len() && i < d.kids[up].len() && d.kids[up][i] == n { let _ = d.kids[up].remove(i) ?? NONE }
+    if up >= d.kids.len() || i >= d.kids[up].len() || d.kids[up][i] != n { return }
+    // `heads[up]`: how many entries at the front are no longer there. Emptying a folder in the order it lists, as
+    // `rm -r` does, then only moves this mark, and the list is cut down once half of it is such leftovers.
+    if i != d.heads[up] {
+        let _ = d.kids[up].remove(i) ?? NONE
+        return
+    }
+    d.heads[up] += 1
+    if d.heads[up] == d.kids[up].len() {
+        d.kids[up] = []
+        d.heads[up] = 0
+    } else if d.heads[up] >= 64 && d.heads[up] * 2 >= d.kids[up].len() {
+        let rest: Vec<u64> = []
+        for j in d.heads[up]..d.kids[up].len() { rest.push(d.kids[up][j]) }
+        d.kids[up] = move rest
+        d.heads[up] = 0
+    }
 }
 
 fn base_of(path: str) -> str {
@@ -83,7 +102,8 @@ fn inside(d: Disk, n: u64) -> Vec<u64> {
         let f = todo[at]
         at += 1
         if f >= d.kids.len() { continue }
-        for k in d.kids[f] {
+        for j in d.heads[f]..d.kids[f].len() {
+            let k = d.kids[f][j]
             all.push(k)
             if is_dir(d, k) { todo.push(k) }
         }
@@ -144,7 +164,10 @@ fn disk_create(mut d: Disk, path: str, mode: u64, link: str) -> u64 needs { Hw }
         d.nodes[n] = move node
     }
     d.index.insert(path.clone(), n)
-    if n < d.kids.len() && !d.kids[n].is_empty() { d.kids[n] = [] }
+    if n < d.kids.len() && !d.kids[n].is_empty() {
+        d.kids[n] = []
+        d.heads[n] = 0
+    }
     kid_add(mut d, up, n)
     d.changes += 1
     d.made += 1
@@ -258,7 +281,7 @@ fn disk_reap(mut d: Disk, n: u64) needs { Hw } {
 
 fn disk_empty(d: Disk, dir: str) -> bool {
     let .Some(n) = d.index.lookup(dir) else { return true }
-    n >= d.kids.len() || d.kids[n].is_empty()
+    n >= d.kids.len() || d.kids[n].len() == d.heads[n]
 }
 
 /// Renames a file or a whole folder. Anything it replaces is dropped and reported in `victim`.
