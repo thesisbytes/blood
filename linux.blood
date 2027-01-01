@@ -2221,6 +2221,8 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     p.code = 0
     p.escaped = false
     p.raw = false
+    p.vmin = 1
+    p.vtime = 0
     p.typed = []
     p.line = []
     p.eof = false

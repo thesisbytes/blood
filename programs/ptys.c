@@ -47,6 +47,7 @@ static int console(void) {
 static long ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 static int timing(void) {
     int good = 0; struct termios t, o; char b[8]; tcgetattr(0, &t); o = t;
+    good += t.c_cc[VMIN] == 1; if (!good) printf("timing: WRONG: the last program's VMIN is still there\n");
     t.c_lflag &= ~(ICANON | ECHO); t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0; tcsetattr(0, TCSANOW, &t);
     long a = ms_now(); int r = read(0, b, 8); long took = ms_now() - a;
     int y = r == 0 && took < 200; good += y; if (!y) printf("timing: WRONG: VMIN 0 read gave %d after %ld ms\n", r, took);
@@ -60,9 +61,12 @@ static int timing(void) {
     ioctl(0, TIOCGWINSZ, &w2); y = y && winched && w2.ws_row == n.ws_row && w2.ws_col == 99; good += y;
     if (!y) printf("timing: WRONG: settings read back or resize (winch %d, %dx%d)\n", winched, w2.ws_row, w2.ws_col);
     ioctl(0, TIOCSWINSZ, &w);
-    printf("timing: %d of 3 right\n", good); return good != 3;
+    printf("timing: %d of 4 right\n", good); return good != 4;
 }
+// Ends without putting the terminal back. The next program must not inherit that from the prompt.
+static int careless(void) { struct termios t; tcgetattr(0, &t); t.c_lflag &= ~(ICANON | ECHO); t.c_cc[VMIN] = 0; tcsetattr(0, TCSANOW, &t); return 0; }
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "careless")) return careless();
     if (argc > 1 && !strcmp(argv[1], "console")) return console();
     if (argc > 1 && !strcmp(argv[1], "timing")) return timing();
     setvbuf(stdout, 0, _IONBF, 0);
