@@ -74,7 +74,7 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "lockrand")
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "lockrand")
 for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
@@ -156,6 +156,32 @@ if len(specs) == len(PROGS):
     good &= boot("NET", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-net.img", "-nic",
                          f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{in1}-:7000,hostfwd=tcp:127.0.0.1:{in2}-:7001,hostfwd=udp:127.0.0.1:{in3}-:7002,hostfwd=udp:127.0.0.1:{in4}-:7003"], "512", steps)
     if dns is None: print("   skipped: name lookup (needs root, to answer DNS on port 53)")
+    # Programs that start by themselves (docs/services.md): good ones, one that keeps ending, one that floods its log, one that is
+    # not root on a port of its own, and files a hostile hand might leave in /etc/services. None of it may trap, and the prompt answers.
+    os.makedirs("build/t/services", exist_ok=True)
+    files = {"stay": "run /bin/svc stay\n", "quit": "run /bin/svc quit\n", "flood": "run /bin/svc flood\n", "linked": "run /bin/svc stay\n",
+             "web": "# not root, one low port\nrun /bin/svc port 80\nuser nobody\nport 80\ndir /tmp\n", "norun": "user root\n", "gone": "run /bin/nothere\n",
+             "long": "run /bin/svc stay " + "x" * 100000 + "\n", "who": "run /bin/svc stay\nuser whoever\n", "key": "run /bin/svc stay\nnice 5\n",
+             "bytes": "run /bin/svc stay\n\x01\n", "UPPER": "run /bin/svc stay\n"}
+    for name, text in files.items(): open("build/t/services/" + name, "w").write(text)
+    subprocess.run(["./mkimage.py", "build/test-svc.img", "/bin/svc=build/t/svc", "/bin/hello=build/t/hello", "/var/log/linked.log=@/etc/services/stay",
+                    *["/etc/services/%s=build/t/services/%s" % (n, n) for n in files]], check=True, stdout=subprocess.DEVNULL)
+    svc = ["-kernel", "build/bloodos.bin", "-initrd", "build/test-svc.img"]
+    good &= boot("SERVICES", svc, "512",
+                 [("services", b"web: running"), ("svc wait 9", b"svc: waited"), ("services", b"quit: FAILING"), ("hello", b"hello from a Linux program!"),
+                  ("cat /var/log/web.log", b"svc: uid 65534, port 80 ok, port 81 refused, /root closed, in /tmp, stdin empty"),
+                  ("svc logs flood", b"svc: log short, the one before kept"),
+                  ("services", b"linked: REFUSED: its log cannot be written"), ("services", b"norun: REFUSED: it has no run line"), ("services", b"gone: REFUSED: its program is not there"),
+                  ("services", b"long: REFUSED: it is empty or longer"), ("services", b"who: REFUSED: user must be"), ("services", b"key: REFUSED: a line it does not know: nice"),
+                  ("services", b"bytes: REFUSED: it holds bytes"), ("services", b"UPPER: REFUSED: its name"),
+                  ("service stay stop", b"stay: stopped"), ("svc wait 1", b"svc: waited"), ("services", b"stay: stopped by hand"), ("service stay start", b"stay: started"),
+                  ("service stay restart", b"told to end"), ("svc wait 2", b"svc: waited"), ("cat /var/log/stay.log", b"svc: asked to end"), ("services", b"stay: running"),
+                  ("service nobody stop", b"no such service"), ("service stay dance", b"usage: service"),
+                  # After a trap they are all back. After a second trap soon after, none is started, so that somebody can get in.
+                  ("trap", b"clotted, and restarted"), ("svc wait 2", b"svc: waited"), ("services", b"stay: running"),
+                  ("trap", b"No services were started: the kernel trapped twice"), ("services", b"stay: not started"), ("service stay start", b"stay: started"), ("services", b"stay: running")])
+    good &= boot("SERVICES-MEMORY", svc, "512", [("trap memory", b"arena_out_of_memory"), ("svc wait 2", b"svc: waited"), ("services", b"web: running"), ("services", b"stay: running")])
+    good &= boot("SERVICES-OFF", svc + ["-append", "noservices"], "512", [("services", b"stay: not started"), ("ps", b"nothing is running"), ("service web start", b"web: started")])
     # The keep drive: files survive restarts, traps and power cuts (QEMU killed outright), and a damaged,
     # foreign, shrunken or full drive is refused or worked around, never a reason to trap.
     import random
@@ -548,6 +574,8 @@ if b"/bin/claude" in head:
     if b"/bin/top" in head and b"/bin/timeout" in head:
         daily += [("bash -c 'exec 2>/dev/null; m=$(df -m / | tail -1 | tr -s \" \" | cut -d\" \" -f2); [ $m -gt 500 ] && echo -n df-right; (while :; do :; done) & sleep 2; echo -n \" $(free | grep -c Mem:) $(uptime | grep -c load) $(top -b -n 1 | grep -cE \" ([5-9][0-9]|100)% bash\") \"; kill $!; timeout 1 sleep 9; echo stopped=$?'",
                    b"df-right 1 1 1 stopped=143\r\n")]
+    # /proc/PID: exe, fd and maps for the same user and root; for anyone else only what ps needs.
+    if b"/bin/python3" in head: daily += [('bash -c \'sleep 30 & p=$!; sleep 1; readlink /proc/$p/exe; ls /proc/$p/fd | tr "\\n" " "; python3 -c "exec(\\"import os\\\\nos.setuid(65534)\\\\nr = []\\\\nfor f in [\\\\\\"exe\\\\\\", \\\\\\"fd\\\\\\", \\\\\\"maps\\\\\\", \\\\\\"stat\\\\\\"]:\\\\n  try:\\\\n    (os.readlink if f == \\\\\\"exe\\\\\\" else os.listdir if f == \\\\\\"fd\\\\\\" else lambda x: open(x).read(9))(\\\\\\"/proc/$p/\\\\\\" + f); r.append(f + \\\\\\":open\\\\\\")\\\\n  except OSError as e: r.append(f + \\\\\\":no\\\\\\")\\\\nprint(\\\\\\"others:\\\\\\", \\\\\\" \\\\\\".join(r))\\")"; kill $p\'', b"/bin/busybox\r\n0 1 2 others: exe:no fd:no maps:no stat:open\r\n")]
     # Every folder lists itself and the one above it first.
     daily += [("bash -c 'mkdir /tmp/dots && cd /tmp/dots && touch x && echo $(ls -a | tr \"\\n\" \" \")'", b". .. x\r\n")]
     if b"/usr/lib/git-core/git-remote-http" in head and shutil.which("git"):

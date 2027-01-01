@@ -126,6 +126,10 @@ struct Proc {
     /// File locks and who waits for whom (locks.blood).
     locks: Vec<Lock>
     lock_waits: Vec<LockWait>
+    /// Programs that start by themselves (services.blood). `services_off`: none is started unless asked by hand.
+    services: Vec<Service>
+    services_off: bool
+    services_looked: u64
     /// The console's VMIN and VTIME: how many bytes a raw read waits for, and for how many tenths of a second.
     vmin: u64
     vtime: u64
@@ -196,19 +200,70 @@ fn read_image() -> Vec<Node> needs { Hw, std.Unsafe } {
 /// Where a path under /proc/self points, the way Linux fakes links there: the program, its working folder,
 /// or the file behind one of its file numbers. "" if it is not such a path.
 fn proc_link(p: Proc, path: str) -> str {
-    if path == "/proc/self/exe" { return p.exe.clone() }
-    if path == "/proc/self/cwd" { return p.cwd.clone() }
-    if !path.starts_with("/proc/self/fd/") { return "" }
-    let fd = std.num.parse_u64(path[14..path.len()]) catch { _ => NONE }
-    if !fd_ok(p, fd) { return "" }
-    match p.fds[fd].kind {
-        .File | .Dir => p.disk.nodes[p.fds[fd].node].path.clone(),
-        // The console has a name of its own: programs refuse a terminal that calls itself /dev/tty.
+    if !path.starts_with("/proc/") { return "" }
+    let rest = ""
+    let k = proc_who(p, path, mut rest)
+    if k == NONE || rest.is_empty() || !proc_mine(p, k) { return "" }
+    let own = k == p.task
+    if rest == "/exe" { return if own { p.exe.clone() } else { p.tasks[k].exe.clone() } }
+    if rest == "/cwd" { return if own { p.cwd.clone() } else { p.tasks[k].cwd.clone() } }
+    if !rest.starts_with("/fd/") { return "" }
+    let fd = std.num.parse_u64(rest[4..rest.len()]) catch { _ => NONE }
+    if own {
+        if !fd_ok(p, fd) { return "" }
+        return match p.fds[fd].kind {
+            .File | .Dir => p.disk.nodes[p.fds[fd].node].path.clone(),
+            // The console has a name of its own: programs refuse a terminal that calls itself /dev/tty.
+            .Console => "/dev/console",
+            .Sink => "/dev/null",
+            .PtyM | .PtyS => pty_path(p, fd),
+            _ => "",
+        }
+    }
+    // Another process's: what has a name that means something from outside.
+    if fd >= p.tasks[k].fds.len() { return "" }
+    match p.tasks[k].fds[fd].kind {
+        .File | .Dir => p.disk.nodes[p.tasks[k].fds[fd].node].path.clone(),
         .Console => "/dev/console",
         .Sink => "/dev/null",
-        .PtyM | .PtyS => pty_path(p, fd),
+        .PipeR | .PipeW => "pipe:[${p.tasks[k].fds[fd].node}]",
+        .Sock | .Net => "socket:[${p.tasks[k].fds[fd].node}]",
         _ => "",
     }
+}
+
+/// Whether the caller may look into process `k`: its own user's processes, or anybody's for root.
+fn proc_mine(p: Proc, k: u64) -> bool { k == p.task || euid(p) == 0 || p.tasks[k].euid == euid(p) }
+
+/// What a folder under /proc that exists only as an answer holds: /proc/PID itself, or /proc/PID/fd.
+fn proc_names(p: Proc, path: str, mut kinds: Vec<u64>) -> Vec<str> {
+    let names: Vec<str> = []
+    kinds = []
+    let rest = ""
+    let k = proc_who(p, path, mut rest)
+    if k == NONE { return names }
+    if rest.is_empty() {
+        for n in ["stat", "status", "statm", "cmdline", "comm", "maps"] {
+            names.push(n.clone())
+            kinds.push(8)
+        }
+        for n in ["exe", "cwd"] {
+            names.push(n.clone())
+            kinds.push(10)
+        }
+        names.push("fd")
+        kinds.push(4)
+    } else if rest == "/fd" && proc_mine(p, k) {
+        let count = if k == p.task { p.fds.len() } else { p.tasks[k].fds.len() }
+        for fd in 0..count {
+            let open = if k == p.task { fd_ok(p, fd) } else { match p.tasks[k].fds[fd].kind { .Closed => false, _ => true } }
+            if open {
+                names.push("$fd")
+                kinds.push(10)
+            }
+        }
+    }
+    names
 }
 
 /// An absolute path with `.`, `..` and symbolic links worked out.
@@ -301,6 +356,23 @@ fn proc_file(p: Proc, path: str) -> Option<str> needs { Hw, std.Unsafe } {
     let state = if t.zombie { "Z" } else if k == p.task { "R" } else { "S" }
     match rest {
         "/comm" => .Some("$comm\n"),
+        "/maps" => {
+            // What its memory is laid out as. Its own user's business, and root's.
+            if !proc_mine(p, k) || t.zombie || t.space >= p.spaces.len() { return .None }
+            let s = ""
+            let count = if t.space == p.space { p.vmas.len() } else { p.spaces[t.space].vmas.len() }
+            for i in 0..count {
+                let v = if t.space == p.space { p.vmas[i] } else { p.spaces[t.space].vmas[i] }
+                let r = if v.prot & 1 != 0 { "r" } else { "-" }
+                let w = if v.prot & 2 != 0 { "w" } else { "-" }
+                let x = if v.prot & 4 != 0 { "x" } else { "-" }
+                let a = hex(v.start)
+                let b = hex(v.end)
+                let what = if v.end == STACK_TOP { " [stack]" } else if v.node != NONE && v.node < p.disk.nodes.len() && !p.disk.nodes[v.node].path.is_empty() { " ${p.disk.nodes[v.node].path}" } else { "" }
+                s.push("${a[2..a.len()]}-${b[2..b.len()]} $r$w$x${if v.shared { "s" } else { "p" }} 00000000 00:00 0$what\n")
+            }
+            .Some(s)
+        },
         "/cmdline" => .Some(if t.zombie { "" } else { t.cmd.clone() }),
         "/stat" | "/statm" | "/status" => {
             // Memory: what its address space spans, and how many pages of it are in memory now. Time in ticks of 10 ms.
@@ -1033,6 +1105,17 @@ fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Uns
     let named = asked & 0x200000 != 0
     let how = if named { asked & 0x2B0000 } else { asked }
     let path = resolve(p, raw, true)
+    // /proc/PID and /proc/PID/fd are folders that exist only as answers: opened for reading, they list what they hold.
+    if path.starts_with("/proc/") && !p.disk.index.contains(path) {
+        let behind = ""
+        let who = proc_who(p, path, mut behind)
+        if who != NONE && (behind.is_empty() || behind == "/fd") {
+            if how & 3 != 0 { return fault_code(21) }
+            if behind == "/fd" && !proc_mine(p, who) { return fault_code(EACCES) }
+            let .Some(proc) = p.disk.index.lookup("/proc") else { return fault_code(ENOENT) }
+            return new_fd(mut p, 0, Fd { kind: .Dir, node: proc, pos: 0, flags: how, text: path.clone(), cell: NONE, cloexec: how & 0x80000 != 0 })
+        }
+    }
     // The caller's own open files by name: a file is opened again, by its mode; anything else is the same one.
     let own_fd = named_fd(path)
     if own_fd != NONE {
@@ -1268,8 +1351,13 @@ fn stat_path(mut p: Proc, raw: str, at: u64, follow: bool, wide: bool) -> u64 ne
     // A process's own folder under /proc. It belongs to whoever runs the process; `ps` reads the user from here.
     let behind = ""
     let who = proc_who(p, path, mut behind)
-    if who != NONE && behind.is_empty() && path != "/proc/self" {
-        let r = put_stat(mut p, at, 0x416D, 0, 20000 + p.tasks[who].pid, p.boot_time, wide)
+    if who != NONE && !follow && !proc_link(p, path).is_empty() {
+        let r = put_stat(mut p, at, 0xA1FF, proc_link(p, path).len(), 30000 + p.tasks[who].pid, p.boot_time, wide)
+        if r == 0 { put_owner(at, wide, p.tasks[who].euid, p.tasks[who].egid) }
+        return r
+    }
+    if who != NONE && (behind.is_empty() || behind == "/fd") {
+        let r = put_stat(mut p, at, if behind.is_empty() { 0x416D } else { 0x4140 }, 0, 20000 + p.tasks[who].pid, p.boot_time, wide)
         if r == 0 { put_owner(at, wide, p.tasks[who].euid, p.tasks[who].egid) }
         return r
     }
@@ -1317,6 +1405,26 @@ fn list_dir(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsa
     if dir.is_empty() { return 0 }
     let used = 0u64
     let cell = p.fds[fd].cell
+    if !p.fds[fd].text.is_empty() {
+        // A folder that is only an answer: ".", "..", then its names; the place is how many have been told.
+        let kinds: Vec<u64> = []
+        let names = proc_names(p, p.fds[fd].text, mut kinds)
+        while p.cells[cell] < names.len() + 2 {
+            let j = p.cells[cell]
+            let name = if j == 0 { "." } else if j == 1 { ".." } else { names[j - 2].clone() }
+            let size = (19 + name.len() + 1 + 7) / 8 * 8
+            if used + size > len { break }
+            if !zero(mut p, at + used, size) { return fault_code(EFAULT) }
+            poke64(at + used, 40000 + j)
+            poke64(at + used + 8, j + 1)
+            poke16(at + used + 16, size.to_u16())
+            poke8(at + used + 18, if j < 2 { 4 } else { kinds[j - 2].to_u8() })
+            let _ = store_text(mut p, at + used + 19, name)
+            used += size
+            p.cells[cell] = j + 1
+        }
+        return used
+    }
     let folder = p.fds[fd].node
     // First the folder itself and the one above it, as Linux lists them: places 0 and 1.
     while p.cells[cell] < 2 {
@@ -1478,6 +1586,8 @@ fn at_path(mut p: Proc, dir: u64, at: u64) -> str needs { Hw, std.Unsafe } {
     let path = load_text(mut p, at)
     let fd = dir & 0xFFFFFFFF
     if path.starts_with("/") || fd == 0xFFFFFF9C || !fd_ok(p, fd) { return path }
+    // A folder under /proc that is only an answer carries its own name.
+    match p.fds[fd].kind { .Dir => if !p.fds[fd].text.is_empty() { return "${p.fds[fd].text}/$path" }, _ => {} }
     if p.disk.nodes[p.fds[fd].node].path.is_empty() { return "/proc/deleted/$path" }
     "${p.disk.nodes[p.fds[fd].node].path}/$path"
 }
@@ -1708,7 +1818,7 @@ fn exists(p: Proc, raw: str) -> u64 needs { Hw, std.Unsafe } {
     let path = resolve(p, raw, true)
     if !may_reach(p, path) { return fault_code(EACCES) }
     let behind = ""
-    if proc_who(p, path, mut behind) != NONE && behind.is_empty() { return 0 }
+    if proc_who(p, path, mut behind) != NONE && (behind.is_empty() || behind == "/fd") { return 0 }
     if p.disk.index.contains(path) || path == "/dev/null" || path == "/dev/tty" || path == "/dev/console" || path == "/dev/urandom" || path == "/dev/random" || path == "/dev/zero" || path == "/dev/ptmx" || path == "/dev/pts" || path == "/dev" || pty_named(p, path) != NONE || made_up(p, path) is .Some(_) { 0 } else { fault_code(ENOENT) }
 }
 
@@ -2712,7 +2822,7 @@ fn new_proc(move disk: Disk, move net: Net, move keep: Keep) -> Proc needs { Hw,
     let p = Proc {
         ctx: 0, threads: [], cur: 0, next_tid: 100, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: move disk, net: move net, keep: move keep, ptys: [], objs: [], tasks: [], spaces: [], task: 0, space: NONE, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
         brk_base: 0, brk: 0, top: 0x500000000000, alive: false, code: 0, trace: false, errors: false, only: [], raw: false, escape: 0, typed: [],
-        calls: 0, faults: 0, boot_time: 0, main: NONE, words: boot_words(), asking: false, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, ahead: [], locks: [], lock_waits: [], vmin: 1, vtime: 0,
+        calls: 0, faults: 0, boot_time: 0, main: NONE, words: boot_words(), asking: false, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, ahead: [], locks: [], lock_waits: [], services: [], services_off: false, services_looked: 0, vmin: 1, vtime: 0,
     }
     p.boot_time = p.disk.boot
     p
@@ -2790,9 +2900,10 @@ fn ask_size(mut p: Proc, force: bool) needs { Hw, std.Unsafe } {
 }
 
 /// Starts a program as a new process with the console as its terminal, and makes it the one in front.
-fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) needs { Hw, std.Unsafe } {
+/// What to really start for `first`: a script names the program that runs it on its first line, and that program
+/// gets the script as its argument. The answer's first word is the program to load; the rest is what it is given.
+fn script_args(p: Proc, first: str, args: Vec<str>) -> Vec<str> needs { Hw, std.Unsafe } {
     let path = first.clone()
-    // A script names the program that runs it on its first line; that program gets the script as its argument.
     let argv: Vec<str> = []
     for a in args { argv.push(a.clone()) }
     for _ in 0..4 {
@@ -2817,6 +2928,33 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
         path = next[0].clone()
         argv = next
     }
+    // The program to load comes first, then its arguments as it will see them, its own name among them.
+    let out: Vec<str> = [path.clone()]
+    for a in argv { out.push(a.clone()) }
+    out
+}
+
+/// Nothing is running: the lists of what programs had start empty again.
+fn clean_slate(mut p: Proc) {
+    p.threads = []
+    p.tasks = []
+    p.spaces = []
+    p.objs = []
+    p.ptys = []
+    p.cells = []
+    p.cell_refs = []
+    p.fds = []
+    p.vmas = []
+    p.space = NONE
+    p.task = 0
+    p.next_tid = 100
+}
+
+fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) needs { Hw, std.Unsafe } {
+    let both = script_args(p, first, args)
+    let path = both[0].clone()
+    let argv: Vec<str> = []
+    for i in 1..both.len() { argv.push(both[i].clone()) }
     p.alive = true
     p.code = 0
     p.escaped = false
@@ -2828,21 +2966,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     p.eof = false
     p.escape = 0
     p.breaks = []
-    if tasks_left(p) == 0 {
-        // Nothing is running: start from a clean slate.
-        p.threads = []
-        p.tasks = []
-        p.spaces = []
-        p.objs = []
-        p.ptys = []
-        p.cells = []
-        p.cell_refs = []
-        p.fds = []
-        p.vmas = []
-        p.space = NONE
-        p.task = 0
-        p.next_tid = 100
-    }
+    if tasks_left(p) == 0 { clean_slate(mut p) }
     ask_size(mut p, false)
     let ctx = Hw.pages(1)
     let s = if ctx == 0 || tasks_left(p) >= MAX_TASKS { NONE } else { new_space(mut p) }
@@ -2855,7 +2979,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     }
     let pid = p.next_tid
     p.next_tid += 1
-    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "", nofile: 20000, nofile_max: 20000, cmd: "", cpu: 0, born: Hw.info(12) }
+    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "", nofile: 20000, nofile_max: 20000, cmd: "", cpu: 0, born: Hw.info(12), port: 0 }
     // Any free place but the one whose things are loaded right now: switching away must put those back there.
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && i != p.task && k == NONE { k = i } }
@@ -2897,6 +3021,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
 fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw, std.Unsafe } {
     let began = Hw.info(12)
     while !fg || p.alive {
+        services_tick(mut p, mut con)
         if !fg && p.threads.is_empty() { return false }
         net_poll(mut p.net)
         // Round robin: the next thread that can run, or whose wait just ended.

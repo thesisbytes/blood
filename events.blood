@@ -496,7 +496,7 @@ fn net_bind(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsa
     if ip != 0 && ip != p.net.ip && ip >> 24 != 127 { return fault_code(99) }
     if p.net.socks[i].lport != 0 || p.net.socks[i].state != 0 { return fault_code(EINVAL) }
     // Ports under 1024 are root's.
-    if port != 0 && port < 1024 && euid(p) != 0 { return fault_code(EACCES) }
+    if port != 0 && port < 1024 && euid(p) != 0 && p.tasks[p.task].port != port { return fault_code(EACCES) }
     if port != 0 && port_bound(p.net, port, p.net.socks[i].tcp) { return fault_code(98) }
     p.net.socks[i].lip = ip
     if port == 0 { sock_port(mut p.net, i) } else { p.net.socks[i].lport = port }

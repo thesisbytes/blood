@@ -1,7 +1,11 @@
 # Programs that start by themselves: a design
 
-A design, not code. Nothing here is built. The question: what would it take to run a small web server in BloodOS that
-is up again by itself after a restart, the way `start-sshd` is today?
+This began as a design. Central answered its questions and added three points; with those it is built (services.blood)
+and tested (the SERVICES parts of test.py). The section "As built" at the end says where the build differs from the
+text below, which is left as it was proposed.
+
+The question was: what would it take to run a small web server in BloodOS that is up again by itself after a restart,
+the way `start-sshd` is today?
 
 ## What is there now
 
@@ -94,3 +98,28 @@ already true of anything here.
 2. Should a failing service stop being retried after some time, to keep the log small?
 3. Is "a listed service may take a low port" acceptable, or should the kernel bind the port and hand it over?
 4. Should `halt` and `reboot` send SIGTERM and wait a few seconds first?
+
+## As built
+
+Central's answers: the kernel is the right place; keep retrying once a minute and say "failing" once; no low ports
+for listed services in general, only the one named on a `port` line; `halt` and `reboot` send SIGTERM, wait up to five
+seconds, then save whether or not everybody ended.
+
+What differs from the proposal above:
+
+- **No `log` line.** The log is always `/var/log/NAME.log`. The kernel opens it as root, so where it is must not be
+  something a file can choose. `/var` and `/var/log` must be real folders of root's that nobody else can write, and
+  the log a plain file of root's; otherwise the service is refused. A link somebody put there is never followed.
+- **The log has a limit.** At 1 MB it is copied to `NAME.log.1` and started over; checked ten times a second, so a
+  program printing flat out can overshoot by what it prints in that time.
+- **`port N`** lets a service that is not root listen on exactly that one port below 1024. Its children inherit that.
+- **`user`** is root, nobody or sshd: the three names the system knows.
+- **A way in.** After two traps in a row that each came within a minute of the kernel starting, no service is
+  started, and the prompt says so. `noservices` on the kernel's command line does the same. `service NAME start` still works.
+- **sshd** is `/etc/services/sshd` with `run /bin/start-sshd` and `again no`: once, before the first prompt. A service
+  with `again no` is given up to 30 seconds before the first prompt appears.
+- A file is refused, with a reason shown at start and in `services`, if: its name has anything but small letters,
+  digits, `-` and `_`; it is not a plain file of root's alone to write; it is empty or over 4,096 bytes; a line is over
+  512 letters; it holds bytes that are not plain text; it has more than 32 lines; a line it does not know; no `run`; a
+  program that is not there. At most 64 files are read.
+- Not built: a limit on how much memory or processor a service may take.

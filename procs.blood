@@ -49,6 +49,8 @@ struct Task {
     /// Processor time it has used, in microseconds, and when it was started, in milliseconds since boot.
     cpu: u64
     born: u64
+    /// The one port below 1024 it may listen on though it is not root (a service with a `port` line), or 0.
+    port: u64
 }
 
 fn closed_fd() -> Fd { Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "", cell: NONE, cloexec: false } }
@@ -231,7 +233,7 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     for a in p.acts { acts.push(a) }
     let child = Task {
         used: true, pid, ppid: p.tasks[me].pid, pgid: p.tasks[me].pgid, sid: p.tasks[me].sid, space: s, fds: move fds,
-        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0, ctty: p.tasks[me].ctty, ruid: p.tasks[me].ruid, euid: p.tasks[me].euid, suid: p.tasks[me].suid, rgid: p.tasks[me].rgid, egid: p.tasks[me].egid, sgid: p.tasks[me].sgid, root: p.tasks[me].root.clone(), nofile: p.tasks[me].nofile, nofile_max: p.tasks[me].nofile_max, cmd: p.tasks[me].cmd.clone(), cpu: 0, born: Hw.info(12),
+        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0, ctty: p.tasks[me].ctty, ruid: p.tasks[me].ruid, euid: p.tasks[me].euid, suid: p.tasks[me].suid, rgid: p.tasks[me].rgid, egid: p.tasks[me].egid, sgid: p.tasks[me].sgid, root: p.tasks[me].root.clone(), nofile: p.tasks[me].nofile, nofile_max: p.tasks[me].nofile_max, cmd: p.tasks[me].cmd.clone(), cpu: 0, born: Hw.info(12), port: p.tasks[me].port,
     }
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && k == NONE { k = i } }
@@ -291,6 +293,7 @@ fn task_exit(mut p: Proc, mut con: Con, status: u64) needs { Hw, std.Unsafe } {
     p.tasks[k].zombie = true
     p.tasks[k].alarm = 0
     p.tasks[k].status = status
+    service_ended(mut p, mut con, p.tasks[k].pid, status)
     let waker = p.tasks[k].waker
     if waker != NONE && p.threads[waker].state == 6 { p.threads[waker].state = 0 }
     p.tasks[k].waker = NONE

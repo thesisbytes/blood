@@ -100,6 +100,20 @@ the one public key the machine is started with; no key of any kind is on `disk.i
     blood> start-sshd
     (from the same machine)  ssh -p 2222 root@127.0.0.1
 
+**Programs that start by themselves.** One small file per service in `/etc/services`, root's to write:
+
+    run   /bin/node /root/site/server.js
+    user  nobody
+    port  80
+    dir   /root/site
+
+Only `run` is needed. The kernel starts them before the first prompt and after a trap, starts one again when it ends
+(with growing pauses if it keeps ending), and sends what it prints to `/var/log/NAME.log`, started over at 1 MB.
+`services` lists them; `service NAME stop`, `start`, `restart`. After two traps soon after starting, or with
+`noservices` on the kernel's command line, none is started. `halt` and `reboot` ask every program to end, wait up to
+five seconds, and save. More in `docs/services.md`. Do not start BloodOS on a keep drive you do not trust: its
+services come with it.
+
 A machine started with a key starts sshd by itself before the first prompt; `start-sshd` is only needed by
 hand after `kill all`. `scp` and `sftp` work. The host key is made on first start and kept by the keep drive. The forwarded port is open on 127.0.0.1 of the machine running QEMU only.
 

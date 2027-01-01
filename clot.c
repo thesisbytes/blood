@@ -220,7 +220,7 @@ static void irq_init(void){
 }
 
 // ---- hooks for kernel.blood ----
-static u64 restarts; static char brand[49];
+static u64 restarts, soon; static char brand[49];   // soon: traps in a row that came within a minute of the kernel's start
 void hw_outb(u16 p,u8 v){ outb(p,v); }
 u8 hw_inb(u16 p){ return inb(p); }
 void hw_outw(u16 p,u16 v){ __asm__ volatile("outw %0,%1"::"a"(v),"Nd"(p)); }
@@ -323,7 +323,7 @@ u64 hw_info(u32 k){ switch(k){
   case 5: return (u64)font_psf; case 6: return heap_total; case 7: return heap_used; case 8: return restarts;
   case 9: return (u64)klog; case 10: return klog_len; case 11: return (u64)brand; case 12: return now_ns()/1000000;
   case 13: return tsc_hz; case 14: return have_serial||vcon_on; case 15: return fb_rgb; case 16: klog_len=0; return 0;
-  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; case 22: return cmdline; case 23: return vcon_on?1+vcon_keeps:0; case 24: return heap_size; case 25: return heap_mine; case 26: return now_ns()/1000; }
+  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; case 22: return cmdline; case 23: return vcon_on?1+vcon_keeps:0; case 24: return heap_size; case 25: return heap_mine; case 26: return now_ns()/1000; case 27: return soon; }
   return 0; }
 
 static void map_high(u64 a){ a+=KBASE; static u64 pd[512] __attribute__((aligned(4096))), pt3[512] __attribute__((aligned(4096)));
@@ -387,5 +387,5 @@ void boot_main(u32 mbp,u32 magic){
   // A Blood trap unwinds out of kmain and lands here. The kernel clots, and starts again.
   vcon_init();
   snap_take();
-  for(;;){ kmain(); restarts++; const char*m=kblood_last_trap_msg(); if(m) write(2,m,strlen(m)); sputs("[clot] kernel trapped, restarting\n"); if(restarts>1000) die("bled out\n"); snap_back(); }
+  for(;;){ u64 began=now_ns(); kmain(); restarts++; if(now_ns()-began<60000000000ull) soon++; else soon=0; const char*m=kblood_last_trap_msg(); if(m) write(2,m,strlen(m)); sputs("[clot] kernel trapped, restarting\n"); if(restarts>1000) die("bled out\n"); snap_back(); }
 }

@@ -542,6 +542,11 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             if pid == 0 { print(mut con, "usage: kill PID, or kill all (ps lists them)\n") }
             else if signal_to(mut sh.p, pid, 0, 9, true) != 0 { print(mut con, "no process $pid\n") }
         },
+        "services" => print(mut con, services_text(sh.p)),
+        "service" => {
+            let cut = rest.find(" ") ?? rest.len()
+            print(mut con, service_do(mut sh.p, mut con, rest[0..cut].clone(), rest[cut..rest.len()].trim()))
+        },
         "missing" => {
             if sh.p.warned.is_empty() { print(mut con, "no program has asked for a system call that is not there\n") }
             else {
@@ -634,11 +639,13 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         },
         "fault" => Hw.fault(),
         "reboot" => {
+            wind_down(mut con, mut keys, mut sh)
             show(mut con, true)
             Hw.ser_drain()
             Hw.reboot()
         },
         "halt" => {
+            wind_down(mut con, mut keys, mut sh)
             print(mut con, "Safe to power off.\n")
             show(mut con, true)
             Hw.ser_drain()
@@ -688,6 +695,26 @@ fn fresh_line(mut con: Con, line: str) needs { Hw, std.Unsafe } {
     print(mut con, line)
 }
 
+/// Before the machine goes off or starts again: every program is asked to end (SIGTERM) and given up to five
+/// seconds; then the files are saved, whether or not everybody has ended.
+fn wind_down(mut con: Con, mut keys: Keys, mut sh: Shell) needs { Hw, std.Unsafe } {
+    sh.p.services_off = true
+    let pids: Vec<u64> = []
+    for t in sh.p.tasks { if t.used && !t.zombie { pids.push(t.pid) } }
+    if !pids.is_empty() {
+        print(mut con, "asking ${pids.len()} programs to end...\n")
+        for pid in pids { let _ = signal_to(mut sh.p, pid, 0, 15, true) }
+        let until = Hw.info(12) + 5000
+        while Hw.info(12) < until {
+            let live = 0u64
+            for t in sh.p.tasks { if t.used && !t.zombie { live += 1 } }
+            if live == 0 { break }
+            if !sched(mut sh.p, mut con, mut keys, false) { Hw.idle() }
+        }
+    }
+    let _ = save_files(mut sh.p, mut con, true)
+}
+
 /// Never returns by choice. If Blood traps, the boot code starts it again.
 @export("kmain")
 pub fn kmain() {
@@ -725,8 +752,29 @@ pub fn kmain() {
         }
         if sh.p.keep.on || !sh.p.keep.why.is_empty() { paint(mut con, if sh.p.keep.why.is_empty() { DIM } else { RED }, keep_text(sh.p.keep)) }
         // A machine started with a public key starts its SSH server by itself, so a restart needs nobody here.
-        if Hw.info(20) != 0 && sh.p.words.contains("sshkey=") && sh.p.disk.index.contains("/bin/start-sshd") {
-            run(mut con, mut keys, mut sh, "start-sshd")
+        // Programs that start by themselves (/etc/services), the SSH server among them. Not after two traps in a
+        // row that each came within a minute of starting: then one of them may be the reason, and somebody must be
+        // able to get in. "noservices" on the kernel's command line does the same.
+        if Hw.info(20) != 0 {
+            services_load(mut sh.p)
+            if !sh.p.services.is_empty() && (sh.p.words.contains("noservices") || Hw.info(27) >= 2) {
+                sh.p.services_off = true
+                paint(mut con, RED, if Hw.info(27) >= 2 { "No services were started: the kernel trapped twice soon after starting. `services` lists them, `service NAME start` starts one.\n" } else { "No services were started, as asked.\n" })
+            }
+            for i in 0..sh.p.services.len() {
+                if sh.p.services[i].state == 3 { paint(mut con, RED, "[service] ${sh.p.services[i].name} refused: ${sh.p.services[i].why}\n") }
+                else if !sh.p.services_off { service_start(mut sh.p, mut con, i) }
+            }
+            // One that is meant to run once and end (`again no`) is given its time before the first prompt.
+            let until = Hw.info(12) + 30000
+            while Hw.info(12) < until {
+                let busy = false
+                for s in sh.p.services { if s.state == 1 && !s.again { busy = true } }
+                if !busy { break }
+                let _ = sched(mut sh.p, mut con, mut keys, false)
+            }
+        }
+        if Hw.info(20) != 0 && !sh.p.services.is_empty() {
             let _ = save_files(mut sh.p, mut con, true)
         }
         status(mut con)
@@ -754,6 +802,7 @@ pub fn kmain() {
                     cell(mut con, con.x, con.y, 32, if now % 2 == 0 { 0xC0 } else { TEXT })
                 }
                 // Programs left running in the background get their turn while the prompt waits.
+                services_tick(mut sh.p, mut con)
                 if tasks_left(sh.p) == 0 || !sched(mut sh.p, mut con, mut keys, false) { Hw.idle() }
                 continue
             }

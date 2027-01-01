@@ -132,7 +132,10 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
 done
 echo "start-sshd: sshd did not come up."; exit 1
 EOF
-  set -- "$@" /etc/ssh/sshd_config=$W/sshd_config /bin/start-sshd=$W/start-sshd
+  # It is the first of the programs that start by themselves (docs/services.md): once, before the first prompt. Without
+  # a public key it says so in /var/log/sshd.log and ends.
+  printf '%s\n' 'run /bin/start-sshd' 'again no' > $W/sshd.service
+  set -- "$@" /etc/ssh/sshd_config=$W/sshd_config /bin/start-sshd=$W/start-sshd /etc/services/sshd=$W/sshd.service
   # For copying files over SSH: sftp's server side, and scp.
   if is_elf /usr/lib/openssh/sftp-server; then set -- "$@" /usr/lib/openssh/sftp-server=/usr/lib/openssh/sftp-server; fi
   if is_elf "$(readlink -f "$(command -v scp || echo /nonexistent)")"; then set -- "$@" /bin/scp="$(readlink -f "$(command -v scp)")"; fi
