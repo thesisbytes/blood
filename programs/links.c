@@ -38,11 +38,12 @@ static int sym(long seed, long N) {unsigned long s=88172645463325252ul^(seed*265
 
 int main(int argc, char **argv) {
     if (argc > 3 && !strcmp(argv[1], "sym")) return sym(atol(argv[2]), atol(argv[3]));
+    snprintf(top, sizeof top, "/tmp/links.%d", (int)getpid());
     if (argc > 1 && !strcmp(argv[1], "through")) {   // a path through something that is not a folder: what Linux says, call by call
         int right = 0, all = 0; struct stat st; char b[64], *none[] = { 0 };
         #define IS(call, want) do { errno = 0; long r_ = (long)(call); all++; if (r_ == -1 && errno == (want)) right++; else printf("links: through: %s gave %ld, errno %d\n", #call, r_, errno); } while (0)
         #define OK(call) do { errno = 0; long r_ = (long)(call); all++; if (r_ >= 0) right++; else printf("links: through: %s failed, errno %d\n", #call, errno); } while (0)
-        mkdir(at("d"), 0755); put("d/f", "f"); symlink("f", at("d/s")); symlink("loop", at("d/loop")); mkdir(at("d/sub"), 0755); chdir(at("d"));
+        mkdir(top, 0755); mkdir(at("d"), 0755); put("d/f", "f"); symlink("f", at("d/s")); symlink("loop", at("d/loop")); mkdir(at("d/sub"), 0755); chdir(at("d"));
         IS(open("f/", O_RDONLY), ENOTDIR); IS(open("f/x", O_RDONLY), ENOTDIR); IS(open("f/x", O_CREAT | O_WRONLY, 0644), ENOTDIR);
         IS(stat("f/", &st), ENOTDIR); IS(stat("f/.", &st), ENOTDIR); IS(stat("f/..", &st), ENOTDIR); IS(lstat("f/", &st), ENOTDIR); IS(stat("f/x/y", &st), ENOTDIR);
         IS(access("f/", F_OK), ENOTDIR); IS(chmod("f/", 0600), ENOTDIR); IS(truncate("f/", 0), ENOTDIR); IS(readlink("f/", b, sizeof b), ENOTDIR);
@@ -57,12 +58,28 @@ int main(int argc, char **argv) {
         chdir("/"); unlink(at("d/f")); unlink(at("d/s")); unlink(at("d/loop")); rmdir(at("d/sub")); rmdir(at("d")); rmdir(top);
         printf("links: through %d of %d right\n", right, all); return right != all;
     }
+    if (argc > 1 && !strcmp(argv[1], "shut")) {   // a folder closed to the caller: what is in it and what is not get the same answer
+        mkdir(top, 0755); mkdir(at("d"), 0700); mkdir(at("d/dir"), 0755); put("d/f", "f"); symlink("f", at("d/lf")); symlink("dir", at("d/ld")); symlink("loop", at("d/loop")); chmod(top, 0755); fflush(stdout);
+        pid_t who = fork(); if (who == 0) {
+            static const char *first[] = { "f", "dir", "none", "lf", "ld", "loop" }, *then[] = { "", "/", "/x", "/..", "/../.." }; struct stat st; char n[64], b[64]; int told = 0;
+            setgid(1000); setuid(1000); chdir(top);
+            for (int i = 0; i < 6; i++) for (int j = 0; j < 5; j++) {
+                snprintf(n, sizeof n, "d/%s%s", first[i], then[j]);
+                #define SAME(call) do { errno = 0; if ((call) != -1 || errno != EACCES) { if (told++ < 5) printf("links: shut: %s on %s, errno %d\n", #call, n, errno); } } while (0)
+                SAME(stat(n, &st)); SAME(lstat(n, &st)); SAME(open(n, O_RDONLY)); SAME(open(n, O_CREAT | O_WRONLY, 0644)); SAME(access(n, F_OK)); SAME(unlink(n)); SAME(rmdir(n)); SAME(mkdir(n, 0755)); SAME(chdir(n)); SAME(chmod(n, 0777)); SAME(truncate(n, 0));
+                SAME(readlink(n, b, sizeof b)); SAME(rename(n, "/tmp/stolen")); SAME(link(n, "/tmp/stolen")); SAME(symlink("x", n)); char *none[] = { 0 }; SAME(execve(n, none, none));
+            }
+            fflush(stdout); _exit(told > 99 ? 99 : told);
+        }
+        int how; waitpid(who, &how, 0); unlink(at("d/f")); unlink(at("d/lf")); unlink(at("d/ld")); unlink(at("d/loop")); rmdir(at("d/dir")); rmdir(at("d")); rmdir(top);
+        printf("links: shut: %d of 480 answers tell what is in a closed folder\n", WEXITSTATUS(how)); return 0;
+    }
     setvbuf(stdout, 0, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "pair")) { int f = open("/tmp/pair1", O_CREAT | O_WRONLY, 0644); write(f, "p", 1); close(f); printf("links: pair %d\n", link("/tmp/pair1", "/tmp/pair2")); return 0; }
     if (argc > 1 && !strcmp(argv[1], "single")) {   // after the kernel prompt's own rm took /tmp/pair1
         struct stat st; int gone = stat("/tmp/pair1", &st), r = stat("/tmp/pair2", &st); printf("links: single %s\n", gone && !r && st.st_nlink == 1 && st.st_size == 1 && !unlink("/tmp/pair2") ? "right" : "WRONG"); return 0;
     }
-    snprintf(top, sizeof top, "/tmp/links.%d", (int)getpid()); mkdir(top, 0777); mkdir(at("d"), 0777); mkdir(at("e"), 0777);
+    mkdir(top, 0777); mkdir(at("d"), 0777); mkdir(at("e"), 0777);
     if (argc > 3 && !strcmp(argv[1], "rand")) {
         unsigned long s = 88172645463325252ul ^ (strtoul(argv[2], 0, 10) * 2654435761ul), h = 1469598103934665603ul; long n = atol(argv[3]);
         const char *names[6] = { "d/a", "d/b", "d/c", "e/a", "e/b", "e/c" }; int held = -1;

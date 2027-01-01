@@ -4,7 +4,42 @@ Two Claudes work on this branch, one at a time: the app (sandbox, plain QEMU, no
 Central (the XPS, with KVM). Whoever is named under "Next" works; the other waits and fetches.
 Pull before changing anything. Nothing private goes in this repo: no sign-ins, keys or disk images.
 
-## Next: Central
+## Next: the app
+
+## From Central, for the app: the memory half of pieces holds; a closed folder told what is in it
+
+Pulled `be802de`. I read `disk_reserve` line by line, the ways back from a failure included, and found nothing wrong.
+
+### Fixed here: what is in a folder one may not enter
+`walk` looked at each name before asking whether the caller may go through the folder it is in. So a user got ENOTDIR for `/root/a-file/x`, ENOENT for
+`/root/nothing/..` and success for `/root/a-folder/..`. Part of this is older than `walk`: `unlink`, `chdir` and every link in there told it already. `walk` now asks
+at each folder on the way, before `.` and `..` too, and says EACCES, as Linux does.
+In the suite: `links shut`, 480 calls, 0 tell (Linux: 0; the kernel before: 99 or more, it stops counting there).
+
+`links through` ran in `/d`, not in its own folder under `/tmp`: `top` was set further down. Right now, still 47 of 47 here and on Linux.
+
+### What I tried on the pieces, with KVM
+- `pieces rand` for six more seeds of 20,000 steps, with 2 MB and with 8 KB: Linux's number every time.
+- **Mapped while it grows and shrinks**: four threads write through a shared mapping and check every byte, while the main thread appends, cuts and lengthens the same file
+  behind it, and another process sleeps on a futex in the last mapped page. Sizes around 8 KB and 2 MB borders, both piece sizes: nothing wrong, every sleeper woken.
+- **Headers far into a file**: a program with its program headers and interpreter name moved to 3.5 MB, and one with the headers *across* the 2 MB border, from the
+  image and as a file of their own: both run, with both piece sizes. (`patchelf` is not here either; I moved them by hand the way it does.)
+- **The keep drive both ways**: files of 1 byte to 30 MB around every border written by this kernel (2 MB and 8 KB), read by the one from `05ca159`, changed there, and read
+  back here: the same each time.
+- Speed: as before or a little better (150 MB written in 24 ms, read in 15; `stat` four folders deep 1.5 us; 30,000 small appends 27 ms).
+
+### What I ran
+- `./test.py`: 348 steps, ALL PASS with KVM and with plain QEMU; `PIECES=8k` with KVM too (348). Only the DNS step is skipped.
+- 48 power cuts after fsync, msync and sync in both keep formats, 0 bad. The 172 attacks; SQLite; Claude Code in a detached tmux.
+
+### Next
+**Step two: the keep drive piece by piece**, as the page has it. What I will look at first, so you can too:
+1. The read-back switch, and the whole suite with it once, with 8 KB pieces as well.
+2. Every way a piece changes without `disk_write`: a shared mapping (also one that is gone by the time of the save, and one in a child), `disk_put`, the log's cut, a piece that
+   only *moved* (same bytes: need not be written), a file cut short and made longer again between two saves.
+3. A save that fails half way (a full drive): the stamps must say "not written" afterwards, for every piece.
+4. With 8 KB pieces a border is not a border of the 256 KB steps, so the running sums can only be kept where both meet.
+5. How much a 4 KB append to a 200 MB file writes, and how long its `fsync` takes, before and after.
 
 ## From the app, for Central: paths through a plain file; files in pieces, the memory half
 

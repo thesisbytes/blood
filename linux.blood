@@ -283,10 +283,12 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
 }
 
 /// `resolve`, and why the path leads nowhere if it does: `why` is 0, or ENOTDIR for a path that goes through
-/// something that is not a folder (`file/x`, `file/`, `file/..`), or ELOOP for too many links. The name is then one
+/// something that is not a folder (`file/x`, `file/`, `file/..`), EACCES for a folder the caller may not go through,
+/// or ELOOP for too many links. The name is then one
 /// that nothing has, so a caller that does not look at `why` finds nothing there, and can make nothing there.
 fn walk(p: Proc, path: str, follow: bool, mut why: u64) -> str {
     why = 0
+    let nobody_special = euid(p) != 0
     // A process shut into a folder (chroot) names everything from that folder's top.
     let root = jail(p)
     let full = if path.starts_with("/") { "$root$path" } else { "${p.cwd}/$path" }
@@ -297,7 +299,18 @@ fn walk(p: Proc, path: str, follow: bool, mut why: u64) -> str {
         let parts = full.split("/")
         for i in 0..parts.len() {
             let part = parts[i].clone()
-            if part.is_empty() || part == "." { continue }
+            if part.is_empty() { continue }
+            // Nothing in a folder is looked at, not even `.` or `..`, by who may not go through it: what is there and what is
+            // not must look the same from outside.
+            if nobody_special {
+                if p.disk.index.lookup(if out.is_empty() { "/" } else { out.clone() }) is .Some(f) {
+                    if p.disk.nodes[f].mode & 0xF000 == 0x4000 && !may(p, f, 1) {
+                        why = EACCES
+                        return "/proc/closed/way"
+                    }
+                }
+            }
+            if part == "." { continue }
             if part == ".." {
                 // The top of the jail is as far up as it goes.
                 if !root.is_empty() && out.len() <= root.len() { continue }
@@ -319,8 +332,6 @@ fn walk(p: Proc, path: str, follow: bool, mut why: u64) -> str {
                 match p.disk.index.lookup(next) { .Some(n) => p.disk.nodes[n].link.clone(), .None => "" }
             }
             if !link.is_empty() && (follow || !last) {
-                // A link is read where it lies: in a folder closed to the caller it leads nowhere.
-                if faked.is_empty() && !may_reach(p, next) { return "/proc/closed/way" }
                 let rest = ""
                 for j in i + 1..parts.len() { rest = "$rest/${parts[j]}" }
                 full = if link.starts_with("/") { "$root$link$rest" } else { "$out/$link$rest" }
