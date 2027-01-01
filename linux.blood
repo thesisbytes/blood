@@ -228,7 +228,8 @@ fn proc_link(p: Proc, path: str) -> str {
         .Sink => "/dev/null",
         .PipeR | .PipeW => "pipe:[${p.tasks[k].fds[fd].node}]",
         .Sock | .Net => "socket:[${p.tasks[k].fds[fd].node}]",
-        _ => "",
+        .Closed => "",
+        _ => "anon_inode:[event]",
     }
 }
 
@@ -369,7 +370,7 @@ fn proc_file(p: Proc, path: str) -> Option<str> needs { Hw, std.Unsafe } {
                 let a = hex(v.start)
                 let b = hex(v.end)
                 let what = if v.end == STACK_TOP { " [stack]" } else if v.node != NONE && v.node < p.disk.nodes.len() && !p.disk.nodes[v.node].path.is_empty() { " ${p.disk.nodes[v.node].path}" } else { "" }
-                s.push("${a[2..a.len()]}-${b[2..b.len()]} $r$w$x${if v.shared { "s" } else { "p" }} 00000000 00:00 0$what\n")
+                s.push("${a[2..a.len()]}-${b[2..b.len()]} $r$w$x${if v.shared { "s" } else { "p" }} ${hex(v.off)[2..hex(v.off).len()]} 00:00 0$what\n")
             }
             .Some(s)
         },
@@ -1285,7 +1286,8 @@ fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, from: u64) ->
             let n = p.fds[fd].node
             let pos = if p.fds[fd].flags & 0x400 != 0 { p.disk.nodes[n].size } else if from != NONE { from } else { p.cells[p.fds[fd].cell] }
             if pos >> 63 == 1 { return fault_code(EINVAL) }
-            let r = disk_write(mut p.disk, n, pos, at, len)
+            let log = log_of(p, n)
+            let r = if log != NONE { log_write(mut p, log, at, len) } else { disk_write(mut p.disk, n, pos, at, len) }
             if r >> 63 == 0 && from == NONE { p.cells[p.fds[fd].cell] = pos + r }
             r
         },
@@ -2289,6 +2291,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if is_dir(p.disk, node) { return fault_code(EISDIR) }
             if b >> 63 == 1 { return fault_code(EINVAL) }
             if !may_reach(p, full) || !may(p, node, 2) { return fault_code(EACCES) }
+            if log_too_long(p, node, b) { return fault_code(EFBIG) }
             disk_resize(mut p.disk, node, b)
         },
         77 | 285 => {
@@ -2299,11 +2302,13 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             let node = p.fds[a].node
             if n == 77 {
                 if b >> 63 == 1 { return fault_code(EINVAL) }
+                if log_too_long(p, node, b) { return fault_code(EFBIG) }
                 return disk_resize(mut p.disk, node, b)
             }
             // fallocate(fd, mode, offset, length): only plain "make room" is supported.
             if b != 0 { return fault_code(95) }
             if c >> 62 != 0 || d >> 62 != 0 { return fault_code(EFBIG) }
+            if log_too_long(p, node, c + d) { return fault_code(EFBIG) }
             if c + d > p.disk.nodes[node].size { disk_resize(mut p.disk, node, c + d) } else { 0 }
         },
         82 => {
@@ -2979,7 +2984,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     }
     let pid = p.next_tid
     p.next_tid += 1
-    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "", nofile: 20000, nofile_max: 20000, cmd: "", cpu: 0, born: Hw.info(12), port: 0 }
+    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "", nofile: 20000, nofile_max: 20000, cmd: "", cpu: 0, born: Hw.info(12), port: 0, svc: 0 }
     // Any free place but the one whose things are loaded right now: switching away must put those back there.
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && i != p.task && k == NONE { k = i } }

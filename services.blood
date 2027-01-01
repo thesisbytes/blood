@@ -11,7 +11,9 @@ const LOG_MOST: u64 = 1048576
 
 /// `state` 0: not started. 1: running as `pid`. 2: to be started at `next`. 3: its file was refused (`why`).
 /// 4: stopped by hand. 5: ended, and not to be started again. `quick`: how many times in a row it ended within 10
-/// seconds of its start. `kick`: start it again at once when it ends (a restart by hand).
+/// seconds of its start. `kick`: start it again at once when it ends (a restart by hand). `ask`: tell everything that
+/// belongs to it to end; what is still there at `end_at` is ended by force. `hand`: started by hand, so it is looked
+/// after also when services are off. `log`: the file it prints to.
 struct Service {
     name: str
     run: Vec<str>
@@ -28,12 +30,16 @@ struct Service {
     quick: u64
     failing: bool
     kick: bool
+    ask: bool
+    end_at: u64
+    hand: bool
+    log: u64
     status: u64
     why: str
 }
 
 fn svc_refused(name: str, why: str) -> Service {
-    Service { name: name.clone(), run: [], user: "root", uid: 0, gid: 0, dir: "/", again: true, port: 0, pid: 0, state: 3, since: 0, next: 0, quick: 0, failing: false, kick: false, status: 0, why: why.clone() }
+    Service { name: name.clone(), run: [], user: "root", uid: 0, gid: 0, dir: "/", again: true, port: 0, pid: 0, state: 3, since: 0, next: 0, quick: 0, failing: false, kick: false, ask: false, end_at: 0, hand: false, log: NONE, status: 0, why: why.clone() }
 }
 
 fn svc_name_ok(name: str) -> bool {
@@ -80,7 +86,13 @@ fn svc_read(p: Proc, name: str, n: u64) -> Service needs { std.Unsafe } {
                 s.run = []
                 for w in value.split(" ") { if !w.is_empty() { s.run.push(w.clone()) } }
                 if s.run.is_empty() || s.run.len() > 64 || !s.run[0].starts_with("/") { return svc_refused(name, "run wants a program by its full path, and at most 64 words") }
+                // Through links, as /bin/sleep is one to busybox. Only whether it is there: starting it checks who may.
                 let prog = p.disk.index.lookup(s.run[0]) ?? NONE
+                for _ in 0..16 {
+                    if prog == NONE || p.disk.nodes[prog].link.is_empty() { break }
+                    let to = p.disk.nodes[prog].link.clone()
+                    prog = p.disk.index.lookup(if to.starts_with("/") { to } else { "${parent_of(p.disk.nodes[prog].path)}/$to" }) ?? NONE
+                }
                 if prog == NONE || p.disk.nodes[prog].mode & 0xF000 != 0x8000 { return svc_refused(name, "its program is not there: ${s.run[0]}") }
             },
             "user" => {
@@ -154,7 +166,7 @@ fn svc_folder(mut p: Proc, path: str) -> u64 needs { Hw } {
     n
 }
 
-/// The log of a service: a plain file of root's in /var/log, made if missing, started over when it is too long.
+/// The log of a service: a plain file of root's in /var/log, made if missing.
 /// Returns its node, or NONE if something else sits where it should be.
 fn svc_log(mut p: Proc, name: str) -> u64 needs { Hw, std.Unsafe } {
     if svc_folder(mut p, "/var") == NONE || svc_folder(mut p, "/var/log") == NONE { return NONE }
@@ -166,24 +178,79 @@ fn svc_log(mut p: Proc, name: str) -> u64 needs { Hw, std.Unsafe } {
         return n
     }
     if p.disk.nodes[n].mode & 0xF000 != 0x8000 || !svc_roots(p.disk, n) { return NONE }
-    if p.disk.nodes[n].size >= LOG_MOST {
-        // The full one becomes NAME.log.1, if that is a plain file of root's or not there; either way this one starts over.
-        let old = "$path.1"
+    n
+}
+
+/// Which service has file `n` as its log, or NONE.
+fn log_of(p: Proc, n: u64) -> u64 {
+    for i in 0..p.services.len() { if p.services[i].log == n && p.disk.nodes[n].path == "/var/log/${p.services[i].name}.log" { return i } }
+    NONE
+}
+
+/// Every write to a service's log comes through here: always at its end, and never past LOG_MOST. When it is full,
+/// its end becomes NAME.log.1 and it starts over. Of one write longer than a whole log, the end is kept.
+fn log_write(mut p: Proc, i: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
+    let n = p.services[i].log
+    let size = p.disk.nodes[n].size
+    if size + least(len, LOG_MOST) > LOG_MOST {
+        let old = "/var/log/${p.services[i].name}.log.1"
         let o = p.disk.index.lookup(old) ?? NONE
         if o == NONE { o = disk_create(mut p.disk, old, 0x81A0, "") }
+        let keep = least(size, LOG_MOST)
         if o >> 63 == 0 && p.disk.nodes[o].mode & 0xF000 == 0x8000 && svc_roots(p.disk, o) && disk_resize(mut p.disk, o, 0) == 0 {
-            let _ = disk_write(mut p.disk, o, 0, p.disk.nodes[n].data, p.disk.nodes[n].size)
+            let _ = disk_write(mut p.disk, o, 0, p.disk.nodes[n].data + (size - keep), keep)
         }
         let _ = disk_resize(mut p.disk, n, 0)
     }
+    let most = least(len, LOG_MOST)
+    let r = disk_write(mut p.disk, n, p.disk.nodes[n].size, at + (len - most), most)
+    if r >> 63 == 1 { r } else { len }
+}
+
+/// A service's log cannot be made longer than it may get, by any call.
+fn log_too_long(p: Proc, n: u64, size: u64) -> bool { size > LOG_MOST && log_of(p, n) != NONE }
+
+/// How much of what belongs to service `i` still runs.
+fn svc_live(p: Proc, i: u64) -> u64 {
+    let n = 0u64
+    for t in p.tasks { if t.used && !t.zombie && t.svc == i + 1 { n += 1 } }
     n
+}
+
+fn svc_signal(mut p: Proc, i: u64, sig: u64) {
+    let pids: Vec<u64> = []
+    for t in p.tasks { if t.used && !t.zombie && t.svc == i + 1 { pids.push(t.pid) } }
+    for pid in pids { let _ = signal_to(mut p, pid, 0, sig, true) }
+}
+
+/// Reads the file of service `i` again, so that a changed one counts from the next start. False: it is refused now.
+fn svc_again(mut p: Proc, i: u64) -> bool needs { std.Unsafe } {
+    let name = p.services[i].name.clone()
+    let n = p.disk.index.lookup("/etc/services/$name") ?? NONE
+    let dir = p.disk.index.lookup("/etc/services") ?? NONE
+    let s = if n == NONE || dir == NONE || !svc_name_ok(name) { svc_refused(name, "its file is gone") } else if !is_dir(p.disk, dir) || !svc_roots(p.disk, dir) { svc_refused(name, "/etc/services is not root's alone to write") } else { svc_read(p, name, n) }
+    if s.state == 3 {
+        p.services[i].state = 3
+        p.services[i].why = s.why.clone()
+        return false
+    }
+    p.services[i].run = s.run.clone()
+    p.services[i].user = s.user.clone()
+    p.services[i].uid = s.uid
+    p.services[i].gid = s.gid
+    p.services[i].dir = s.dir.clone()
+    p.services[i].again = s.again
+    p.services[i].port = s.port
+    true
 }
 
 /// Starts service `i` as a process of its own, in the background: nothing about the program in front changes.
 fn service_start(mut p: Proc, mut con: Con, i: u64) needs { Hw, std.Unsafe } {
     let now = Hw.info(12)
     let name = p.services[i].name.clone()
+    if !svc_again(mut p, i) { return }
     let log = svc_log(mut p, name)
+    p.services[i].log = log
     if log == NONE {
         p.services[i].state = 3
         p.services[i].why = "its log cannot be written: /var/log/$name.log, or a folder above it, is not a plain thing of root's"
@@ -204,7 +271,7 @@ fn service_start(mut p: Proc, mut con: Con, i: u64) needs { Hw, std.Unsafe } {
     let uid = p.services[i].uid
     let gid = p.services[i].gid
     let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: p.services[i].dir.clone(), mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0,
-                       ruid: uid, euid: uid, suid: uid, rgid: gid, egid: gid, sgid: gid, root: "", nofile: 20000, nofile_max: 20000, cmd: "", cpu: 0, born: now, port: p.services[i].port }
+                       ruid: uid, euid: uid, suid: uid, rgid: gid, egid: gid, sgid: gid, root: "", nofile: 20000, nofile_max: 20000, cmd: "", cpu: 0, born: now, port: p.services[i].port, svc: i + 1 }
     let k = NONE
     for j in 0..p.tasks.len() { if !p.tasks[j].used && j != p.task && k == NONE { k = j } }
     if k == NONE {
@@ -251,10 +318,13 @@ fn service_start(mut p: Proc, mut con: Con, i: u64) needs { Hw, std.Unsafe } {
 fn service_ended(mut p: Proc, mut con: Con, pid: u64, status: u64) needs { Hw, std.Unsafe } {
     let now = Hw.info(12)
     for i in 0..p.services.len() {
-        if p.services[i].pid != pid || p.services[i].state == 3 { continue }
+        if p.services[i].pid != pid || pid == 0 { continue }
         p.services[i].pid = 0
         p.services[i].status = status
         if p.services[i].state == 4 { continue }
+        // What it leaves behind would hold its port and its files against the next one. A service that ends on purpose
+        // and leaves its work to others (sshd's starter) says `again no`.
+        if p.services[i].again || p.services[i].kick { p.services[i].ask = true }
         if p.services[i].kick {
             p.services[i].state = 2
             p.services[i].next = now
@@ -279,17 +349,24 @@ fn service_ended(mut p: Proc, mut con: Con, pid: u64, status: u64) needs { Hw, s
     }
 }
 
-/// Starts what is due. Called whenever nothing is in the middle of a system call.
+/// Starts what is due, and ends what was told to. Called whenever nothing is in the middle of a system call.
 fn services_tick(mut p: Proc, mut con: Con) needs { Hw, std.Unsafe } {
-    if p.services.is_empty() || p.services_off { return }
+    if p.services.is_empty() { return }
     let now = Hw.info(12)
     for i in 0..p.services.len() {
-        if p.services[i].state == 2 && now >= p.services[i].next { service_start(mut p, mut con, i) }
-    }
-    // A running service's log is started over when it gets too long.
-    if now >= p.services_looked + 100 {
-        p.services_looked = now
-        for i in 0..p.services.len() { if p.services[i].state == 1 { let _ = svc_log(mut p, p.services[i].name.clone()) } }
+        if p.services[i].ask {
+            p.services[i].ask = false
+            p.services[i].end_at = now + 5000
+            svc_signal(mut p, i, 15)
+        }
+        if p.services[i].end_at != 0 {
+            if svc_live(p, i) == 0 { p.services[i].end_at = 0 } else if now >= p.services[i].end_at {
+                p.services[i].end_at = now + 1000
+                svc_signal(mut p, i, 9)
+            }
+        }
+        // Not before the last of the old one is gone.
+        if p.services[i].state == 2 && now >= p.services[i].next && p.services[i].end_at == 0 && (!p.services_off || p.services[i].hand) { service_start(mut p, mut con, i) }
     }
 }
 
@@ -297,13 +374,15 @@ fn services_text(p: Proc) -> str needs { Hw } {
     if p.services.is_empty() { return "no services: /etc/services has none\n" }
     let now = Hw.info(12)
     let out = if p.services_off { "services are not being started by themselves (service NAME start starts one)\n" } else { "" }
-    for s in p.services {
+    for i in 0..p.services.len() {
+        let s = p.services[i]
+        let live = svc_live(p, i)
         let what = match s.state {
             1 => "running, pid ${s.pid}, for ${(now - s.since) / 1000} s",
             2 => if s.failing { "FAILING: it keeps ending right after it starts; next try in ${if s.next > now { (s.next - now) / 1000 } else { 0 }} s" } else { "to be started again" },
             3 => "REFUSED: ${s.why}",
-            4 => "stopped by hand",
-            5 => "ended with status ${(s.status >> 8) & 255}, not to be started again",
+            4 => if live > 0 { "stopping, $live still there" } else { "stopped by hand" },
+            5 => if live > 0 { "running: its start is done, $live of its programs are there" } else { "ended with status ${(s.status >> 8) & 255}, not to be started again" },
             _ => "not started",
         }
         out = "$out  ${s.name}: $what\n"
@@ -313,30 +392,45 @@ fn services_text(p: Proc) -> str needs { Hw } {
 
 /// `service NAME stop|start|restart`. Returns what to say.
 fn service_do(mut p: Proc, mut con: Con, name: str, what: str) -> str needs { Hw, std.Unsafe } {
+    if what != "stop" && what != "start" && what != "restart" { return "usage: service NAME stop, start or restart\n" }
     let i = NONE
     for j in 0..p.services.len() { if p.services[j].name == name { i = j } }
+    if i == NONE && what != "stop" && svc_name_ok(name) && p.disk.index.contains("/etc/services/$name") && p.services.len() < 64 {
+        // A file that was not there when the machine started.
+        i = p.services.len()
+        let s = svc_refused(name, "")
+        s.state = 0
+        p.services.push(move s)
+    }
     if i == NONE { return "no such service: $name (services lists them)\n" }
-    if p.services[i].state == 3 { return "$name was refused: ${p.services[i].why}\n" }
-    let running = p.services[i].state == 1
-    match what {
-        "stop" => {
-            p.services[i].state = 4
-            if running { let _ = signal_to(mut p, p.services[i].pid, 0, 15, true) }
-            "$name: stopped\n"
-        },
-        "start" => {
-            if running { return "$name is running already\n" }
-            p.services[i].quick = 0
-            p.services[i].failing = false
-            service_start(mut p, mut con, i)
-            if p.services[i].state == 1 { "$name: started, pid ${p.services[i].pid}\n" } else { "$name: not started\n" }
-        },
-        "restart" => {
-            if !running { return service_do(mut p, mut con, name, "start") }
-            p.services[i].kick = true
-            let _ = signal_to(mut p, p.services[i].pid, 0, 15, true)
-            "$name: told to end; it is started again when it has\n"
-        },
-        _ => "usage: service NAME stop, start or restart\n",
+    let live = svc_live(p, i)
+    let running = p.services[i].state == 1 || (p.services[i].state == 5 && live > 0)
+    if what == "stop" {
+        if p.services[i].state == 3 && live == 0 { return "$name was refused: ${p.services[i].why}\n" }
+        p.services[i].state = 4
+        p.services[i].kick = false
+        if live == 0 { return "$name: stopped\n" }
+        p.services[i].ask = true
+        return "$name: told to end; what is still there in 5 seconds is ended by force\n"
+    }
+    if what == "start" && running { return "$name is running already\n" }
+    p.services[i].quick = 0
+    p.services[i].failing = false
+    p.services[i].hand = true
+    if live > 0 {
+        // The old one goes first. While its own program is there, its end is what starts the next.
+        p.services[i].ask = true
+        if p.services[i].state == 1 { p.services[i].kick = true } else {
+            p.services[i].state = 2
+            p.services[i].next = Hw.info(12)
+            if p.services[i].pid != 0 { p.services[i].kick = true }
+        }
+        return "$name: told to end; it is started again when it has\n"
+    }
+    service_start(mut p, mut con, i)
+    match p.services[i].state {
+        1 => "$name: started, pid ${p.services[i].pid}\n",
+        3 => "$name was refused: ${p.services[i].why}\n",
+        _ => "$name: not started yet, it is tried again\n",
     }
 }

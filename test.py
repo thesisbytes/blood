@@ -159,7 +159,7 @@ if len(specs) == len(PROGS):
     # Programs that start by themselves (docs/services.md): good ones, one that keeps ending, one that floods its log, one that is
     # not root on a port of its own, and files a hostile hand might leave in /etc/services. None of it may trap, and the prompt answers.
     os.makedirs("build/t/services", exist_ok=True)
-    files = {"stay": "run /bin/svc stay\n", "quit": "run /bin/svc quit\n", "flood": "run /bin/svc flood\n", "linked": "run /bin/svc stay\n",
+    files = {"stay": "run /bin/svc stay\n", "quit": "run /bin/svc quit\n", "flood": "run /bin/svc flood\n", "big": "run /bin/svc big\n", "deaf": "run /bin/svc deaf\n", "left": "run /bin/svc left\n", "linked": "run /bin/svc stay\n",
              "web": "# not root, one low port\nrun /bin/svc port 80\nuser nobody\nport 80\ndir /tmp\n", "norun": "user root\n", "gone": "run /bin/nothere\n",
              "long": "run /bin/svc stay " + "x" * 100000 + "\n", "who": "run /bin/svc stay\nuser whoever\n", "key": "run /bin/svc stay\nnice 5\n",
              "bytes": "run /bin/svc stay\n\x01\n", "UPPER": "run /bin/svc stay\n"}
@@ -174,9 +174,15 @@ if len(specs) == len(PROGS):
                   ("services", b"linked: REFUSED: its log cannot be written"), ("services", b"norun: REFUSED: it has no run line"), ("services", b"gone: REFUSED: its program is not there"),
                   ("services", b"long: REFUSED: it is empty or longer"), ("services", b"who: REFUSED: user must be"), ("services", b"key: REFUSED: a line it does not know: nice"),
                   ("services", b"bytes: REFUSED: it holds bytes"), ("services", b"UPPER: REFUSED: its name"),
-                  ("service stay stop", b"stay: stopped"), ("svc wait 1", b"svc: waited"), ("services", b"stay: stopped by hand"), ("service stay start", b"stay: started"),
+                  ("service stay stop", b"stay: told to end"), ("svc wait 1", b"svc: waited"), ("services", b"stay: stopped by hand"), ("service stay start", b"stay: started"),
                   ("service stay restart", b"told to end"), ("svc wait 2", b"svc: waited"), ("cat /var/log/stay.log", b"svc: asked to end"), ("services", b"stay: running"),
-                  ("service nobody stop", b"no such service"), ("service stay dance", b"usage: service"),
+                  ("service nobody stop", b"no such service"),
+                  ("svc logs big", b"svc: log short, the one before kept"), ("cat /var/log/big.log", b"svc: longer refused"),
+                  # Stop means stopped, also for one that does not hear it; and what one leaves behind does not keep the next from starting.
+                  ("service deaf stop", b"deaf: told to end"), ("services", b"deaf: stopping, 1 still there"), ("svc wait 7", b"svc: waited"), ("services", b"deaf: stopped by hand"), ("service deaf start", b"deaf: started"),
+                  ("cat /var/log/left.log", b"left has the port\r\nsvc: left has the port"),
+                  # A file written while the machine runs, and one changed: both count from the next start.
+                  ("write /etc/services/later run /bin/svc stay", b""), ("service later start", b"later: started"), ("write /etc/services/later run /bin/nothere", b""), ("service later stop", b"told to end"), ("svc wait 1", b"svc: waited"), ("service later start", b"later was refused: its program is not there"), ("service stay dance", b"usage: service"),
                   # After a trap they are all back. After a second trap soon after, none is started, so that somebody can get in.
                   ("trap", b"clotted, and restarted"), ("svc wait 2", b"svc: waited"), ("services", b"stay: running"),
                   ("trap", b"No services were started: the kernel trapped twice"), ("services", b"stay: not started"), ("service stay start", b"stay: started"), ("services", b"stay: running")])

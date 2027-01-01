@@ -110,8 +110,14 @@ What differs from the proposal above:
 - **No `log` line.** The log is always `/var/log/NAME.log`. The kernel opens it as root, so where it is must not be
   something a file can choose. `/var` and `/var/log` must be real folders of root's that nobody else can write, and
   the log a plain file of root's; otherwise the service is refused. A link somebody put there is never followed.
-- **The log has a limit.** At 1 MB it is copied to `NAME.log.1` and started over; checked ten times a second, so a
-  program printing flat out can overshoot by what it prints in that time.
+- **The log has a limit.** Every write to it goes through the kernel's own rule: at its end, and at 1 MB it is copied to
+  `NAME.log.1` and started over. It is never longer, also after one write of 200 MB.
+- **What a service starts belongs to it**, children and their children. `stop` and `restart` send all of them SIGTERM and after
+  5 seconds SIGKILL. When a service with `again yes` ends, what it left is ended too, before the next one starts: it would
+  hold the port. So such a service stays in front; one that leaves its work to others says `again no`.
+  Root taking a terminal of its own (somebody signing in through sshd) belongs to no service any more: stopping sshd
+  leaves who is in alone.
+- **The file is read again at every start**, so a new or changed one needs no restart of the machine: `service NAME start`.
 - **`port N`** lets a service that is not root listen on exactly that one port below 1024. Its children inherit that.
 - **`user`** is root, nobody or sshd: the three names the system knows.
 - **A way in.** After two traps in a row that each came within a minute of the kernel starting, no service is

@@ -84,6 +84,22 @@ fn pty_new(mut p: Proc, how: u64) -> u64 {
 /// Makes terminal `i` the caller's controlling terminal, the one /dev/tty means and Ctrl-C comes from.
 fn pty_control(mut p: Proc, i: u64) {
     p.tasks[p.task].ctty = i + 1
+    // Root taking a terminal of its own is somebody signing in (sshd): no longer a part of the service that let them in,
+    // so stopping sshd leaves who is in, and what they started, alone.
+    if euid(p) == 0 {
+        p.tasks[p.task].svc = 0
+        p.tasks[p.task].port = 0
+        // The same for whoever holds the other end: their connection runs through it.
+        for k in 0..p.tasks.len() {
+            if k == p.task || !p.tasks[k].used || p.tasks[k].svc == 0 || p.tasks[k].euid != 0 { continue }
+            let holds = false
+            for f in p.tasks[k].fds { match f.kind { .PtyM => if f.node == i { holds = true }, _ => {} } }
+            if holds {
+                p.tasks[k].svc = 0
+                p.tasks[k].port = 0
+            }
+        }
+    }
     p.ptys[i].sid = p.tasks[p.task].sid
     p.ptys[i].fg = p.tasks[p.task].pgid
 }
