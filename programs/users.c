@@ -46,6 +46,7 @@ static void names(void) {
     f = open("/tmp/users.mine", O_CREAT | O_WRONLY, 0600); check("/tmp is open", f >= 0); close(f); unlink("/tmp/users.mine");
 }
 
+static char pts[64];
 static int powerless(void) {
     check("dropping to a user", setgid(1000) == 0 && setuid(1000) == 0 && getuid() == 1000 && geteuid() == 1000 && getgid() == 1000);
     check("no way back to root", denied(setuid(0)) && denied(seteuid(0)) && denied(setresuid(0, 0, 0)) && denied(setreuid(0, 0)) && denied(setgid(0)) && geteuid() == 1000);
@@ -62,6 +63,7 @@ static int powerless(void) {
     check("a shared folder takes the user's file, and it is the user's", f >= 0 && fstat(f, &st) == 0 && st.st_uid == 1000); close(f);
     check("in a sticky folder, root's file stays", denied(unlink(in("drop/roots"))) && denied(rename(in("drop/mine"), in("drop/roots"))));
     check("the user's own file can go", unlink(in("drop/mine")) == 0);
+    check("root's terminal cannot be opened by its name", pts[0] == 0 || denied(open(pts, O_RDWR | O_NOCTTY)));
     check("chroot is root's", denied(chroot(in("jail"))));
     int s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_port = htons(81);
     check("ports under 1024 are root's", s < 0 || denied(bind(s, (struct sockaddr *)&a, sizeof a))); if (s >= 0) close(s);
@@ -91,6 +93,9 @@ int main(void) {
     mkdir(D, 0755); mkdir(in("private"), 0700); mkdir(in("drop"), 01777); chmod(in("drop"), 01777); mkdir(in("jail"), 0755);
     put(in("secret"), 0600); put(in("public"), 0644); put(in("private/f"), 0644); put(in("private/his"), 0666); chown(in("private/his"), 1000, 1000); symlink("f", in("private/l")); put(in("drop/roots"), 0644); put(in("jail/in"), 0644);
     symlink("/etc", in("jail/out"));
+    // A terminal of root's: the powerless user must not be able to open it and read what is typed there.
+    int pm = posix_openpt(O_RDWR | O_NOCTTY);
+    if (pm >= 0 && grantpt(pm) == 0 && unlockpt(pm) == 0 && ptsname(pm)) snprintf(pts, sizeof pts, "%s", ptsname(pm));
     int st, failed = 0, checks = 0;
     for (int part = 0; part < 2; part++) {
         int pp[2]; pipe(pp);

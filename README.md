@@ -95,8 +95,8 @@ the one public key the machine is started with; no key of any kind is on `disk.i
     blood> start-sshd
     (from the same machine)  ssh -p 2222 root@127.0.0.1
 
-The host key is made on first start and kept by the keep drive. sshd keeps running behind the prompt; `kill all`
-stops everything. The forwarded port is open on 127.0.0.1 of the machine running QEMU only.
+A machine started with a key starts sshd by itself before the first prompt; `start-sshd` is only needed by
+hand after `kill all`. `scp` and `sftp` work. The host key is made on first start and kept by the keep drive. The forwarded port is open on 127.0.0.1 of the machine running QEMU only.
 
 Not yet: IPv6, sendfile (refused, so programs fall back to read and write). The `blood>`
 prompt takes lines up to 4000 characters, several `NAME=value` in front, and `#!` scripts by path.

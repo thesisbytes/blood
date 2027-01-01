@@ -69,6 +69,10 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "careless")) return careless();
     if (argc > 1 && !strcmp(argv[1], "console")) return console();
     if (argc > 1 && !strcmp(argv[1], "timing")) return timing();
+    if (argc > 1 && !strcmp(argv[1], "bigwrite")) {   // one write of 100,000 bytes to the terminal must put out all of them
+        static char big[100000]; for (int i = 0; i < 100000; i++) big[i] = i % 64 == 63 ? '\n' : '.';
+        long w = write(1, big, sizeof big); printf("\nbigwrite: wrote %ld of 100000\n", w); return w != 100000;
+    }
     setvbuf(stdout, 0, _IONBF, 0);
     char b[256]; int st;
     int m = posix_openpt(O_RDWR | O_NOCTTY);

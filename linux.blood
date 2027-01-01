@@ -58,6 +58,8 @@ struct Thread {
     alt_sp: u64
     alt_size: u64
     task: u64
+    /// Bytes a long write to the console has already put out, while it waits to put out the rest.
+    carry: u64
 }
 
 struct Proc {
@@ -117,6 +119,8 @@ struct Proc {
     rows: u64
     cols: u64
     unanswered: u64
+    /// Keys typed while a program ran and never read by it: the prompt takes them next, as a shell would.
+    ahead: Vec<u8>
     /// The console's VMIN and VTIME: how many bytes a raw read waits for, and for how many tenths of a second.
     vmin: u64
     vtime: u64
@@ -841,7 +845,13 @@ fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Uns
         }
     }
     if path == "/dev/ptmx" || path == "/dev/pts/ptmx" { return pty_new(mut p, how) }
-    if pty_named(p, path) != NONE { return pty_slave(mut p, pty_named(p, path), how) }
+    if pty_named(p, path) != NONE {
+        // Someone else's terminal is not to be read: its owner and mode decide, as for a file.
+        if !pty_may(p, pty_named(p, path), how) { return fault_code(EACCES) }
+        return pty_slave(mut p, pty_named(p, path), how)
+    }
+    // The console itself is root's. A process's own terminal, as /dev/tty, is always its to open.
+    if path == "/dev/console" && euid(p) != 0 { return fault_code(EACCES) }
     if path == "/dev/tty" {
         // The caller's own terminal, whichever that is.
         let mine = p.tasks[p.task].ctty
@@ -1047,7 +1057,12 @@ fn stat_path(mut p: Proc, raw: str, at: u64, follow: bool, wide: bool) -> u64 ne
         return put_stat(mut p, at, 0x21B6, 0, ino, p.boot_time, wide)
     }
     if path == "/dev/pts" || path == "/dev" { return put_stat(mut p, at, 0x41ED, 0, 9002, p.boot_time, wide) }
-    if pty_named(p, path) != NONE { return put_stat(mut p, at, 0x2190, 0, 9100 + pty_named(p, path), p.boot_time, wide) }
+    if pty_named(p, path) != NONE {
+        let i = pty_named(p, path)
+        let r = put_stat(mut p, at, 0x2000 | p.ptys[i].mode, 0, 9100 + i, p.boot_time, wide)
+        if r == 0 { put_owner(at, wide, p.ptys[i].uid, p.ptys[i].gid) }
+        return r
+    }
     fault_code(ENOENT)
 }
 
@@ -1063,7 +1078,12 @@ fn stat_fd(mut p: Proc, fd: u64, at: u64, wide: bool) -> u64 needs { Hw, std.Uns
         .Console => put_stat(mut p, at, 0x21B6, 0, 9005, p.boot_time, wide),
         .Sink => put_stat(mut p, at, 0x21B6, 0, if p.fds[fd].node == 1 { 9006 } else { 9001 }, p.boot_time, wide),
         .PtyM => put_stat(mut p, at, 0x21B6, 0, 9007, p.boot_time, wide),
-        .PtyS => put_stat(mut p, at, 0x2190, 0, 9100 + p.fds[fd].node, p.boot_time, wide),
+        .PtyS => {
+            let i = p.fds[fd].node
+            let r = put_stat(mut p, at, 0x2000 | p.ptys[i].mode, 0, 9100 + i, p.boot_time, wide)
+            if r == 0 { put_owner(at, wide, p.ptys[i].uid, p.ptys[i].gid) }
+            r
+        },
         .Sock | .Net => put_stat(mut p, at, 0xC1FF, 0, 9003, p.boot_time, wide),
         .PipeR | .PipeW => put_stat(mut p, at, 0x1180, 0, 9004, p.boot_time, wide),
         _ => put_stat(mut p, at, 0x8124, 0, 9000, p.boot_time, wide),
@@ -1319,7 +1339,7 @@ fn spawn_thread(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u
     if how & 0x1000000 != 0 { let _ = store32(mut p, child_tid, tid) }
     let t = Thread {
         ctx, tid, state: 0, addr: 0, until: 0, clear_tid: if how & 0x200000 != 0 { child_tid } else { 0 },
-        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, lent: false, alt_sp: 0, alt_size: 0, task: p.task,
+        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, lent: false, carry: 0, alt_sp: 0, alt_size: 0, task: p.task,
     }
     for i in 0..p.threads.len() {
         if p.threads[i].state == 3 {
@@ -1461,7 +1481,28 @@ fn msg_io(mut p: Proc, mut con: Con, fd: u64, hdr: u64, flags: u64, send: bool) 
 fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 needs { Hw, std.Unsafe } {
     match n {
         0 => read_fd(mut p, a, b, c, NONE),
-        1 => write_fd(mut p, mut con, a, b, c, NONE),
+        1 => {
+            let r = write_fd(mut p, mut con, a, b, c, NONE)
+            // A write to the console goes out a screenful at a time, so keys are still heard in between, but
+            // the program sees one write: it waits here until every byte is out, as on Linux.
+            let me = p.cur
+            let console = fd_ok(p, a) && (match p.fds[a].kind { .Console => true, _ => false }) && p.fds[a].flags & 0x800 == 0
+            if !console { return r }
+            let done = p.threads[me].carry
+            if r == BLOCK { return BLOCK }
+            if r >> 63 == 1 {
+                p.threads[me].carry = 0
+                return if done > 0 { done } else { r }
+            }
+            if r < c {
+                p.threads[me].carry = done + r
+                poke64(p.ctx + 32, b + r)
+                poke64(p.ctx + 24, c - r)
+                return BLOCK
+            }
+            p.threads[me].carry = 0
+            done + r
+        },
         18 => write_fd(mut p, mut con, a, b, c, d),
         2 => {
             let path = load_text(mut p, a)
@@ -1833,6 +1874,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             let path = if n == 90 { load_text(mut p, a) } else { at_path(mut p, a, b) }
             let bits = if n == 90 { b } else { c }
             let full = resolve(p, path, true)
+            if pty_named(p, full) != NONE { return pty_chmod(mut p, pty_named(p, full), bits) }
             let .Some(node) = p.disk.index.lookup(full) else { return exists(p, path) }
             if !may_reach(p, full) { return fault_code(EACCES) }
             // Only the owner, or root, changes a file's mode.
@@ -1843,6 +1885,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         91 => {
             if !fd_ok(p, a) || p.fds[a].flags & 0x200000 != 0 { return fault_code(EBADF) }
+            match p.fds[a].kind { .PtyS => return pty_chmod(mut p, p.fds[a].node, b), _ => {} }
             let file = match p.fds[a].kind { .File | .Dir => true, _ => false }
             if file && euid(p) != 0 && p.disk.nodes[p.fds[a].node].uid != euid(p) { return fault_code(EPERM) }
             if file {
@@ -1854,12 +1897,14 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         92 | 94 | 260 => {
             // chown, lchown, fchownat: root gives a file to a user and a group.
             let path = if n == 260 { at_path(mut p, a, b) } else { load_text(mut p, a) }
-            let .Some(node) = p.disk.index.lookup(resolve(p, path, n == 92)) else { return exists(p, path) }
+            let full = resolve(p, path, n == 92)
+            if pty_named(p, full) != NONE { return pty_chown(mut p, pty_named(p, full), if n == 260 { c } else { b }, if n == 260 { d } else { c }) }
+            let .Some(node) = p.disk.index.lookup(full) else { return exists(p, path) }
             chown(mut p, node, if n == 260 { c } else { b }, if n == 260 { d } else { c })
         },
         93 => {
             if !fd_ok(p, a) || p.fds[a].flags & 0x200000 != 0 { return fault_code(EBADF) }
-            match p.fds[a].kind { .File | .Dir => chown(mut p, p.fds[a].node, b, c), _ => 0 }
+            match p.fds[a].kind { .File | .Dir => chown(mut p, p.fds[a].node, b, c), .PtyS => pty_chown(mut p, p.fds[a].node, b, c), _ => 0 }
         },
         132 | 235 => {
             let path = load_text(mut p, a)
@@ -2245,7 +2290,7 @@ fn new_proc(move disk: Disk, move net: Net, move keep: Keep) -> Proc needs { Hw,
     let p = Proc {
         ctx: 0, threads: [], cur: 0, next_tid: 100, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: move disk, net: move net, keep: move keep, ptys: [], objs: [], tasks: [], spaces: [], task: 0, space: NONE, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
         brk_base: 0, brk: 0, top: 0x500000000000, alive: false, code: 0, trace: false, errors: false, only: [], raw: false, escape: 0, typed: [],
-        calls: 0, faults: 0, boot_time: 0, main: NONE, words: boot_words(), asking: false, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, vmin: 1, vtime: 0,
+        calls: 0, faults: 0, boot_time: 0, main: NONE, words: boot_words(), asking: false, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, ahead: [], vmin: 1, vtime: 0,
     }
     p.boot_time = p.disk.boot
     p
@@ -2408,7 +2453,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     p.main = k
     p.fg = pid
     let bad = exec(mut p, path, argv, env)
-    let t = Thread { ctx, tid: pid, state: 0, addr: 0, until: 0, clear_tid: 0, mask: 0, pending: 0, saved_mask: 0, lent: false, alt_sp: 0, alt_size: 0, task: k }
+    let t = Thread { ctx, tid: pid, state: 0, addr: 0, until: 0, clear_tid: 0, mask: 0, pending: 0, saved_mask: 0, lent: false, carry: 0, alt_sp: 0, alt_size: 0, task: k }
     let slot = NONE
     for i in 0..p.threads.len() { if p.threads[i].state == 3 && slot == NONE { slot = i } }
     if slot == NONE {
@@ -2572,6 +2617,12 @@ fn settle_front(mut p: Proc, mut con: Con) needs { Hw, std.Unsafe } {
     p.main = NONE
     // What stays behind has lost its terminal, as when a session's leader ends on Linux.
     for k in 0..p.tasks.len() { if p.tasks[k].ctty == 0 { p.tasks[k].ctty = NONE } }
+    // What was typed in line mode and never read goes on to the prompt. Not after raw mode (those were keys for
+    // a full-screen program) and not after the program was stopped from the keyboard.
+    if !p.raw && !p.escaped {
+        for b in p.typed { if p.ahead.len() < 4000 { p.ahead.push(b) } }
+        for b in p.line { if p.ahead.len() < 4000 { p.ahead.push(b) } }
+    }
     p.alive = false
     p.escaped = false
     p.raw = false

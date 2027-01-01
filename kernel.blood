@@ -631,6 +631,11 @@ pub fn kmain() {
             print(mut con, "\n")
         }
         if sh.p.keep.on || !sh.p.keep.why.is_empty() { paint(mut con, if sh.p.keep.why.is_empty() { DIM } else { RED }, keep_text(sh.p.keep)) }
+        // A machine started with a public key starts its SSH server by itself, so a restart needs nobody here.
+        if Hw.info(20) != 0 && sh.p.words.contains("sshkey=") && sh.p.disk.index.contains("/bin/start-sshd") {
+            run(mut con, mut keys, mut sh, "start-sshd")
+            let _ = keep_sync(mut sh.p.keep, sh.p.disk, mut con, true)
+        }
         status(mut con)
         prompt(mut con)
         let line = ""
@@ -640,6 +645,11 @@ pub fn kmain() {
         while true {
             Hw.ser_drain()
             let k = poll_key(mut keys)
+            if k == 0 && !sh.p.ahead.is_empty() {
+                // Keys typed ahead, while the last program ran.
+                let b = sh.p.ahead.remove(0) ?? 0
+                k = if b == '\n' { 10 } else if b >= 32 && b < 127 { b.to_u64() } else { 0 }
+            }
             if k == 0 {
                 let now = Hw.info(12) / 250
                 if now != shown {

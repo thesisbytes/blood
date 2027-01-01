@@ -42,7 +42,11 @@ fn deliver(mut p: Proc, mut con: Con, j: u64, sig: u64, addr: u64, trap: u64, er
     if state == 1 || state == 2 || state == 4 || state == 5 {
         // It was waiting inside a system call. That call ends now with EINTR, or runs again after the handler.
         let again = act.flags & SA_RESTART != 0 && restartable(peek64(ctx)) && (state == 4 || (state == 1 && p.threads[j].until == NONE))
-        if again { poke64(ctx + 128, peek64(ctx + 128) - 2) } else { poke64(ctx, fault_code(EINTR)) }
+        if p.threads[j].carry > 0 {
+            // Part of a long console write is out already: the call reports that part, not an error.
+            poke64(ctx, p.threads[j].carry)
+            p.threads[j].carry = 0
+        } else if again { poke64(ctx + 128, peek64(ctx + 128) - 2) } else { poke64(ctx, fault_code(EINTR)) }
         p.threads[j].state = 0
     }
     p.threads[j].lent = false

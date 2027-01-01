@@ -65,6 +65,7 @@ UsePAM no
 UseDNS no
 PidFile none
 StrictModes yes
+Subsystem sftp /usr/lib/openssh/sftp-server
 EOF
   cat > $W/start-sshd <<'EOF'
 #!/bin/bash
@@ -73,6 +74,8 @@ EOF
 # then, from that machine: ssh -p 2222 root@127.0.0.1
 key=$(sed -n 's/.*sshkey=\(\(ssh-ed25519\|ssh-rsa\|ecdsa-sha2-nistp[0-9]*\) [A-Za-z0-9+\/=]*\).*/\1/p' /proc/cmdline)
 if [ -z "$key" ]; then echo "start-sshd: no public key was given when the machine was started, so nobody could sign in. Not starting."; exit 1; fi
+# Already listening? Then there is nothing to start (a second sshd would find the port taken and give up).
+if (exec 3<>/dev/tcp/127.0.0.1/22) 2>/dev/null; then echo "start-sshd: already running."; exit 0; fi
 mkdir -p /run/sshd /root/.ssh && chmod 755 /run/sshd && chmod 700 /root/.ssh || exit 1
 echo "$key" > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys || exit 1
 if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
@@ -80,9 +83,18 @@ if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
   echo "start-sshd: made this machine's host key."
 fi
 chmod 600 /etc/ssh/ssh_host_ed25519_key
-/usr/sbin/sshd -f /etc/ssh/sshd_config && echo "start-sshd: listening on port 22, keys only."
+/usr/sbin/sshd -f /etc/ssh/sshd_config || exit 1
+# sshd goes to the background before it listens: say so only once the port answers.
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if (exec 3<>/dev/tcp/127.0.0.1/22) 2>/dev/null; then echo "start-sshd: listening on port 22, keys only."; exit 0; fi
+  sleep 1
+done
+echo "start-sshd: sshd did not come up."; exit 1
 EOF
   set -- "$@" /etc/ssh/sshd_config=$W/sshd_config /bin/start-sshd=$W/start-sshd
+  # For copying files over SSH: sftp's server side, and scp.
+  if is_elf /usr/lib/openssh/sftp-server; then set -- "$@" /usr/lib/openssh/sftp-server=/usr/lib/openssh/sftp-server; fi
+  if is_elf "$(readlink -f "$(command -v scp || echo /nonexistent)")"; then set -- "$@" /bin/scp="$(readlink -f "$(command -v scp)")"; fi
 fi
 # The certificate authorities this machine trusts, in case a program wants them for TLS.
 [ -f /etc/ssl/certs/ca-certificates.crt ] && set -- "$@" /etc/ssl/certs/ca-certificates.crt=/etc/ssl/certs/ca-certificates.crt

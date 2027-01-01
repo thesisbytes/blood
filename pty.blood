@@ -38,12 +38,16 @@ struct Pty {
     fg: u64
     sid: u64
     gen: u64
+    /// Who owns the terminal, and who may open its /dev/pts name: the one who made it, unless chown says otherwise.
+    uid: u64
+    gid: u64
+    mode: u64
 }
 
 fn empty_pty() -> Pty {
     Pty { used: false, masters: 0, slaves: 0, opened: false, out: [], out_head: 0, inp: [], in_head: 0, marks: [], line: [],
           iflag: 0x500, oflag: 5, cflag: 0xBF, lflag: 0x8A3B, cc: [3, 0x1C, 0x7F, 0x15, 4, 0, 1, 0, 0x11, 0x13, 0x1A, 0, 0x12, 0x0F, 0x17, 0x16, 0, 0, 0],
-          rows: 24, cols: 80, xpix: 0, ypix: 0, fg: 0, sid: 0, gen: 0 }
+          rows: 24, cols: 80, xpix: 0, ypix: 0, fg: 0, sid: 0, gen: 0, uid: 0, gid: 0, mode: 0x190 }
 }
 
 /// Which terminal a file number is, or NONE if it is not one of these.
@@ -70,6 +74,8 @@ fn pty_new(mut p: Proc, how: u64) -> u64 {
     p.ptys[i] = empty_pty()
     p.ptys[i].used = true
     p.ptys[i].masters = 1
+    p.ptys[i].uid = euid(p)
+    p.ptys[i].gid = egid(p)
     let fd = new_fd(mut p, 0, Fd { kind: .PtyM, node: i, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 })
     if fd >> 63 == 1 { p.ptys[i] = empty_pty() }
     fd
@@ -437,4 +443,29 @@ fn pty_named(p: Proc, path: str) -> u64 {
     if !path.starts_with("/dev/pts/") || path.len() < 10 || path.len() > 12 { return NONE }
     let i = std.num.parse_u64(path[9..path.len()]) catch { _ => NONE }
     if i < p.ptys.len() && p.ptys[i].used { i } else { NONE }
+}
+
+/// Whether the caller may open terminal `i` by its name, for reading and writing as `how` asks.
+fn pty_may(p: Proc, i: u64, how: u64) -> bool {
+    let me = euid(p)
+    if me == 0 { return true }
+    let t = p.ptys[i]
+    let bits = if t.uid == me { (t.mode >> 6) & 7 } else if t.gid == egid(p) { (t.mode >> 3) & 7 } else { t.mode & 7 }
+    let want = (if how & 3 != 1 { 4 } else { 0 }) | (if how & 3 != 0 { 2 } else { 0 })
+    bits & want == want
+}
+
+/// chown on a terminal: root hands it to the user who signed in. -1 leaves an id as it is.
+fn pty_chown(mut p: Proc, i: u64, uid: u64, gid: u64) -> u64 {
+    if euid(p) != 0 { return fault_code(EPERM) }
+    if uid & 0xFFFFFFFF != 0xFFFFFFFF { p.ptys[i].uid = uid & 0xFFFFFF }
+    if gid & 0xFFFFFFFF != 0xFFFFFFFF { p.ptys[i].gid = gid & 0xFFFFFF }
+    0
+}
+
+/// chmod on a terminal: its owner, or root.
+fn pty_chmod(mut p: Proc, i: u64, bits: u64) -> u64 {
+    if euid(p) != 0 && p.ptys[i].uid != euid(p) { return fault_code(EPERM) }
+    p.ptys[i].mode = bits & 0x1FF
+    0
 }
