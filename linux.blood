@@ -9,6 +9,9 @@ const STACK_TOP: u64 = 0x5FFFFFF00000
 const STACK_SIZE: u64 = 8388608
 /// A page this program owns, as opposed to one borrowed read-only from the disk image.
 const OWNED: u64 = 0x200
+/// In a page-table entry: a page shared with other address spaces since a fork, to be copied at the first write.
+/// Never writable while so marked (docs/fork.md).
+const COW: u64 = 0x400
 const NX: u64 = 0x8000000000000000
 const FRAME: u64 = 0x000FFFFFFFFFF000
 
@@ -513,10 +516,11 @@ fn sweep(from: u64, to: u64, prot: u64) needs { Hw, std.Unsafe } {
             let e = peek64(at)
             if e & 1 != 0 {
                 if prot == NONE {
-                    if e & OWNED != 0 { Hw.free(KBASE + (e & FRAME), 1) }
+                    if e & OWNED != 0 { Hw.page_drop(KBASE + (e & FRAME)) }
                     poke64(at, 0)
                 } else {
-                    poke64(at, (e & FRAME) | flags(prot, e & OWNED != 0))
+                    let f = flags(prot, e & OWNED != 0)
+                    poke64(at, (e & FRAME) | (if e & COW != 0 { (f - (f & 2)) | COW } else { f }))
                 }
             }
             va += PAGE
@@ -551,6 +555,34 @@ fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.U
         return true
     }
     let e = peek64(at)
+    if e & 1 != 0 && e & COW != 0 {
+        // Shared since a fork. Reading leaves it shared. Writing: if the others are gone it is this one's alone;
+        // otherwise this one takes a copy and lets go of the shared page.
+        let page = KBASE + (e & FRAME)
+        let f = flags(v.prot, true)
+        if !write {
+            poke64(at, (e & FRAME) | (f - (f & 2)) | COW)
+            Hw.flush(base)
+            return true
+        }
+        if Hw.page_users(page) == 0 {
+            poke64(at, (e & FRAME) | f)
+            Hw.flush(base)
+            return true
+        }
+        if p.task < p.tasks.len() && p.tasks[p.task].svc != 0 && p.tasks[p.task].svc <= p.services.len() && p.services[p.tasks[p.task].svc - 1].memory != 0 {
+            let i = p.tasks[p.task].svc - 1
+            if svc_over(mut p, i, PAGE) { return false }
+            p.services[i].mem_pages += 1
+        }
+        let fresh = Hw.pages(1)
+        if fresh == 0 { return false }
+        Hw.copy(fresh, page, PAGE)
+        Hw.page_drop(page)
+        poke64(at, (fresh - KBASE) | f)
+        Hw.flush(base)
+        return true
+    }
     if e & 1 != 0 && (!write || e & OWNED != 0) {
         poke64(at, (e & FRAME) | flags(v.prot, e & OWNED != 0))
         Hw.flush(base)
@@ -1848,11 +1880,13 @@ fn is_alive(p: Proc, id: u64) -> bool {
 fn stat_fs(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
     if !zero(mut p, at, 120) { return fault_code(EFAULT) }
     let free = if p.disk.limit > p.disk.used { (p.disk.limit - p.disk.used) / PAGE } else { 0 }
+    // What is free, and what of it is there for someone who is not root.
+    let kept = p.disk.limit / 20 / PAGE
     poke64(at, 0x01021994)
     poke64(at + 8, PAGE)
     poke64(at + 16, p.disk.limit / PAGE)
     poke64(at + 24, free)
-    poke64(at + 32, free)
+    poke64(at + 32, if euid(p) == 0 { free } else if free > kept { free - kept } else { 0 })
     poke64(at + 40, max_files())
     poke64(at + 48, if max_files() > p.disk.made { max_files() - p.disk.made } else { 0 })
     // The longest name, then the size blocks are counted in. (These two sat one field too far along, so `df` counted in blocks of 255 bytes.)
@@ -3152,7 +3186,10 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
             let e = peek64(p.ctx + 64)
             let f = peek64(p.ctx + 72)
             let bad = !again && !lend_mask(mut p, n, d, e, f)
+            // Whoever is not root leaves the last of the disk alone (fs.blood, `room_for`).
+            p.disk.boss = euid(p) == 0
             let r = if bad { fault_code(EFAULT) } else { syscall(mut p, mut con, n, a, b, c, d, e, f) }
+            p.disk.boss = true
             if r != BLOCK && p.threads[i].lent {
                 p.threads[i].mask = p.threads[i].saved_mask
                 p.threads[i].lent = false

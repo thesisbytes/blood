@@ -157,14 +157,18 @@ fn copy_tables(to: u64, from: u64, level: u64) -> bool needs { Hw, std.Unsafe } 
             poke64(to + i * 8, e)
             continue
         }
+        if level == 3 {
+            // A page the parent owns: one more holder, and read-only on both sides until somebody writes (docs/fork.md).
+            Hw.page_share(KBASE + (e & FRAME))
+            let shared = (e - (e & 2)) | COW
+            poke64(to + i * 8, shared)
+            poke64(from + i * 8, shared)
+            continue
+        }
         let fresh = Hw.pages(1)
         if fresh == 0 { return false }
         poke64(to + i * 8, (fresh - KBASE) | (e - (e & FRAME)))
-        if level == 3 {
-            Hw.copy(fresh, KBASE + (e & FRAME), PAGE)
-        } else if !copy_tables(fresh, KBASE + (e & FRAME), level + 1) {
-            return false
-        }
+        if !copy_tables(fresh, KBASE + (e & FRAME), level + 1) { return false }
     }
     true
 }
@@ -176,9 +180,20 @@ fn drop_tables(table: u64, level: u64) needs { Hw, std.Unsafe } {
         let e = peek64(table + i * 8)
         if e & 1 == 0 { continue }
         if level < 3 { drop_tables(KBASE + (e & FRAME), level + 1) }
-        if level < 3 || e & OWNED != 0 { Hw.free(KBASE + (e & FRAME), 1) }
+        if level < 3 { Hw.free(KBASE + (e & FRAME), 1) } else if e & OWNED != 0 { Hw.page_drop(KBASE + (e & FRAME)) }
         poke64(table + i * 8, 0)
     }
+}
+
+/// Where the page-table entry for `va` is in a saved address space, or 0.
+fn slot_in(table: u64, va: u64) -> u64 needs { std.Unsafe } {
+    let t = table
+    for level in 0..3 {
+        let e = peek64(t + ((va >> (39 - level * 9)) & 511) * 8)
+        if e & 1 == 0 { return 0 }
+        t = KBASE + (e & FRAME)
+    }
+    t + ((va >> 12) & 511) * 8
 }
 
 /// The page-table entry for `va` in a saved address space, or 0.
@@ -207,18 +222,10 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     if share {
         p.spaces[s].refs += 1
     } else {
-        // The child's copy of the memory counts against the limit of its service too.
-        let i = if p.tasks[me].svc == 0 || p.tasks[me].svc > p.services.len() { NONE } else { p.tasks[me].svc - 1 }
-        if i != NONE && p.services[i].memory != 0 {
-            let more = pages_owned(Hw.info(19), 0)
-            if svc_over(mut p, i, more * PAGE) {
-                Hw.free(ctx, 1)
-                return fault_code(ENOMEM)
-            }
-            p.services[i].mem_pages += more
-        }
         s = new_space(mut p)
         let ok = s != NONE && copy_tables(p.spaces[s].table, Hw.info(19), 0)
+        // The parent's own pages are read-only for it now as well.
+        Hw.flush(0)
         if !ok {
             if s != NONE {
                 drop_tables(p.spaces[s].table, 0)
@@ -272,8 +279,24 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
             let _ = store32(mut p, child_tid, pid)
         } else {
             // The child's own copy of that page, reached through the kernel's view of memory.
-            let e = entry_in(p.spaces[s].table, child_tid)
-            if e & 1 != 0 && e & OWNED != 0 && child_tid % PAGE <= PAGE - 4 { poke32(KBASE + (e & FRAME) + child_tid % PAGE, pid.to_u32()) }
+            // It shares that page with the parent since a moment ago, so it gets a copy of just this one first.
+            let at = slot_in(p.spaces[s].table, child_tid)
+            let e = if at == 0 { 0 } else { peek64(at) }
+            if e & 1 != 0 && e & OWNED != 0 && child_tid % PAGE <= PAGE - 4 {
+                let page = KBASE + (e & FRAME)
+                if e & COW != 0 && Hw.page_users(page) > 0 {
+                    let fresh = Hw.pages(1)
+                    if fresh != 0 {
+                        Hw.copy(fresh, page, PAGE)
+                        Hw.page_drop(page)
+                        poke64(at, (fresh - KBASE) | ((e - (e & FRAME)) - COW))
+                        page = fresh
+                    } else {
+                        page = 0
+                    }
+                }
+                if page != 0 { poke32(page + child_tid % PAGE, pid.to_u32()) }
+            }
         }
     }
     if wait { p.threads[p.cur].state = 6 }

@@ -76,7 +76,7 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "lockrand")
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "lockrand")
 for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
@@ -87,7 +87,8 @@ if len(specs) == len(PROGS):
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs, "/bin/sync=@hello"], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("size", b"size: "), ("sync", b"sync: there is no keep drive"), ("missing", b"system call"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
-                  ("hostile", b"hostile: 40/40 refused"), ("hostile jump", b"crashed: fault 14"),
+                  ("hostile", b"hostile: 40/40 refused"), ("hostile jump", b"crashed: fault 14"), ("hostile reserve", b"hostile: a user filled the disk as far as it may, and root still has room"), ("df", b"disk: 0 KiB used of"),
+                  ("cow", b"cow: 10/10 passed"), ("cow many", b"cow: 200 forks of 64 MB right"),
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
                   ("hostile storm", b"hostile: storm survived"), ("hostile names", b"hostile: names stopped in time"), ("hello", b"hello from a Linux program!"),
@@ -190,7 +191,7 @@ if len(specs) == len(PROGS):
                   ("services", b"nightly: not started; its next time is in "), ("services", b"when: REFUSED: at is a time of day"), ("services", b"both: REFUSED: every is a time"),
                   # A service with a memory limit gets that much and no more, and the rest of the machine is not its to take.
                   ("cat /var/log/eater.log", b" MB, then was told no"), ("services", b"eats: REFUSED: memory is a size"), ("services", b"eater: running"),
-                  ("cat /var/log/limits.log", b"svc: a copy refused, given back and taken again 10 of 10, shared stopped, a file to read allowed"),
+                  ("cat /var/log/limits.log", b"svc: a helper started, a copy that writes stopped, given back and taken again 10 of 10, shared stopped, a file to read allowed"),
                   ("cat /var/log/late.log", b"it is at its memory limit of 20 MB and gets no more"), ("services", b"huge: REFUSED: memory is a size"),
                   ("svc ask gone start", b"gone was refused"),
                   ("svc logs big", b"svc: log short, the one before kept"), ("cat /var/log/big.log", b"svc: longer refused"),

@@ -110,7 +110,7 @@ void *calloc(size_t a,size_t b){ size_t n; if(__builtin_mul_overflow(a,b,&n)) re
 void *realloc(void*p,size_t n){ if(!p) return malloc(n); blk*b=(blk*)p-1; if(b->size>=n) return p;
   void*q=malloc(n); if(q){ memcpy(q,p,b->size); free(p); } return q; }
 // Pages: Blood's slab allocator maps big spans and trims the ends, so munmap must honor partial ranges.
-static u64 pg_base,pg_n,pg_hint; static u8 *pg_map;
+static u64 pg_base,pg_n,pg_hint; static u8 *pg_map; static u16 *pg_refs;   // pg_refs: per page, how many address spaces hold it besides one (docs/fork.md)
 static void pages_init(u64 a,u64 e){ pg_map=(u8*)((a+4095)&~4095ull); u64 n=(e-(u64)pg_map)/4097; pg_base=((u64)pg_map+n+4095)&~4095ull; pg_n=(e-pg_base)/4096; memset(pg_map,0,pg_n); }
 // tag 1: the kernel's own pages and program memory. tag 2: file data, all freed at once after a kernel trap.
 static void *pages(u64 k,u8 tag){ if(!k||k>pg_n) return 0;
@@ -152,7 +152,7 @@ static void snap_back(void){
   memcpy(heap,snap_heap,snap_len); snap_tail->size=snap_end-(u64)(snap_tail+1); snap_tail->next=0; snap_tail->used=0;
   for(int k=0;k<64;k++) low[k]=heap;
   memcpy(__rt_data,snap_rt,d); memcpy(__rt_bss,snap_rt+d,b);
-  memcpy(pg_map,snap_map,pg_n); pg_hint=0;
+  memcpy(pg_map,snap_map,pg_n); pg_hint=0; memset(pg_refs,0,pg_n*2);
   for(u64 i=0,k=0;i<pg_n&&k<snap_pgs;i++) if(pg_map[i]&&pg_map[i]!=3) memcpy((void*)(pg_base+i*4096),snap_pg+4096*k++,4096);
   heap_used=snap_used; heap_mine=snap_mine;
   if(fl&0x200) __asm__ volatile("sti"); }
@@ -342,6 +342,10 @@ static void user_init(void){ u32 r[4]; cpuid(1,r); pml4[0]=0;
 u64 hw_enter(u64 ctx){ return enter_user((u64*)ctx); }
 u64 hw_pages(u64 n){ void*p=mmap(0,n*4096,3,0x22,-1,0); return p==(void*)-1?0:(u64)p; }
 void hw_free(u64 p,u64 n){ munmap((void*)p,n*4096); }
+// A page shared after fork: one more holder; how many besides one; one holder less, and the page freed with its last.
+void hw_page_share(u64 p){ if(p>=pg_base&&(p-pg_base)/4096<pg_n&&pg_refs[(p-pg_base)/4096]<65535) pg_refs[(p-pg_base)/4096]++; }
+u64 hw_page_users(u64 p){ return p>=pg_base&&(p-pg_base)/4096<pg_n?pg_refs[(p-pg_base)/4096]:0; }
+void hw_page_drop(u64 p){ if(p<pg_base||(p-pg_base)/4096>=pg_n) return; u64 i=(p-pg_base)/4096; if(pg_refs[i]) pg_refs[i]--; else munmap((void*)p,4096); }
 u64 hw_file_pages(u64 n){ return (u64)pages(n,2); }
 void hw_reset_files(void){ for(u64 i=0;i<pg_n;i++) if(pg_map[i]==2){ pg_map[i]=0; heap_used-=4096; } pg_hint=0; }
 // A checksum for the keep drive: fast, and chained through h so a file can be summed in pieces of whole words.
@@ -386,6 +390,7 @@ void boot_main(u32 mbp,u32 magic){
   for(void(**f)(void)=__init_start;f<__init_end;f++) if(*f) (*f)();
   // A Blood trap unwinds out of kmain and lands here. The kernel clots, and starts again.
   vcon_init();
+  pg_refs=pages((pg_n*2+4095)/4096,3); if(!pg_refs) die("[clot] no memory for the page counts\n");
   snap_take();
   for(;;){ u64 began=now_ns(); kmain(); restarts++; if(now_ns()-began<60000000000ull) soon++; else soon=0; const char*m=kblood_last_trap_msg(); if(m) write(2,m,strlen(m)); sputs("[clot] kernel trapped, restarting\n"); if(restarts>1000) die("bled out\n"); snap_back(); }
 }

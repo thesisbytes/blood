@@ -493,13 +493,15 @@ fn service_do(mut p: Proc, mut con: Con, name: str, what: str) -> str needs { Hw
 }
 
 /// Pages an address space has of its own: not the ones borrowed from the disk image or shared with a file.
-fn pages_owned(root: u64, level: u64) -> u64 needs { std.Unsafe } {
+/// In 256ths of a page: a page shared since a fork counts as one page divided among its holders (docs/fork.md).
+fn pages_owned(root: u64, level: u64) -> u64 needs { Hw, std.Unsafe } {
     let n: u64 = if level == 0 { 192 } else { 512 }
     let count = 0u64
     for i in 0..n {
         let e = peek64(root + i * 8)
         if e & 1 == 0 { continue }
-        if level == 3 { if e & OWNED != 0 { count += 1 } } else { count += pages_owned(KBASE + (e & FRAME), level + 1) }
+        if level < 3 { count += pages_owned(KBASE + (e & FRAME), level + 1) }
+        else if e & OWNED != 0 { count += if e & COW != 0 { 256 / (Hw.page_users(KBASE + (e & FRAME)) + 1) } else { 256 } }
     }
     count
 }
@@ -514,7 +516,7 @@ fn svc_pages(mut p: Proc, i: u64) -> u64 needs { Hw, std.Unsafe } {
     for t in p.tasks {
         if !t.used || t.zombie || t.svc != i + 1 || t.space >= p.spaces.len() || seen.contains(t.space) { continue }
         seen.push(t.space)
-        pages += pages_owned(if t.space == p.space { Hw.info(19) } else { p.spaces[t.space].table }, 0)
+        pages += pages_owned(if t.space == p.space { Hw.info(19) } else { p.spaces[t.space].table }, 0) / 256
     }
     // Shared memory with no file belongs to whoever asked for it, as long as anybody has it.
     for n in p.disk.dead { if p.disk.nodes[n].gone && p.disk.nodes[n].svc == i + 1 { pages += p.disk.nodes[n].cap / PAGE } }

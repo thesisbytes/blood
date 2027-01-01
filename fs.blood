@@ -18,6 +18,12 @@ fn max_files() -> u64 needs { Hw } { Hw.info(24) / 2048 }
 /// thousand letters the heap is full long before the count is, and a kernel without memory is a dead machine.
 fn room_for_name() -> bool needs { Hw } { Hw.info(25) < Hw.info(24) / 4 * 3 }
 
+/// The last twentieth of the room for files, and of the room for names, is root's: when somebody else has filled
+/// the rest, root can still clean up, and the kernel can still save. `boss` says who is asking: true for root and
+/// for the kernel's own work, false while a system call of anybody else runs.
+fn room_for(d: Disk) -> u64 { if d.boss { d.limit } else { d.limit - d.limit / 20 } }
+fn names_for(d: Disk) -> bool needs { Hw } { d.boss || (Hw.info(25) < Hw.info(24) / 80 * 57 && d.made < max_files() - max_files() / 20) }
+
 const MAX_PATH: u64 = 1024
 /// Sizes and offsets past this are refused as too big (EFBIG). Below it, not fitting means the disk is full (ENOSPC).
 const MAX_SIZE: u64 = 0x10000000000
@@ -32,9 +38,9 @@ struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, r
 /// `kids[n]`: the nodes directly inside folder `n`, in rising order, so that listing a folder, asking whether it
 /// is empty and moving it cost as much as the folder is big, not as much as the whole disk. `dead`: the deleted
 /// nodes still waiting for their last user.
-struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, heads: Vec<u64>, dead: Vec<u64>, vers: Vec<u64>, moved: Vec<u64>, mapped: bool }
+struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, heads: Vec<u64>, dead: Vec<u64>, vers: Vec<u64>, moved: Vec<u64>, mapped: bool, boss: bool }
 
-fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [], vers: [], moved: [], mapped: false } }
+fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [], vers: [], moved: [], mapped: false, boss: true } }
 
 /// Notes that a file's bytes changed: `vers[n]` is the change count at its last change. The keep drive writes a file
 /// again only when this has moved since it was saved.
@@ -162,7 +168,7 @@ fn disk_create(mut d: Disk, path: str, mode: u64, link: str) -> u64 needs { Hw }
     if d.index.contains(path) { return fault_code(EEXIST) }
     let .Some(up) = d.index.lookup(parent_of(path)) else { return fault_code(ENOENT) }
     if !is_dir(d, up) { return fault_code(ENOTDIR) }
-    if d.made >= max_files() || !room_for_name() || d.used + NODE_COST > d.limit { return fault_code(ENOSPC) }
+    if d.made >= max_files() || !room_for_name() || !names_for(d) || d.used + NODE_COST > room_for(d) { return fault_code(ENOSPC) }
     let node = Node { path: path.clone(), data: 0, size: 0, cap: 0, mode, link: link.clone(), ram: true, made: true, gone: false, mtime: now_secs(d), uid: 0, gid: 0, svc: 0 }
     let n = d.free.pop() ?? NONE
     if n == NONE {
@@ -189,7 +195,8 @@ fn disk_reserve(mut d: Disk, n: u64, need: u64) -> u64 needs { Hw, std.Unsafe } 
     let cap = d.nodes[n].cap
     if d.nodes[n].ram && need <= cap { return 0 }
     // Double while there is room; near the cap, take all that is left, so a filling file is moved only once more.
-    let room = page_down(d.limit - (d.used - cap))
+    let taken = d.used - cap
+    let room = if room_for(d) > taken { page_down(room_for(d) - taken) } else { 0 }
     if page_up(need) > room { return fault_code(ENOSPC) }
     let want = least(page_up(if need > cap * 2 { need } else { cap * 2 }), room)
     let fresh = 0u64

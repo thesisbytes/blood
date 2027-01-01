@@ -1,5 +1,6 @@
 // Things a misbehaving program might try. BloodOS should refuse each one and keep running.
 #define _GNU_SOURCE
+#include <sys/wait.h>
 #include <sys/vfs.h>
 #include <stdio.h>
 #include <string.h>
@@ -102,6 +103,26 @@ static int signal_modes(const char *mode) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "reserve")) {
+        // Somebody who is not root fills the disk to the last byte it can get. Root must still be able to write: the last
+        // twentieth is kept for it, so that a full machine can be cleaned up and saved.
+        pid_t k = fork();
+        if (k == 0) {
+            setgid(1000); setuid(1000); struct statfs s; statfs("/tmp", &s);
+            int f = open("/tmp/reserve.fill", O_CREAT | O_WRONLY, 0644); long most = (long)s.f_bavail * s.f_bsize;
+            // One big file for nearly all of it, and a second one, block by block, for whatever is left.
+            int filled = f >= 0 && most > (2 << 20) && ftruncate(f, most - (1 << 20)) == 0, more = 0; static char block[65536];
+            int g = open("/tmp/reserve.more", O_CREAT | O_WRONLY, 0644);
+            while (write(g, block, sizeof block) == sizeof block && more < 100000) more++;
+            int full = errno == ENOSPC, none = write(g, block, sizeof block) == -1 && errno == ENOSPC;
+            statfs("/tmp", &s);
+            _exit(filled && full && none && s.f_bavail < 32 && s.f_bfree > 256 ? 0 : 1 + filled + 2 * full + 4 * none);
+        }
+        int st; waitpid(k, &st, 0);
+        int f = open("/tmp/reserve.root", O_CREAT | O_WRONLY, 0644); static char mb[1 << 20]; int wrote = f >= 0 && write(f, mb, sizeof mb) == sizeof mb; close(f);
+        unlink("/tmp/reserve.root"); unlink("/tmp/reserve.fill"); unlink("/tmp/reserve.more");
+        printf("hostile: a user %s the disk as far as it may, and root %s\n", WIFEXITED(st) && WEXITSTATUS(st) == 0 ? "filled" : "DID NOT FILL", wrote ? "still has room" : "HAS NONE LEFT"); return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "names")) {
         // Names of a thousand letters until there is no room: the kernel keeps names in its own memory and must say
         // ENOSPC while it still has some. Then renaming the folder above must not make them all longer.

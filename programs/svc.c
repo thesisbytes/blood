@@ -52,13 +52,15 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(mode, "limits")) {   // under `memory 20M`: copies of itself and shared memory count, memory given back does not, and a file only read is free
         char *b = mmap(0, 12 << 20, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (b == MAP_FAILED) { puts("svc: no memory at all"); for (;;) sleep(60); }
-        memset(b, 'l', 12 << 20); int kid = fork(); if (kid == 0) _exit(0);
-        int e = errno; if (kid > 0) wait(0);
+        memset(b, 'l', 12 << 20);
+        // fork copies nothing now (docs/fork.md): a helper that only looks is free, one that writes all of it is stopped at the limit.
+        int kid = fork(); if (kid == 0) _exit(b[5 << 20] == 'l' ? 0 : 1); int st = -1; if (kid > 0) wait(&st); int helper = kid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        kid = fork(); if (kid == 0) { memset(b, 'k', 12 << 20); _exit(0); } st = 0; if (kid > 0) wait(&st); int writer = kid > 0 && WIFSIGNALED(st) && b[5 << 20] == 'l';
         munmap(b, 12 << 20); int back = 0, shared = 0;
         for (int i = 0; i < 10; i++) { b = mmap(0, 12 << 20, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (b == MAP_FAILED) continue; memset(b, 'l', 12 << 20); munmap(b, 12 << 20); back++; }
         for (; shared < 20; shared++) { b = mmap(0, 4 << 20, 3, MAP_SHARED | MAP_ANONYMOUS, -1, 0); if (b == MAP_FAILED) break; memset(b, 'l', 4 << 20); }
         int f = open("/bin/svc", O_RDONLY); int file = mmap(0, 30 << 20, PROT_READ, MAP_PRIVATE, f, 0) != MAP_FAILED;
-        printf("svc: a copy %s, given back and taken again %d of 10, shared %s, a file to read %s\n", kid < 0 && e == ENOMEM ? "refused" : "ALLOWED", back, shared < 5 ? "stopped" : "NOT STOPPED", file ? "allowed" : "REFUSED"); for (;;) sleep(60);
+        printf("svc: a helper %s, a copy that writes %s, given back and taken again %d of 10, shared %s, a file to read %s\n", helper ? "started" : "REFUSED", writer ? "stopped" : "NOT STOPPED", back, shared < 5 ? "stopped" : "NOT STOPPED", file ? "allowed" : "REFUSED"); for (;;) sleep(60);
     }
     if (!strcmp(mode, "late")) {   // reserves first and uses it later: the limit holds there too, and its log says why it ended
         char *b = mmap(0, 100 << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); mprotect(b, 100 << 20, 3); memset(b, 'l', 100 << 20); puts("svc: NOBODY STOPPED IT"); return 0;
