@@ -195,7 +195,9 @@ fn ids_call(mut p: Proc, n: u64, a: u64, b: u64, c: u64) -> u64 needs { Hw, std.
 fn chroot(mut p: Proc, raw: str) -> u64 needs { Hw } {
     if euid(p) != 0 { return fault_code(EPERM) }
     if raw.is_empty() { return fault_code(ENOENT) }
-    let path = resolve(p, raw, true)
+    let path_why = 0u64
+    let path = walk(p, raw, true, mut path_why)
+    if path_why != 0 { return fault_code(path_why) }
     let .Some(n) = p.disk.index.lookup(path) else { return fault_code(ENOENT) }
     if !is_dir(p.disk, n) { return fault_code(ENOTDIR) }
     p.tasks[p.task].root = if path == "/" { "" } else { path }

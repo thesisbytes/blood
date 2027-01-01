@@ -6,12 +6,19 @@ PROMPT = b"blood> \x1b[0m"
 PASTE = b"abcDEF0123456789-_" * 12
 # ACCEL=kvm ./test.py runs everything with hardware acceleration instead of plain emulation.
 ACCEL = ["-accel", "kvm", "-cpu", "host"] if os.environ.get("ACCEL") == "kvm" else ["-cpu", "max"]
+PIECES = "pieces=8k" if os.environ.get("PIECES") == "8k" else ""
 # How long one step may take. Plain emulation on a warm laptop needs minutes where KVM needs seconds.
 LONG = int(os.environ.get("LONG", "120" if os.environ.get("ACCEL") == "kvm" else "400"))    # LONG=1500 ./test.py on a busy machine
 
 def boot(name, args, mem, steps, shots=None, keyboard=False):
     if os.environ.get("ONLY", name) != name: return True    # ONLY=LINUX ./test.py runs one part (KEEP always runs)
     print(name)
+    # PIECES=8k ./test.py: every machine started with a kernel and a command line keeps files in pieces of 8 KB, not
+    # 2 MB, so that the small files of all these tests have borders in them (docs/pieces.md).
+    if PIECES and "-kernel" in args:
+        args = list(args)
+        if "-append" in args: args[args.index("-append") + 1] += " " + PIECES
+        else: args += ["-append", PIECES]
     d = tempfile.mkdtemp(); s = d + "/ser"; m = d + "/mon"
     p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-m", mem, "-display", "none", "-no-reboot",
                           "-serial", f"unix:{s},server=on,wait=off", "-monitor", f"unix:{m},server=on,wait=off"] + args, stderr=subprocess.DEVNULL)
@@ -76,7 +83,7 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep")
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep", "pieces")
 for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
@@ -88,7 +95,7 @@ if len(specs) == len(PROGS):
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("size", b"size: "), ("sync", b"sync: there is no keep drive"), ("missing", b"system call"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
                   ("hostile", b"hostile: 40/40 refused"), ("hostile jump", b"crashed: fault 14"), ("hostile reserve", b"hostile: a user filled the disk as far as it may, and root still has room"), ("df", b"disk: 0 KiB used of"),
-                  ("links", b"links: 17/17 passed"), ("links pair", b"links: pair 0"), ("rm /tmp/pair1", b"rm /tmp/pair1"), ("links single", b"links: single right"), ("links rand 1 3000", b"links: rand 1 3000 1a601d2ead52587a"), ("links rand 2 3000", b"links: rand 2 3000 9b31c868bd93a459"), ("links edges", b"links: edges 6 of 6 right"), ("links sym 1 20000", b"links: sym 1 20000 e61c8569b81767c7"), ("churn rand 1 20000", b"RAND 1 20000 1b1ec6da205b72ff"), ("churn half 20000 2", b"listed 20000"),
+                  ("links", b"links: 17/17 passed"), ("links through", b"links: through 47 of 47 right"), ("pieces rand 1 3000", b"pieces: rand 1 3000 a857c263e8aef7e0"), ("pieces rand 2 3000", b"pieces: rand 2 3000 d2b5ddee3d1f4b53"), ("pieces grow 7", b"pieces: grew 7 MB whole"), ("hostile behind", b"hostile: a big file with another behind it grew on to nine tenths of the room"), ("hostile holes", b"hostile: a big file went into memory full of small holes"), ("links pair", b"links: pair 0"), ("rm /tmp/pair1", b"rm /tmp/pair1"), ("links single", b"links: single right"), ("links rand 1 3000", b"links: rand 1 3000 1a601d2ead52587a"), ("links rand 2 3000", b"links: rand 2 3000 9b31c868bd93a459"), ("links edges", b"links: edges 6 of 6 right"), ("links sym 1 20000", b"links: sym 1 20000 e61c8569b81767c7"), ("churn rand 1 20000", b"RAND 1 20000 1b1ec6da205b72ff"), ("churn half 20000 2", b"listed 20000"),
                   ("hostile bigfile", b"hostile: one file took nearly all of the room"), ("hostile churn", b"hostile: six fillings of a folder, the slowest like the fastest"), ("hostile spare", b"hostile: a big file leaves the rest to others"), ("df", b"disk: 0 KiB used of"),
                   ("cow", b"cow: 10/10 passed"), ("cow many", b"cow: 200 forks of 64 MB right"), ("cow after", b"cow: 40 times fork, then write 64 MB: right"),
                   ("cowx tree 1 1", b"TREE bad 0"), ("cowx threads", b"THREADS bad 0 alarms yes"), ("cowx holders 60", b"HOLDERS 60 bad 0"), ("cowx chain 50", b"CHAIN 50 bad 0"),
@@ -165,6 +172,14 @@ if len(specs) == len(PROGS):
     # A small machine, where running out bites: a user fills it with files and gives them long names; root can still make one.
     good &= boot("SMALL", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "300", [("cowx deep 40000", b"DEEP root may still make one: yes"), ("hello", b"hello from a Linux program!"),
                                                                                                   ("bash-less", b"") if False else ("df", b"disk: ")])
+    # Files in pieces (docs/pieces.md), with the pieces made 8 KB so that every file of these tests has borders in it. The
+    # numbers of `pieces rand` are Linux's.
+    good &= boot("PIECES", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img", "-append", "pieces=8k"], "512",
+                 [("pieces rand 1 3000", b"pieces: rand 1 3000 a857c263e8aef7e0"), ("pieces rand 2 3000", b"pieces: rand 2 3000 d2b5ddee3d1f4b53"), ("pieces rand 3 3000", b"pieces: rand 3 3000 44d93816f5bda912"),
+                  ("pieces grow 7", b"pieces: grew 7 MB whole"), ("hostile", b"hostile: 40/40 refused"), ("hostile bigfile", b"hostile: one file took nearly all of the room"),
+                  ("hostile holes", b"hostile: a big file went into memory full of small holes"), ("hostile behind", b"hostile: a big file with another behind it grew on to nine tenths of the room"),
+                  ("links", b"links: 17/17 passed"), ("links rand 1 3000", b"1a601d2ead52587a"), ("maps", b"maps: 38 of 38 right"), ("cow", b"cow: 10/10 passed"), ("locks", b"locks: 31/31 passed"),
+                  ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("trap", b"clotted, and restarted"), ("pieces grow 7", b"pieces: grew 7 MB whole"), ("hello", b"hello from a Linux program!")])
     # Programs that start by themselves (docs/services.md): good ones, one that keeps ending, one that floods its log, one that is
     # not root on a port of its own, and files a hostile hand might leave in /etc/services. None of it may trap, and the prompt answers.
     os.makedirs("build/t/services", exist_ok=True)
@@ -244,7 +259,7 @@ if len(specs) == len(PROGS):
     def keep_run(cmds, cut=None, img=kimg, secs=120, words="", kill=None):
         d = tempfile.mkdtemp(); s = d + "/ser"
         p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-m", "512", "-display", "none", "-no-reboot", "-serial", f"unix:{s},server=on,wait=off",
-                              "-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img", "-append", (kfmt + " " + words).strip() or "none",
+                              "-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img", "-append", (kfmt + " " + words + " " + PIECES).strip() or "none",
                               "-drive", f"file={img},if=none,format=raw,id=keep", "-device", "virtio-blk-pci,drive=keep"], stderr=subprocess.DEVNULL)
         for _ in range(100):
             try: c = socket.socket(socket.AF_UNIX); c.connect(s); break

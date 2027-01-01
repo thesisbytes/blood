@@ -499,7 +499,7 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             if n == NONE || sh.p.disk.nodes[n].mode & 0xF000 != 0x8000 {
                 print(mut con, "no such file: $rest\n")
             } else {
-                for i in 0..sh.p.disk.nodes[n].size { put(mut con, peek8(sh.p.disk.nodes[n].data + i).to_u8()) }
+                for i in 0..sh.p.disk.nodes[n].size { put(mut con, peek8(byte_at(sh.p.disk, n, i)).to_u8()) }
                 print(mut con, "\n")
             }
         },
@@ -730,6 +730,8 @@ pub fn kmain() {
         let drive = keep_find()
         let sh = Shell { p: new_proc(new_disk(), net_start(card), keep_start(drive)), env: [], history: [] }
         if Hw.info(20) != 0 { ask_size(mut sh.p, false) }
+        // For the tests: "pieces=8k" makes a file's pieces 8 KB instead of 2 MB, so that small files have borders too.
+        if sh.p.words.contains("pieces=8k") { sh.p.disk.piece = 8192 }
         sh.p.disk.load = true
         keep_load(mut sh.p.keep, mut sh.p.disk)
         sh.p.disk.load = false

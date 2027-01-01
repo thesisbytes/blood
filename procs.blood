@@ -443,18 +443,17 @@ fn load_strings(mut p: Proc, at: u64, mut out: Vec<str>) -> u64 needs { Hw, std.
 
 /// The interpreter a program asks for, "" if none, or "?" if this is not a program for this machine.
 fn elf_needs(p: Proc, node: u64) -> str needs { std.Unsafe } {
-    let f = p.disk.nodes[node].data
     let size = p.disk.nodes[node].size
     if !elf_sane(p, node) { return "?" }
-    let ph = peek64(f + 32)
-    let count = peek16(f + 56)
+    let ph = file_peek(p.disk, node, 32, 8)
+    let count = file_peek(p.disk, node, 56, 2)
     for i in 0..count {
-        let h = f + ph + i * 56
-        let off = peek64(h + 8)
-        let len = peek64(h + 32)
-        if peek32(h) == 3 {
+        let h = ph + i * 56
+        let off = file_peek(p.disk, node, h + 8, 8)
+        let len = file_peek(p.disk, node, h + 32, 8)
+        if file_peek(p.disk, node, h, 4) == 3 {
             if len < 2 || len > 256 || off > size || len > size - off { return "?" }
-            return text_at(f + off, len - 1)
+            return file_text(p.disk, node, off, len - 1)
         }
     }
     ""
@@ -471,20 +470,21 @@ fn execve(mut p: Proc, mut con: Con, path_at: u64, argv_at: u64, envp_at: u64) -
     if r1 != 0 { return r1 }
     let r2 = load_strings(mut p, envp_at, mut env)
     if r2 != 0 { return r2 }
-    let full = resolve(p, path, true)
+    let full_why = 0u64
+    let full = walk(p, path, true, mut full_why)
+    if full_why != 0 { return fault_code(full_why) }
     for hop in 0..5 {
         if hop == 4 { return fault_code(40) }
         let .Some(node) = p.disk.index.lookup(full) else { return fault_code(ENOENT) }
         let mode = p.disk.nodes[node].mode
         if mode & 0xF000 != 0x8000 || mode & 0x49 == 0 || !may_reach(p, full) || !may(p, node, 1) { return fault_code(EACCES) }
-        let data = p.disk.nodes[node].data
         let size = p.disk.nodes[node].size
-        if size >= 2 && peek8(data) == '#' && peek8(data + 1) == '!' {
+        if size >= 2 && file_peek(p.disk, node, 0, 2) == 0x2123 {
             // A script: run the interpreter its first line names, with the script as its argument.
             // The line is whatever bytes the file holds, not necessarily text.
             let raw: Vec<u8> = []
             for i in 2..least(size, 256) {
-                let b = peek8(data + i)
+                let b = file_peek(p.disk, node, i, 1)
                 if b == '\n' { break }
                 raw.push(b.to_u8())
             }

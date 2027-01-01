@@ -107,6 +107,24 @@ fn k2_move(mut k: Keep, kind: u64, runs: Vec<u64>, mem: u64, bytes: u64) -> bool
 
 /// Clears both roots and writes the superblock of this format. The roots go first and durably: a root left from
 /// an earlier life of the drive must never be found under a fresh superblock.
+/// Reads or writes the first `bytes` bytes of file `n` through its runs on the drive. Two rows of borders are walked
+/// at once: the drive's runs and the file's pieces in memory. Each request ends at whichever comes first.
+fn k2_file(mut k: Keep, kind: u64, runs: Vec<u64>, d: Disk, n: u64, bytes: u64) -> bool needs { Hw, std.Unsafe } {
+    let done = 0u64
+    for r in runs {
+        if done >= bytes { break }
+        let len = least(run_count(r) * PAGE, bytes - done)
+        let in_run = 0u64
+        while in_run < len {
+            let step = least(len - in_run, to_border(d, n, done + in_run))
+            if !keep_rw(mut k, kind, block_sector(run_first(r)) + in_run / 512, byte_at(d, n, done + in_run), step) { return false }
+            in_run += step
+        }
+        done += len
+    }
+    done >= bytes
+}
+
 fn k2_setup(mut k: Keep) -> bool needs { Hw, std.Unsafe } {
     k2_cap(mut k)
     Hw.zero(k.buf, 512)
@@ -309,8 +327,8 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
         let file = node.mode & 0xF000 == 0x8000
         let sum = 0u64
         if again[i] {
-            sum = data_sum(d, n)
-            if ok { ok = k2_move(mut k, 1, runs[i], node.data, page_up(node.size)) }
+            sum = data_sum(d, n, k.buf)
+            if ok { ok = k2_file(mut k, 1, runs[i], d, n, page_up(node.size)) }
         } else if file && node.size > 0 {
             sum = k.held_sum[n]
         }
@@ -636,11 +654,11 @@ fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, s
             } else if n >> 63 == 1 || is_dir(d, n) || disk_resize(mut d, n, 0) != 0 || disk_resize(mut d, n, size) != 0 {
                 result = 2
             } else {
-                if size > 0 && !k2_move(mut k, 0, runs, d.nodes[n].data, len) {
+                if size > 0 && !k2_file(mut k, 0, runs, d, n, len) {
                     result = 0
                     break
                 }
-                if size > 0 && size < len { Hw.zero(d.nodes[n].data + size, len - size) }
+                if size > 0 && size < len { file_zero(d, n, size, len - size) }
                 d.nodes[n].mode = mode
                 d.nodes[n].uid = uid
                 d.nodes[n].gid = gid

@@ -38,6 +38,25 @@ static int sym(long seed, long N) {unsigned long s=88172645463325252ul^(seed*265
 
 int main(int argc, char **argv) {
     if (argc > 3 && !strcmp(argv[1], "sym")) return sym(atol(argv[2]), atol(argv[3]));
+    if (argc > 1 && !strcmp(argv[1], "through")) {   // a path through something that is not a folder: what Linux says, call by call
+        int right = 0, all = 0; struct stat st; char b[64], *none[] = { 0 };
+        #define IS(call, want) do { errno = 0; long r_ = (long)(call); all++; if (r_ == -1 && errno == (want)) right++; else printf("links: through: %s gave %ld, errno %d\n", #call, r_, errno); } while (0)
+        #define OK(call) do { errno = 0; long r_ = (long)(call); all++; if (r_ >= 0) right++; else printf("links: through: %s failed, errno %d\n", #call, errno); } while (0)
+        mkdir(at("d"), 0755); put("d/f", "f"); symlink("f", at("d/s")); symlink("loop", at("d/loop")); mkdir(at("d/sub"), 0755); chdir(at("d"));
+        IS(open("f/", O_RDONLY), ENOTDIR); IS(open("f/x", O_RDONLY), ENOTDIR); IS(open("f/x", O_CREAT | O_WRONLY, 0644), ENOTDIR);
+        IS(stat("f/", &st), ENOTDIR); IS(stat("f/.", &st), ENOTDIR); IS(stat("f/..", &st), ENOTDIR); IS(lstat("f/", &st), ENOTDIR); IS(stat("f/x/y", &st), ENOTDIR);
+        IS(access("f/", F_OK), ENOTDIR); IS(chmod("f/", 0600), ENOTDIR); IS(truncate("f/", 0), ENOTDIR); IS(readlink("f/", b, sizeof b), ENOTDIR);
+        IS(unlink("f/"), ENOTDIR); IS(unlink("f/."), ENOTDIR); IS(rmdir("f/"), ENOTDIR); IS(mkdir("f/new", 0755), ENOTDIR); IS(rename("f/", "g"), ENOTDIR); IS(rename("sub", "f/in"), ENOTDIR);
+        IS(link("f/", "h"), ENOTDIR); IS(link("f", "f/h"), ENOTDIR); IS(symlink("x", "f/l"), ENOTDIR); IS(chdir("f/"), ENOTDIR); IS(execve("f/", none, none), ENOTDIR);
+        IS(stat("s/", &st), ENOTDIR); IS(stat("s/x", &st), ENOTDIR); IS(unlink("s/"), ENOTDIR);
+        IS(open("loop", O_RDONLY), ELOOP); IS(stat("loop", &st), ELOOP); IS(stat("loop/x", &st), ELOOP); IS(open("loop/x", O_CREAT | O_WRONLY, 0644), ELOOP); IS(chdir("loop"), ELOOP);
+        IS(stat("nothere/x", &st), ENOENT); IS(stat("nothere/", &st), ENOENT); IS(stat("sub/nothere/..", &st), ENOENT);
+        OK(lstat("loop", &st)); OK(lstat("s", &st)); OK(stat("s", &st)); OK(stat("sub/", &st)); OK(stat("sub/.", &st)); OK(stat("sub/..", &st)); OK(stat("sub/../f", &st)); OK(stat("./f", &st)); OK(stat(".//f", &st));
+        OK(mkdir("made/", 0755)); OK(rmdir("made/")); OK(open("sub/", O_RDONLY));
+        all++; right += holds("d/f", "f") && !lstat("s", &st) && !lstat("f", &st) && st.st_size == 1;      // and after all that, the file is as it was
+        chdir("/"); unlink(at("d/f")); unlink(at("d/s")); unlink(at("d/loop")); rmdir(at("d/sub")); rmdir(at("d")); rmdir(top);
+        printf("links: through %d of %d right\n", right, all); return right != all;
+    }
     setvbuf(stdout, 0, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "pair")) { int f = open("/tmp/pair1", O_CREAT | O_WRONLY, 0644); write(f, "p", 1); close(f); printf("links: pair %d\n", link("/tmp/pair1", "/tmp/pair2")); return 0; }
     if (argc > 1 && !strcmp(argv[1], "single")) {   // after the kernel prompt's own rm took /tmp/pair1

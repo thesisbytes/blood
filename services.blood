@@ -92,13 +92,13 @@ fn svc_read(p: Proc, name: str, n: u64) -> Service needs { std.Unsafe } {
     let lines = 0u64
     while at < node.size {
         let end = at
-        while end < node.size && peek8(node.data + end) != '\n' { end += 1 }
+        while end < node.size && file_peek(p.disk, n, end, 1) != '\n' { end += 1 }
         if end - at > 512 { return svc_refused(name, "a line is longer than 512 letters") }
         for i in at..end {
-            let b = peek8(node.data + i)
+            let b = file_peek(p.disk, n, i, 1)
             if b < 0x20 || b > 0x7E { return svc_refused(name, "it holds bytes that are not plain text") }
         }
-        let line = text_at(node.data + at, end - at).trim()
+        let line = file_text(p.disk, n, at, end - at).trim()
         at = end + 1
         if line.is_empty() || line.byte(0) == '#' { continue }
         lines += 1
@@ -255,7 +255,13 @@ fn log_write(mut p: Proc, i: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsa
         if o == NONE { o = disk_create(mut p.disk, old, 0x81A0, "") }
         let keep = least(size, LOG_MOST)
         if o >> 63 == 0 && p.disk.nodes[o].mode & 0xF000 == 0x8000 && svc_roots(p.disk, o) && disk_resize(mut p.disk, o, 0) == 0 {
-            let _ = disk_write(mut p.disk, o, 0, p.disk.nodes[n].data + (size - keep), keep)
+            // From one file into another, a stretch at a time: neither may be read or written across a border.
+            let done = 0u64
+            while done < keep {
+                let step = least(keep - done, to_border(p.disk, n, size - keep + done))
+                if disk_write(mut p.disk, o, done, byte_at(p.disk, n, size - keep + done), step) != step { break }
+                done += step
+            }
         }
         let _ = disk_resize(mut p.disk, n, 0)
     }
@@ -668,6 +674,6 @@ fn svc_note(mut p: Proc, i: u64, line: str) needs { Hw, std.Unsafe } {
     if n == NONE { return }
     let size = p.disk.nodes[n].size
     if size + line.len() > LOG_MOST || disk_resize(mut p.disk, n, size + line.len()) != 0 { return }
-    for j in 0..line.len() { poke8(p.disk.nodes[n].data + size + j, line.byte(j)) }
+    for j in 0..line.len() { poke8(byte_at(p.disk, n, size + j), line.byte(j)) }
     if !p.disk.moved.is_empty() { fix_moved(mut p) }
 }

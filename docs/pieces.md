@@ -1,10 +1,13 @@
-# A file in more than one piece: a design, not built
+# A file in more than one piece
 
-Asked for by Central after hard links: today a file's bytes are one run of memory, so a file that cannot grow where it
-lies is copied to a bigger run, and for that moment it needs room for two of itself. This page is the plan. No code
-yet; Central takes the page apart first.
+Asked for by Central after hard links: a file's bytes were one run of memory, so a file that could not grow where it
+lay was copied to a bigger run, and for that moment needed room for two of itself.
 
-## What there is now
+**Where this stands.** Central took the plan apart (its four answers and six changes are worked in below). Built:
+the memory half, "As built: memory" at the end. Not built: saving piece by piece; every changed file is still
+written to the keep drive whole, exactly as before.
+
+## What there was
 
 - A file's node has `data` (an address), `cap` (room, whole pages) and `size`. A file of the disk image points into
   the image (`ram` false) and is never changed there; the first write copies it into memory of its own.
@@ -31,9 +34,9 @@ and writing such a file takes one comparison more than today. On the keep drive 
 borrowed and never changed; it has no pieces and needs none (nothing grows it: the first write copies it out, and
 that copy is made piece by piece, so it no longer needs one run as long as the file either). `exec` borrows image
 pages in place, sixteen at a time, exactly as now. A program that is a file of its own memory (something compiled or
-downloaded here) is mapped page by page through the same lookup as any mapping. The loader's own reads (the ELF
-header and program headers, a `#!` line) must lie in the first piece; a program whose headers do not is refused
-(ENOEXEC). Real headers are in the first few hundred bytes.
+downloaded here) is mapped page by page through the same lookup as any mapping. The loader's own reads (the ELF header, the program headers, the interpreter's name, a `#!` line) go
+through the same lookup, a byte at a time, wherever in the file they are: `patchelf` puts headers and names at the
+end of a file, and such a program must go on running. More than 64 KB of program headers are refused, as on Linux.
 
 **One way in.** One function answers "where is position P of file N, and how many bytes from there are in the same
 piece". Nothing else may add a position to `data`. So **`Hw.copy` never runs over a border**: every read and write
@@ -77,21 +80,34 @@ replace stay with the save before until the save after, and the root names one s
 are then partly shared between the two saves; the block map is already per block (a file that did not change is
 shared whole today).
 
-**The checksum is the open cost.** A record has one sum over the whole file, made in steps of 256 KB that feed
-into each other, so the sum of a file cannot be put together from sums of its pieces. First step: when any piece
-changed, sum the whole file again in memory (no drive reads). To be measured on a 256 MB file before anything is
-decided; if it is too slow, sums per piece are a feature bit, and that is a format change older kernels refuse.
+**The checksum.** A record has one sum over the whole file, made in steps of 256 KB that feed into each other, so
+the sum of a file cannot be put together from sums of its pieces. Central measured summing 256 MB again: 65 ms on
+a laptop at 1.3 GHz. So: no sums per piece, no feature bit. And it can be nearly free: 2 MB is eight whole steps, so
+the running sum at each border can be kept beside the piece; a change in piece *i* sums again from *i* on, an
+append only the last piece.
+
+**A missed stamp is worse than it was** (Central). A write the save does not notice leaves an old piece under a
+new sum of the whole file, and the next start leaves the file out as damaged. So a piece under a writable shared
+mapping is written at every save for as long as the mapping stands; and a test switch makes each save read back
+every piece it did *not* write and compare it with memory. The whole suite runs with that switch once.
+
+**Runs are joined** where pieces lie next to each other on the drive, so that a 256 MB file does not always cost
+128 runs in the table.
+
+**Two rows of borders.** Saving and loading walk the drive's runs and the file's pieces at once; each request to the
+drive ends at whichever border comes first (`k2_file`, built already for whole files).
 
 **Loading** reads each piece from its part of the runs. A damaged file is left out whole, as now.
 
 **Format 1** writes every file whole at every save anyway; it only has to walk the pieces.
 
-## The places that change
+## The places that changed
 
-`disk_reserve`, `disk_resize`, `disk_write`, reading (`read`, `pread`, `sendfile`), `disk_reap`; `touch` (three
-places) and the copy of an image file on first write; the loaders (`elf_sane`, `elf_needs`, the `#!` reader, twice);
-the services' reading of their own file, the log's cut to 1 MB and `svc_note`; `cat` at the prompt; `data_sum`,
-both saves and both loads of the keep drive; `fix_moved`. That is all of them (`grep '\.data'`).
+`disk_reserve`, `disk_resize`, `disk_write`, `disk_put`, `disk_reap`; reading; `touch` (three places) and the copy of
+an image file on first write; the loaders (`elf_sane`, `load_elf`, `elf_needs`, the `#!` reader in `execve` and
+`script_args`); the services' reading of their own file, the log's cut to 1 MB (which copies from one file into
+another: a stretch at a time) and `svc_note`; `cat` at the prompt; `data_sum`, both saves and both loads of the keep
+drive. `grep '\.data'` now shows the lookup (`byte_at`), taking and giving back pieces, and nothing else.
 
 ## Tests it needs
 
@@ -104,9 +120,31 @@ both saves and both loads of the keep drive; `fix_moved`. That is all of them (`
   many; the hostile tables unchanged (the format is); how much a 4 KB append to a 200 MB file writes.
 - Memory cut into small holes (many small files, every second one removed): a 100 MB file must still be written.
 
-## Questions for Central
+## As built: memory
 
-1. 2 MB: right size? A test switch for 8 KB pieces needs the size to be a variable, not a constant; fine?
-2. The checksum: sum the whole file in memory at first and measure, or sums per piece (a feature bit) from the start?
-3. Holes: leave out, as planned here?
-4. Headers in the first piece or ENOEXEC: acceptable?
+- **Pieces of 2 MB** (`PIECE` in `fs.blood`); `byte_at` and `to_border` are the one way in; `file_get`, `file_set`,
+  `file_zero`, `file_peek`, `file_text` are loops over them. A file's first piece is `data`; the rest are in `rows`,
+  found through `row`; `cap` is the room of all pieces together. A file of one piece is in neither.
+- **Growing**: up to 2 MB as before (in place if it can, else double and move). Beyond: full pieces are taken new
+  and never move; the last piece grows in place or moves, and doubles like a small file so that appending moves it a
+  few times per 2 MB. A file set to its size at once takes exactly that. If a piece cannot be had, the ones just
+  taken go back and nothing has changed.
+- **Shrinking** gives whole pieces back. Every move or loss of a piece puts the file on `moved`.
+- **Memory out of reach** (Central measured it): a program that gives back every second page of its memory leaves
+  holes of one page; 2 MB pieces fit there as little as 64 KB ones would (54 MB against 214 MB for single pages).
+  Smaller pieces would not help; that memory stays out of reach for files.
+- **A futex in a shared file mapping** is known by file and position now, not by its page in memory, so a sleeper
+  is still found after the file's bytes have moved.
+- **The test switch** `pieces=8k` on the kernel's command line makes pieces 8 KB. A step of the keep drive's sum
+  (256 KB) then lies across borders, and is gathered in the keep's buffer first; with 2 MB pieces it never does.
+  `PIECES=8k ./test.py` runs every part that way.
+- **Measured**: `hostile behind` (a file at 55% of the room, another file made right behind it, then the first
+  grown to 90%): the kernel before stops at 82 of 132 MB on a 300 MB machine and 152 of 227 MB on 512 MB; now it
+  gets there on both. `pieces rand` (writes, reads, cuts, shared and private mappings around the borders of 8 KB
+  and 2 MB) gives Linux's number for seeds 1 to 3, with both piece sizes.
+- The keep drive reads and writes a file through its pieces, but still every changed file whole.
+
+## Still to build: the keep drive, piece by piece
+
+As planned under "The keep drive" above: a stamp per piece, untouched pieces keep their runs, runs joined, running
+sums at borders, pieces under a writable shared mapping always written, and the read-back switch.

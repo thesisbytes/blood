@@ -161,6 +161,17 @@ fn keep_rw(mut k: Keep, kind: u64, sector: u64, at: u64, len: u64) -> bool needs
     true
 }
 
+/// Reads or writes `len` bytes of file `n` from its start, at `sector` on, piece by piece.
+fn keep_file(mut k: Keep, kind: u64, sector: u64, d: Disk, n: u64, len: u64) -> bool needs { Hw, std.Unsafe } {
+    let done = 0u64
+    while done < len {
+        let step = least(len - done, to_border(d, n, done))
+        if !keep_rw(mut k, kind, sector + done / 512, byte_at(d, n, done), step) { return false }
+        done += step
+    }
+    true
+}
+
 fn keep_flush(mut k: Keep) -> bool needs { Hw, std.Unsafe } {
     if !k.flush { return true }
     keep_io(mut k, 4, 0, 0, 0)
@@ -336,7 +347,9 @@ fn depth_of(path: str) -> u64 {
 }
 
 /// Checksum of a file's bytes as they are stored: whole pages, zero past the end.
-fn data_sum(d: Disk, n: u64) -> u64 needs { Hw } {
+/// `buf` is room for one step (the keep's own buffer), used only when a step lies across a border of the file's
+/// pieces: with pieces of 2 MB, eight steps each, it never does; with the small pieces of the tests it always does.
+fn data_sum(d: Disk, n: u64, buf: u64) -> u64 needs { Hw, std.Unsafe } {
     // In the same pieces as `copy_read` checks it: each call to `sum` ends with a step of its own, so the
     // sum of a whole file is not the sum of its pieces.
     let len = page_up(d.nodes[n].size)
@@ -344,7 +357,12 @@ fn data_sum(d: Disk, n: u64) -> u64 needs { Hw } {
     let done = 0u64
     while done < len && d.nodes[n].size > 0 {
         let step = least(len - done, KEEP_CHUNK)
-        h = Hw.sum(d.nodes[n].data + done, step, h)
+        if step <= to_border(d, n, done) {
+            h = Hw.sum(byte_at(d, n, done), step, h)
+        } else {
+            file_get(d, n, done, buf, step)
+            h = Hw.sum(buf, step, h)
+        }
         done += step
     }
     h
@@ -394,7 +412,7 @@ fn keep_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
         poke64(at, (node.mode & 0xFFFF) | ((node.uid & 0xFFFFFF) << 16) | ((node.gid & 0xFFFFFF) << 40))
         poke64(at + 8, if file { node.size } else { 0 })
         poke64(at + 16, node.mtime)
-        poke64(at + 24, if file { data_sum(d, n) } else { 0 })
+        poke64(at + 24, if file { data_sum(d, n, k.buf) } else { 0 })
         poke16(at + 32, node.path.len().to_u16())
         poke16(at + 34, node.link.len().to_u16())
         at += 36
@@ -421,7 +439,7 @@ fn keep_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
         if !ok { break }
         if d.nodes[n].mode & 0xF000 != 0x8000 || d.nodes[n].size == 0 { continue }
         let len = page_up(d.nodes[n].size)
-        ok = keep_rw(mut k, 1, sector, d.nodes[n].data, len)
+        ok = keep_file(mut k, 1, sector, d, n, len)
         sector += len / 512
     }
     ok = ok && keep_flush(mut k)
@@ -543,11 +561,11 @@ fn copy_read(mut k: Keep, mut d: Disk, which: u64, into: bool) -> u64 needs { Hw
             } else if n >> 63 == 1 || is_dir(d, n) || disk_resize(mut d, n, 0) != 0 || disk_resize(mut d, n, size) != 0 {
                 result = 2
             } else {
-                if size > 0 && !keep_rw(mut k, 0, sector, d.nodes[n].data, len) {
+                if size > 0 && !keep_file(mut k, 0, sector, d, n, len) {
                     result = 0
                     break
                 }
-                if size > 0 && size < len { Hw.zero(d.nodes[n].data + size, len - size) }
+                if size > 0 && size < len { file_zero(d, n, size, len - size) }
                 d.nodes[n].mode = mode
                 d.nodes[n].uid = uid
                 d.nodes[n].gid = gid

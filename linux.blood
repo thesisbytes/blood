@@ -278,6 +278,15 @@ fn proc_names(p: Proc, path: str, mut kinds: Vec<u64>) -> Vec<str> {
 
 /// An absolute path with `.`, `..` and symbolic links worked out.
 fn resolve(p: Proc, path: str, follow: bool) -> str {
+    let why = 0u64
+    walk(p, path, follow, mut why)
+}
+
+/// `resolve`, and why the path leads nowhere if it does: `why` is 0, or ENOTDIR for a path that goes through
+/// something that is not a folder (`file/x`, `file/`, `file/..`), or ELOOP for too many links. The name is then one
+/// that nothing has, so a caller that does not look at `why` finds nothing there, and can make nothing there.
+fn walk(p: Proc, path: str, follow: bool, mut why: u64) -> str {
+    why = 0
     // A process shut into a folder (chroot) names everything from that folder's top.
     let root = jail(p)
     let full = if path.starts_with("/") { "$root$path" } else { "${p.cwd}/$path" }
@@ -292,6 +301,12 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
             if part == ".." {
                 // The top of the jail is as far up as it goes.
                 if !root.is_empty() && out.len() <= root.len() { continue }
+                // Up from something that is not there is nowhere. (What the kernel makes up under /proc, /dev and
+                // /sys is not in the index, and is left alone.)
+                if !out.is_empty() && !p.disk.index.contains(out) && !out.starts_with("/proc") && !out.starts_with("/dev") && !out.starts_with("/sys") {
+                    why = ENOENT
+                    return "/proc/closed/way"
+                }
                 let cut = 0u64
                 for j in 0..out.len() { if out.byte(j) == '/' { cut = j } }
                 out = out[0..cut].clone()
@@ -312,6 +327,15 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
                 hopped = true
                 break
             }
+            // More of the path follows (a name, `.`, `..`, or only the slash): then this must be a folder.
+            if !last {
+                if p.disk.index.lookup(next) is .Some(n) {
+                    if p.disk.nodes[n].mode & 0xF000 != 0x4000 {
+                        why = ENOTDIR
+                        return "/proc/closed/way"
+                    }
+                }
+            }
             out = next
         }
         if !hopped {
@@ -322,6 +346,7 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
     }
     // Too many, or a link that leads to itself: nowhere. Never the link itself, which would then be opened as a
     // file. And never a name that could be made: the folder is not there, so O_CREAT finds nowhere either.
+    why = 40
     "/proc/closed/way"
 }
 
@@ -559,7 +584,7 @@ fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.U
         // Map the file's own page, writable if allowed, and never as a page this process owns. Past the end of
         // what the file holds there is nothing to map.
         if v.off + (base - v.start) + PAGE > page_up(p.disk.nodes[v.node].size) { return false }
-        poke64(at, (p.disk.nodes[v.node].data + v.off + (base - v.start) - KBASE) | (flags(v.prot, true) - OWNED))
+        poke64(at, (byte_at(p.disk, v.node, v.off + (base - v.start)) - KBASE) | (flags(v.prot, true) - OWNED))
         Hw.flush(base)
         return true
     }
@@ -611,7 +636,8 @@ fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.U
     let size = if v.node == NONE { 0 } else { p.disk.nodes[v.node].size }
     if v.node != NONE && !write && pos + PAGE <= size && !p.disk.nodes[v.node].ram {
         // Borrow boot-image pages in place (they never change or move), a few ahead, so a 300 MB program costs almost no memory.
-        let data = p.disk.nodes[v.node].data
+        // An image file is one run, so the pages after this one follow it in memory.
+        let data = byte_at(p.disk, v.node, 0)
         for k in 0..16 {
             let there = base + k * PAGE
             if there >= v.end || pos + (k + 1) * PAGE > size { break }
@@ -629,7 +655,7 @@ fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.U
     }
     let fresh = Hw.pages(1)
     if fresh == 0 { return false }
-    if v.node != NONE && pos < size { Hw.copy(fresh, p.disk.nodes[v.node].data + pos, least(PAGE, size - pos)) }
+    if v.node != NONE && pos < size { Hw.copy(fresh, byte_at(p.disk, v.node, pos), least(PAGE, size - pos)) }
     poke64(at, (fresh - KBASE) | flags(v.prot, true))
     Hw.flush(base)
     true
@@ -885,22 +911,23 @@ struct Loaded { ok: bool, entry: u64, headers: u64, count: u64, end: u64, interp
 /// Whether a file is an x86-64 program whose headers stay inside the file and inside sane addresses.
 /// Checked before anything is added up or mapped: a file can claim any number in any field.
 fn elf_sane(p: Proc, node: u64) -> bool needs { std.Unsafe } {
-    let f = p.disk.nodes[node].data
     let size = p.disk.nodes[node].size
     let far = 0x10000000000u64
-    if size < 64 || peek32(f) != 0x464C457F || peek8(f + 4) != 2 || peek16(f + 18) != 62 { return false }
-    let kind = peek16(f + 16)
+    if size < 64 || file_peek(p.disk, node, 0, 4) != 0x464C457F || file_peek(p.disk, node, 4, 1) != 2 || file_peek(p.disk, node, 18, 2) != 62 { return false }
+    let kind = file_peek(p.disk, node, 16, 2)
     if kind != 2 && kind != 3 { return false }
-    let ph = peek64(f + 32)
-    let count = peek16(f + 56)
-    if peek64(f + 24) >= far || ph > size || count * 56 > size - ph { return false }
+    let ph = file_peek(p.disk, node, 32, 8)
+    let count = file_peek(p.disk, node, 56, 2)
+    if file_peek(p.disk, node, 24, 8) >= far || ph > size || count * 56 > size - ph { return false }
+    // Linux takes no more than 64 KB of program headers either.
+    if count * 56 > 65536 { return false }
     for i in 0..count {
-        let h = f + ph + i * 56
-        let what = peek32(h)
-        let off = peek64(h + 8)
-        let at = peek64(h + 16)
-        let file_len = peek64(h + 32)
-        let mem_len = peek64(h + 40)
+        let h = ph + i * 56
+        let what = file_peek(p.disk, node, h, 4)
+        let off = file_peek(p.disk, node, h + 8, 8)
+        let at = file_peek(p.disk, node, h + 16, 8)
+        let file_len = file_peek(p.disk, node, h + 32, 8)
+        let mem_len = file_peek(p.disk, node, h + 40, 8)
         if what == 3 && (file_len < 2 || file_len > 256 || off > size || file_len > size - off) { return false }
         if what != 1 { continue }
         if off > size || file_len > size - off || mem_len < file_len { return false }
@@ -912,23 +939,22 @@ fn elf_sane(p: Proc, node: u64) -> bool needs { std.Unsafe } {
 }
 
 fn load_elf(mut p: Proc, node: u64, shift: u64) -> Loaded needs { Hw, std.Unsafe } {
-    let f = p.disk.nodes[node].data
     let out = Loaded { ok: false, entry: 0, headers: 0, count: 0, end: 0, interp: "" }
     if !elf_sane(p, node) { return out }
-    let bias = if peek16(f + 16) == 3 { shift } else { 0 }
-    let ph = peek64(f + 32)
-    out.count = peek16(f + 56)
-    out.entry = peek64(f + 24) + bias
+    let bias = if file_peek(p.disk, node, 16, 2) == 3 { shift } else { 0 }
+    let ph = file_peek(p.disk, node, 32, 8)
+    out.count = file_peek(p.disk, node, 56, 2)
+    out.entry = file_peek(p.disk, node, 24, 8) + bias
     for i in 0..out.count {
-        let h = f + ph + i * 56
-        let kind = peek32(h)
-        let off = peek64(h + 8)
-        let file_len = peek64(h + 32)
-        if kind == 3 { out.interp = text_at(f + off, file_len - 1) }
+        let h = ph + i * 56
+        let kind = file_peek(p.disk, node, h, 4)
+        let off = file_peek(p.disk, node, h + 8, 8)
+        let file_len = file_peek(p.disk, node, h + 32, 8)
+        if kind == 3 { out.interp = file_text(p.disk, node, off, file_len - 1) }
         if kind != 1 { continue }
-        let at = peek64(h + 16) + bias
-        let mem_len = peek64(h + 40)
-        let bits = peek32(h + 4)
+        let at = file_peek(p.disk, node, h + 16, 8) + bias
+        let mem_len = file_peek(p.disk, node, h + 40, 8)
+        let bits = file_peek(p.disk, node, h + 4, 4)
         let prot = (bits >> 2 & 1) | (bits & 2) | (bits & 1) << 2
         if ph >= off && ph < off + file_len { out.headers = at + ph - off }
         let start = page_down(at)
@@ -1165,7 +1191,9 @@ fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Uns
     // O_PATH (0x200000) only names a file: nothing is made, cut short, read or written through it.
     let named = asked & 0x200000 != 0
     let how = if named { asked & 0x2B0000 } else { asked }
-    let path = resolve(p, raw, true)
+    let path_why = 0u64
+    let path = walk(p, raw, true, mut path_why)
+    if path_why != 0 { return fault_code(path_why) }
     // /proc/services: how a program asks what the prompt's `services` and `service` do. Root's alone. Opened for
     // reading it is the list. Opened for reading and writing, a line "NAME stop" (or start, restart) written to it is
     // carried out, and what the prompt would have said can then be read from the same open file.
@@ -1277,7 +1305,7 @@ fn read_fd(mut p: Proc, fd: u64, at: u64, len: u64, from: u64) -> u64 needs { Hw
             let size = p.disk.nodes[n].size
             got = if pos < size { least(len, size - pos) } else { 0 }
             if !ready(mut p, at, got, true) { return fault_code(EFAULT) }
-            Hw.copy(at, p.disk.nodes[n].data + pos, got)
+            file_get(p.disk, n, pos, at, got)
         },
         .Text => {
             let size = p.fds[fd].text.len()
@@ -1442,7 +1470,9 @@ fn put_owner(at: u64, wide: bool, uid: u64, gid: u64) needs { std.Unsafe } {
 
 fn stat_path(mut p: Proc, raw: str, at: u64, follow: bool, wide: bool) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
-    let path = resolve(p, raw, follow)
+    let path_why = 0u64
+    let path = walk(p, raw, follow, mut path_why)
+    if path_why != 0 { return fault_code(path_why) }
     if !may_reach(p, path) { return fault_code(EACCES) }
     if p.disk.index.lookup(path) is .Some(n) {
         // A link is as long as what it says: git compares that, and takes a link of 0 bytes for a changed file.
@@ -1735,6 +1765,9 @@ fn nap(mut p: Proc, at: u64, absolute: bool, wall: bool) -> u64 needs { Hw, std.
 fn futex_key(mut p: Proc, addr: u64) -> u64 needs { Hw, std.Unsafe } {
     for v in p.vmas {
         if !v.shared || addr < v.start || addr >= v.end { continue }
+        // In a shared mapping of a file: the file and the place in it. That is the same for every process that has it
+        // mapped, wherever, and stays the same when the file's bytes move in memory.
+        if v.node != NONE && v.node < 0x400000 && v.off + (addr - v.start) < MAX_SIZE { return 0x8000000000000000 | (v.node << 40) | (v.off + (addr - v.start)) }
         if !ready(mut p, addr, 1, false) { return addr }
         let at = slot(page_down(addr), false)
         if at == 0 || peek64(at) & 1 == 0 { return addr }
@@ -1843,7 +1876,9 @@ fn end_thread(mut p: Proc, mut con: Con, code: u64) needs { Hw, std.Unsafe } {
 
 fn read_link(mut p: Proc, raw: str, at: u64, len: u64) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
-    let path = resolve(p, raw, false)
+    let path_why = 0u64
+    let path = walk(p, raw, false, mut path_why)
+    if path_why != 0 { return fault_code(path_why) }
     if !may_reach(p, path) { return fault_code(EACCES) }
     let faked = proc_link(p, path)
     let link = if !faked.is_empty() { faked } else {
@@ -1856,7 +1891,9 @@ fn read_link(mut p: Proc, raw: str, at: u64, len: u64) -> u64 needs { Hw, std.Un
 
 fn remove(mut p: Proc, raw: str, folder: bool) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
-    let path = resolve(p, raw, false)
+    let path_why = 0u64
+    let path = walk(p, raw, false, mut path_why)
+    if path_why != 0 { return fault_code(path_why) }
     let .Some(n) = p.disk.index.lookup(path) else { return fault_code(ENOENT) }
     // Whether the caller may is asked before what is there is told.
     if !may_alter(p, path, n) { return fault_code(if may_reach(p, path) && stuck(p, path, n) { EPERM } else { EACCES }) }
@@ -1877,8 +1914,12 @@ fn remove(mut p: Proc, raw: str, folder: bool) -> u64 needs { Hw, std.Unsafe } {
 /// way to keep a file someone else wanted gone.
 fn link_call(mut p: Proc, old_raw: str, new_raw: str, follow: bool) -> u64 needs { Hw, std.Unsafe } {
     if old_raw.is_empty() || new_raw.is_empty() { return fault_code(ENOENT) }
-    let old = resolve(p, old_raw, follow)
-    let new = resolve(p, new_raw, false)
+    let old_why = 0u64
+    let old = walk(p, old_raw, follow, mut old_why)
+    if old_why != 0 { return fault_code(old_why) }
+    let new_why = 0u64
+    let new = walk(p, new_raw, false, mut new_why)
+    if new_why != 0 { return fault_code(new_why) }
     if !may_reach(p, old) || !may_reach(p, new) { return fault_code(EACCES) }
     let .Some(n) = p.disk.index.lookup(old) else { return fault_code(ENOENT) }
     if old_raw.ends_with("/") && !is_dir(p.disk, n) { return fault_code(ENOTDIR) }
@@ -1905,8 +1946,12 @@ fn link_call(mut p: Proc, old_raw: str, new_raw: str, follow: bool) -> u64 needs
 
 fn rename(mut p: Proc, old_raw: str, new_raw: str) -> u64 needs { Hw, std.Unsafe } {
     if old_raw.is_empty() || new_raw.is_empty() { return fault_code(ENOENT) }
-    let old = resolve(p, old_raw, false)
-    let new = resolve(p, new_raw, false)
+    let old_why = 0u64
+    let old = walk(p, old_raw, false, mut old_why)
+    if old_why != 0 { return fault_code(old_why) }
+    let new_why = 0u64
+    let new = walk(p, new_raw, false, mut new_why)
+    if new_why != 0 { return fault_code(new_why) }
     let moved = p.disk.index.lookup(old) ?? NONE
     let over = p.disk.index.lookup(new) ?? NONE
     if moved != NONE && (!may_alter(p, old, moved) || !may_alter(p, new, over)) {
@@ -1926,7 +1971,9 @@ fn rename(mut p: Proc, old_raw: str, new_raw: str) -> u64 needs { Hw, std.Unsafe
 
 fn create(mut p: Proc, raw: str, mode: u64, link: str) -> u64 needs { Hw } {
     if raw.is_empty() { return fault_code(ENOENT) }
-    let path = resolve(p, raw, false)
+    let path_why = 0u64
+    let path = walk(p, raw, false, mut path_why)
+    if path_why != 0 { return fault_code(path_why) }
     if !p.disk.index.contains(path) && !may_alter(p, path, NONE) { return fault_code(EACCES) }
     let n = disk_create(mut p.disk, path, mode, link)
     own(mut p, n)
@@ -1960,7 +2007,9 @@ fn stat_fs(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
 
 fn exists(p: Proc, raw: str) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
-    let path = resolve(p, raw, true)
+    let path_why = 0u64
+    let path = walk(p, raw, true, mut path_why)
+    if path_why != 0 { return fault_code(path_why) }
     if !may_reach(p, path) { return fault_code(EACCES) }
     let behind = ""
     if proc_who(p, path, mut behind) != NONE && (behind.is_empty() || behind == "/fd") { return 0 }
@@ -2279,7 +2328,9 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         21 => {
             let path = load_text(mut p, a)
-            let full = resolve(p, path, true)
+            let full_why = 0u64
+            let full = walk(p, path, true, mut full_why)
+            if full_why != 0 { return fault_code(full_why) }
             if !may_at(p, full, b & 7) { return fault_code(EACCES) }
             exists(p, path)
         },
@@ -2400,7 +2451,9 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 match p.fds[a].kind { .File | .Dir => n2 = p.fds[a].node, _ => return 0 }
             } else {
                 let path = at_path(mut p, a, b)
-                let full = resolve(p, path, d & 0x100 == 0)
+                let full_why = 0u64
+                let full = walk(p, path, d & 0x100 == 0, mut full_why)
+                if full_why != 0 { return fault_code(full_why) }
                 let .Some(found) = p.disk.index.lookup(full) else { return exists(p, path) }
                 if !may_reach(p, full) { return fault_code(EACCES) }
                 n2 = found
@@ -2436,7 +2489,9 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         76 => {
             let path = load_text(mut p, a)
-            let full = resolve(p, path, true)
+            let full_why = 0u64
+            let full = walk(p, path, true, mut full_why)
+            if full_why != 0 { return fault_code(full_why) }
             let .Some(node) = p.disk.index.lookup(full) else { return fault_code(ENOENT) }
             if is_dir(p.disk, node) { return fault_code(EISDIR) }
             if b >> 63 == 1 { return fault_code(EINVAL) }
@@ -2517,7 +2572,9 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             // chmod and fchmodat: the permission bits are kept, mostly for the "may run this" bit.
             let path = if n == 90 { load_text(mut p, a) } else { at_path(mut p, a, b) }
             let bits = if n == 90 { b } else { c }
-            let full = resolve(p, path, true)
+            let full_why = 0u64
+            let full = walk(p, path, true, mut full_why)
+            if full_why != 0 { return fault_code(full_why) }
             if pty_named(p, full) != NONE { return pty_chmod(mut p, pty_named(p, full), bits) }
             let .Some(node) = p.disk.index.lookup(full) else { return exists(p, path) }
             if !may_reach(p, full) { return fault_code(EACCES) }
@@ -2541,7 +2598,9 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         92 | 94 | 260 => {
             // chown, lchown, fchownat: root gives a file to a user and a group.
             let path = if n == 260 { at_path(mut p, a, b) } else { load_text(mut p, a) }
-            let full = resolve(p, path, n == 92)
+            let full_why = 0u64
+            let full = walk(p, path, n == 92, mut full_why)
+            if full_why != 0 { return fault_code(full_why) }
             if pty_named(p, full) != NONE { return pty_chown(mut p, pty_named(p, full), if n == 260 { c } else { b }, if n == 260 { d } else { c }) }
             let .Some(node) = p.disk.index.lookup(full) else { return exists(p, path) }
             chown(mut p, node, if n == 260 { c } else { b }, if n == 260 { d } else { c })
@@ -2568,7 +2627,9 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         80 => {
             let path = load_text(mut p, a)
             if path.is_empty() { return fault_code(ENOENT) }
-            let to = resolve(p, path, true)
+            let to_why = 0u64
+            let to = walk(p, path, true, mut to_why)
+            if to_why != 0 { return fault_code(to_why) }
             let .Some(i) = p.disk.index.lookup(to) else { return fault_code(ENOENT) }
             if p.disk.nodes[i].mode & 0xF000 != 0x4000 { return fault_code(ENOTDIR) }
             if !may_reach(p, to) || !may(p, i, 1) { return fault_code(EACCES) }
@@ -2720,7 +2781,9 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         269 | 439 => {
             let path = at_path(mut p, a, b)
-            let full = resolve(p, path, true)
+            let full_why = 0u64
+            let full = walk(p, path, true, mut full_why)
+            if full_why != 0 { return fault_code(full_why) }
             if !may_at(p, full, c & 7) { return fault_code(EACCES) }
             exists(p, path)
         },
@@ -3075,12 +3138,11 @@ fn script_args(p: Proc, first: str, args: Vec<str>) -> Vec<str> needs { Hw, std.
     for a in args { argv.push(a.clone()) }
     for _ in 0..4 {
         let .Some(node) = p.disk.index.lookup(resolve(p, path, true)) else { break }
-        let data = p.disk.nodes[node].data
         let size = p.disk.nodes[node].size
-        if size < 2 || peek8(data) != '#' || peek8(data + 1) != '!' { break }
+        if size < 2 || file_peek(p.disk, node, 0, 2) != 0x2123 { break }
         let raw: Vec<u8> = []
         for i in 2..least(size, 256) {
-            let b = peek8(data + i)
+            let b = file_peek(p.disk, node, i, 1)
             if b == '\n' { break }
             raw.push(b.to_u8())
         }

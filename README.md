@@ -171,6 +171,8 @@ reboot or a kernel trap. With one (next section), they come back.
   limit, and how full the keep drive is. The keep drive warns from four fifths full; what no longer fits on it
   stays in memory only, and it says so.
 - Files from `disk.img` are never changed in place: the first write to one copies it.
+- A big file is kept in pieces of 2 MB, so it can grow to fill the room there is without ever needing room for
+  two of itself (`docs/pieces.md`).
 - A deleted file stays readable by whatever still has it open or mapped.
 - A shared mapping of a file open for writing is the file itself: writes show in every process, and are on the keep
   drive after fsync, msync(MS_SYNC) or sync.

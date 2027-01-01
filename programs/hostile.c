@@ -139,6 +139,25 @@ int main(int argc, char **argv) {
         int f = open("/tmp/bigfile", O_CREAT | O_WRONLY | O_TRUNC, 0644); while (got < room + 8 && write(f, mb, sizeof mb) == sizeof mb) got++;
         close(f); unlink("/tmp/bigfile"); printf("hostile: one file took %s of the room (%ld of %ld MB)\n", got * 10 >= room * 9 ? "nearly all" : "ONLY A PART", got, room); return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "holes")) {   // memory cut up by small files, every second one removed: a big file must still go in, in pieces
+        struct statfs s; statfs("/tmp", &s); long room = (long)s.f_bavail * s.f_bsize >> 20, files = room * 3 / 4 * 64, big = room / 2, got = 0; static char mb[1 << 20]; char name[64];
+        mkdir("/tmp/holes", 0755); long made = 0;
+        for (; made < files; made++) { sprintf(name, "/tmp/holes/%ld", made); int f = open(name, O_CREAT | O_WRONLY, 0644); if (f < 0 || write(f, mb, 16384) != 16384) { if (f >= 0) close(f); break; } close(f); }
+        for (long i = 0; i < made; i += 2) { sprintf(name, "/tmp/holes/%ld", i); unlink(name); }
+        for (int i = 0; i < (1 << 20); i++) mb[i] = (char)(i * 13 + (i >> 9));
+        int f = open("/tmp/holes/big", O_CREAT | O_RDWR | O_TRUNC, 0644); while (got < big && write(f, mb, sizeof mb) == sizeof mb) got++;
+        static char back[1 << 20]; long same = 0; lseek(f, 0, SEEK_SET); while (same < got && read(f, back, sizeof back) == sizeof back && !memcmp(back, mb, sizeof mb)) same++;
+        close(f); unlink("/tmp/holes/big"); for (long i = 1; i < made; i += 2) { sprintf(name, "/tmp/holes/%ld", i); unlink(name); } rmdir("/tmp/holes");
+        printf(made == files && got == big && same == got ? "hostile: a big file went into memory full of small holes (%ld MB beside %ld small files)\n" : "hostile: holes: ONLY %ld MB of the big file, %ld small files\n", got, made / 2); return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "behind")) {   // a big file with another file right behind it in memory grows on: it must not need room for two of itself
+        struct statfs s; statfs("/tmp", &s); long room = (long)s.f_bavail * s.f_bsize >> 20, first = room * 55 / 100, all = room * 9 / 10, got = 0; static char mb[1 << 20];
+        int f = open("/tmp/behind1", O_CREAT | O_WRONLY | O_TRUNC, 0644); while (got < first && write(f, mb, sizeof mb) == sizeof mb) got++;
+        int g = open("/tmp/behind2", O_CREAT | O_WRONLY | O_TRUNC, 0644); int other = write(g, mb, sizeof mb) == sizeof mb;
+        while (got < all && write(f, mb, sizeof mb) == sizeof mb) got++;
+        close(f); close(g); unlink("/tmp/behind1"); unlink("/tmp/behind2");
+        printf("hostile: a big file with another behind it grew %s (%ld of %ld MB)\n", other && got == all ? "on to nine tenths of the room" : "ONLY SO FAR", got, all); return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "spare")) {   // a file of more than half the room: what it does not use is there for others
         struct statfs s; statfs("/tmp", &s); long room = (long)s.f_bavail * s.f_bsize >> 20, want = room * 6 / 10, got = 0, other = 0; static char mb[1 << 20];
         int f = open("/tmp/spare1", O_CREAT | O_WRONLY | O_TRUNC, 0644); while (got < want && write(f, mb, sizeof mb) == sizeof mb) got++;

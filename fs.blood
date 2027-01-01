@@ -43,9 +43,10 @@ struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, r
 /// is empty and moving it cost as much as the folder is big, not as much as the whole disk. `dead`: the deleted
 /// nodes still waiting for their last user.
 struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, heads: Vec<u64>, dead: Vec<u64>, vers: Vec<u64>, moved: Vec<u64>, mapped: bool, boss: bool, load: bool,
-              same: Vec<u64>, links: Vec<u64>, names: Vec<Vec<u64>>, alias: Map<str, u64> }
+              same: Vec<u64>, links: Vec<u64>, names: Vec<Vec<u64>>, alias: Map<str, u64>,
+              piece: u64, row: Map<u64, u64>, rows: Vec<Vec<u64>>, rows_free: Vec<u64> }
 
-fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [], vers: [], moved: [], mapped: false, boss: true, load: false, same: [], links: [], names: [], alias: Map.new() } }
+fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [], vers: [], moved: [], mapped: false, boss: true, load: false, same: [], links: [], names: [], alias: Map.new(), piece: PIECE, row: Map.new(), rows: [], rows_free: [] } }
 
 /// Notes that a file's bytes changed: `vers[n]` is the change count at its last change. The keep drive writes a file
 /// again only when this has moved since it was saved.
@@ -218,43 +219,218 @@ fn disk_create(mut d: Disk, path: str, mode: u64, link: str) -> u64 needs { Hw }
     n
 }
 
-/// Makes sure a file owns room for `need` bytes, which must cover its current size. Bytes past the size are zero.
-fn disk_reserve(mut d: Disk, n: u64, need: u64) -> u64 needs { Hw, std.Unsafe } {
+// ---- A file in more than one piece (docs/pieces.md) ----
+//
+// A file of its own memory is a row of pieces. Every piece but the last is `d.piece` bytes (2 MB); the last is as
+// many whole pages as it needs. The first piece is `data`; the others are in `rows`, found through `row`, and a file
+// of one piece is in neither. `cap` is the room of all pieces together. A file of the disk image (`ram` false) is
+// one run inside the image, whatever its length, and has no pieces.
+//
+// Nothing but `byte_at` may add a position to `data`, and no copy may run past `to_border`.
+
+/// The size of a full piece. The test switch `pieces=8k` makes it 8 KB, so that small files are in many pieces too.
+const PIECE: u64 = 2097152
+
+/// Where byte `pos` of file `n` is in memory. `pos` must lie inside the file's room.
+fn byte_at(d: Disk, n: u64, pos: u64) -> u64 {
+    if pos < d.piece || !d.nodes[n].ram { return d.nodes[n].data + pos }
+    let r = d.row.lookup(n) ?? NONE
+    d.rows[r][pos / d.piece - 1] + pos % d.piece
+}
+
+/// How many bytes from `pos` on lie in one run of memory.
+fn to_border(d: Disk, n: u64, pos: u64) -> u64 {
+    if !d.nodes[n].ram { MAX_SIZE * 2 - pos } else { d.piece - pos % d.piece }
+}
+
+/// Copies `len` bytes of file `n` from `pos` to memory at `to`. The caller has checked that the file has them.
+fn file_get(d: Disk, n: u64, pos: u64, to: u64, len: u64) needs { Hw, std.Unsafe } {
+    let done = 0u64
+    while done < len {
+        let step = least(len - done, to_border(d, n, pos + done))
+        Hw.copy(to + done, byte_at(d, n, pos + done), step)
+        done += step
+    }
+}
+
+/// Copies `len` bytes from memory at `from` into file `n` at `pos`. The caller has made the room.
+fn file_set(d: Disk, n: u64, pos: u64, from: u64, len: u64) needs { Hw, std.Unsafe } {
+    let done = 0u64
+    while done < len {
+        let step = least(len - done, to_border(d, n, pos + done))
+        Hw.copy(byte_at(d, n, pos + done), from + done, step)
+        done += step
+    }
+}
+
+fn file_zero(d: Disk, n: u64, pos: u64, len: u64) needs { Hw, std.Unsafe } {
+    let done = 0u64
+    while done < len {
+        let step = least(len - done, to_border(d, n, pos + done))
+        Hw.zero(byte_at(d, n, pos + done), step)
+        done += step
+    }
+}
+
+/// A little-endian number of `bytes` bytes at `pos` of file `n`, read byte by byte, so it may lie across a border.
+fn file_peek(d: Disk, n: u64, pos: u64, bytes: u64) -> u64 needs { std.Unsafe } {
+    let v = 0u64
+    for i in 0..bytes { v = v | (peek8(byte_at(d, n, pos + i)) << (i * 8)) }
+    v
+}
+
+/// `len` bytes of file `n` from `pos` as text.
+fn file_text(d: Disk, n: u64, pos: u64, len: u64) -> str needs { std.Unsafe } {
+    if len <= to_border(d, n, pos) { return text_at(byte_at(d, n, pos), len) }
+    let raw: Vec<u8> = []
+    for i in 0..len { raw.push(peek8(byte_at(d, n, pos + i)).to_u8()) }
+    raw.into_str_lossy()
+}
+
+/// The file's pieces, in order: each one's address. None for a file with no room, or one of the disk image.
+fn pieces_of(d: Disk, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !d.nodes[n].ram || d.nodes[n].cap == 0 { return out }
+    out.push(d.nodes[n].data)
+    if d.nodes[n].cap > d.piece {
+        let r = d.row.lookup(n) ?? NONE
+        if r != NONE { for a in d.rows[r] { out.push(a) } }
+    }
+    out
+}
+
+/// The room of piece `i` of a file whose pieces together have `cap`.
+fn piece_room(d: Disk, cap: u64, i: u64) -> u64 { least(d.piece, cap - i * d.piece) }
+
+/// Writes down where a file's pieces are. `all` is every piece, the first included.
+fn pieces_set(mut d: Disk, n: u64, all: Vec<u64>) {
+    d.nodes[n].data = if all.is_empty() { 0 } else { all[0] }
+    let r = d.row.lookup(n) ?? NONE
+    if all.len() <= 1 {
+        if r != NONE {
+            d.rows[r] = []
+            d.rows_free.push(r)
+            let _ = d.row.remove(n)
+        }
+        return
+    }
+    let rest: Vec<u64> = []
+    for i in 1..all.len() { rest.push(all[i]) }
+    if r == NONE {
+        r = d.rows_free.pop() ?? NONE
+        if r == NONE {
+            r = d.rows.len()
+            d.rows.push([])
+        }
+        d.row.insert(n, r)
+    }
+    d.rows[r] = move rest
+}
+
+/// Gives back every piece of a file of its own memory. Its room is then none; the caller sets the size.
+fn pieces_free(mut d: Disk, n: u64) needs { Hw } {
+    if !d.nodes[n].ram || d.nodes[n].cap == 0 { return }
     let cap = d.nodes[n].cap
-    if d.nodes[n].ram && need <= cap { return 0 }
-    // Double while there is room; near the cap, take all that is left, so a filling file is moved only once more.
+    let all = pieces_of(d, n)
+    for i in 0..all.len() { Hw.free(all[i], piece_room(d, cap, i) / PAGE) }
+    d.used -= cap
+    d.nodes[n].cap = 0
+    pieces_set(mut d, n, [])
+}
+
+/// Makes sure a file owns room for `need` bytes, which must cover its current size. Bytes past the size are zero.
+/// Growing takes new pieces and at most moves the last one: never more than one piece is copied, so a file needs
+/// no room for two of itself. If the room cannot be had, nothing has changed.
+fn disk_reserve(mut d: Disk, n: u64, need: u64) -> u64 needs { Hw, std.Unsafe } {
+    let owned = d.nodes[n].ram
+    let cap = if owned { d.nodes[n].cap } else { 0 }
+    if owned && need <= cap { return 0 }
     let taken = d.used - cap
     let room = if room_for(d) > taken { page_down(room_for(d) - taken) } else { 0 }
     if page_up(need) > room { return fault_code(ENOSPC) }
-    let want = least(page_up(if need > cap * 2 { need } else { cap * 2 }), room)
-    // Longer where it lies, if what comes after it in memory is free: then nothing moves, and a big file does not
-    // need room for two of itself. Growing here costs no copy, so it takes only a little more than it needs, not
-    // double: what one file holds to spare, nobody else can use.
-    if d.nodes[n].ram && cap > 0 {
-        let least_more = page_up(need)
-        let spare = least(need / 8 + 65536, 16777216)
-        for target in [least(page_up(need + spare), room), least_more] {
-            if target > cap && target <= room && Hw.file_extend(d.nodes[n].data, cap / PAGE, target / PAGE) != 0 {
-                d.used = d.used - cap + target
-                d.nodes[n].cap = target
-                return 0
-            }
+    let piece = d.piece
+    // How much room to take. Within the first piece: double, so that a growing file is moved few times.
+    let want = 0u64
+    if need <= piece {
+        want = least(least(page_up(if need > cap * 2 { need } else { cap * 2 }), room), piece)
+    } else {
+        // The last piece doubles, as a small file does: a file that is appended to moves its last piece a few times
+        // per 2 MB, and a file set to its size at once (ftruncate) takes just that.
+        let full = need / piece * piece
+        let had = if cap > full { least(piece, cap - full) } else { 0 }
+        let tail = page_up(need - full)
+        want = full + least(if had * 2 > tail { had * 2 } else { tail }, piece)
+        if want > room { want = page_up(need) }
+    }
+    if want == 0 {
+        // An empty file of the disk image becomes an empty file of its own.
+        d.nodes[n].data = 0
+        d.nodes[n].cap = 0
+        d.nodes[n].ram = true
+        return 0
+    }
+    let old: Vec<u64> = pieces_of(d, n)
+    let count = (want + piece - 1) / piece
+    // The old pieces that are full stay where they are. The old last piece, if it is to be bigger, grows where it
+    // lies if the pages after it are free; else it moves, and that is the one copy.
+    let all: Vec<u64> = []
+    let fresh: Vec<u64> = []
+    let last_old = if old.is_empty() { NONE } else { old.len() - 1 }
+    let moved_from = 0u64
+    let failed = false
+    for i in 0..count {
+        let size = piece_room(d, want, i)
+        if i < old.len() && (i != last_old || piece_room(d, cap, i) == size) {
+            all.push(old[i])
+            continue
+        }
+        if i == last_old && Hw.file_extend(old[i], piece_room(d, cap, i) / PAGE, size / PAGE) != 0 {
+            // Longer in place. If a later piece cannot be had, it stays longer: the room is counted right below.
+            all.push(old[i])
+            d.used += size - piece_room(d, cap, i)
+            d.nodes[n].cap = cap - piece_room(d, cap, i) + size
+            cap = d.nodes[n].cap
+            continue
+        }
+        let p = Hw.file_pages(size / PAGE)
+        if p == 0 {
+            failed = true
+            break
+        }
+        if i == last_old { moved_from = old[i] }
+        all.push(p)
+        fresh.push(p)
+    }
+    if failed {
+        for i in 0..fresh.len() {
+            // Each fresh piece is as big as its place in the row says.
+            let at = all.len() - fresh.len() + i
+            Hw.free(fresh[i], piece_room(d, want, at) / PAGE)
+        }
+        return fault_code(ENOSPC)
+    }
+    if moved_from != 0 {
+        let had = piece_room(d, cap, last_old)
+        Hw.copy(all[last_old], moved_from, had)
+        Hw.free(moved_from, had / PAGE)
+    }
+    if !owned {
+        // A file of the disk image is copied out, piece by piece. The image is not touched.
+        let size = d.nodes[n].size
+        let from = d.nodes[n].data
+        let done = 0u64
+        while done < size && done < want {
+            let step = least(least(size, want) - done, piece)
+            Hw.copy(all[done / piece], from + done, step)
+            done += step
         }
     }
-    let fresh = 0u64
-    if want > 0 {
-        fresh = Hw.file_pages(want / PAGE)
-        if fresh == 0 { return fault_code(ENOSPC) }
-        let keep = least(d.nodes[n].size, want)
-        if keep > 0 { Hw.copy(fresh, d.nodes[n].data, keep) }
-    }
-    if d.nodes[n].ram && cap > 0 { Hw.free(d.nodes[n].data, cap / PAGE) }
     // Its bytes are somewhere else now. Programs that have the file mapped must be pointed there before they run again.
-    if d.mapped { d.moved.push(n) }
+    if d.mapped && (moved_from != 0 || !owned) { d.moved.push(n) }
     d.used = d.used - cap + want
-    d.nodes[n].data = fresh
     d.nodes[n].cap = want
     d.nodes[n].ram = true
+    pieces_set(mut d, n, all)
     0
 }
 
@@ -266,13 +442,22 @@ fn disk_resize(mut d: Disk, n: u64, size: u64) -> u64 needs { Hw, std.Unsafe } {
     if size < old && d.nodes[n].ram {
         if size == 0 {
             // Emptied: give the pages back at once, so a full disk can be recovered from.
-            Hw.free(d.nodes[n].data, d.nodes[n].cap / PAGE)
+            pieces_free(mut d, n)
             if d.mapped { d.moved.push(n) }
-            d.used -= d.nodes[n].cap
-            d.nodes[n].data = 0
-            d.nodes[n].cap = 0
         } else {
-            Hw.zero(d.nodes[n].data + size, old - size)
+            // Whole pieces past the new end go back. What is left of the last one is zeroed.
+            let cap = d.nodes[n].cap
+            let keep = (size + d.piece - 1) / d.piece
+            let all = pieces_of(d, n)
+            if keep < all.len() {
+                let stay: Vec<u64> = []
+                for i in 0..all.len() { if i < keep { stay.push(all[i]) } else { Hw.free(all[i], piece_room(d, cap, i) / PAGE) } }
+                d.used = d.used - cap + keep * d.piece
+                d.nodes[n].cap = keep * d.piece
+                pieces_set(mut d, n, stay)
+                if d.mapped { d.moved.push(n) }
+            }
+            file_zero(d, n, size, least(old, d.nodes[n].cap) - size)
         }
         d.nodes[n].size = size
     } else if size < old {
@@ -301,7 +486,7 @@ fn disk_write(mut d: Disk, n: u64, pos: u64, from: u64, len: u64) -> u64 needs {
     let size = d.nodes[n].size
     let r = disk_reserve(mut d, n, if end > size { end } else { size })
     if r != 0 { return r }
-    Hw.copy(d.nodes[n].data + pos, from, len)
+    file_set(d, n, pos, from, len)
     if end > size { d.nodes[n].size = end }
     d.nodes[n].mtime = now_secs(d)
     len
@@ -313,7 +498,7 @@ fn disk_put(mut d: Disk, n: u64, text: str) -> u64 needs { Hw, std.Unsafe } {
     if r != 0 { return r }
     let r2 = disk_resize(mut d, n, text.len())
     if r2 != 0 { return r2 }
-    for i in 0..text.len() { poke8(d.nodes[n].data + i, text.byte(i)) }
+    for i in 0..text.len() { poke8(byte_at(d, n, i), text.byte(i)) }
     0
 }
 
@@ -429,10 +614,7 @@ fn disk_drop(mut d: Disk, n: u64) {
 }
 
 fn disk_reap(mut d: Disk, n: u64) needs { Hw } {
-    if d.nodes[n].ram && d.nodes[n].cap > 0 {
-        Hw.free(d.nodes[n].data, d.nodes[n].cap / PAGE)
-        d.used -= d.nodes[n].cap
-    }
+    pieces_free(mut d, n)
     if d.nodes[n].made {
         d.used -= NODE_COST
         d.made -= 1
