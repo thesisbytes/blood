@@ -76,7 +76,7 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand")
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep")
 for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
@@ -474,6 +474,100 @@ if len(specs) == len(PROGS):
         if synced and m and int(m[2]) >= max(synced) and b"trap:" not in back and b"DID NOT" not in back: rounds += 1
         else: print("     model, seed", seed, "synced", synced[-2:], back[-300:]); break
     step("the model, %d runs cut at a random moment: what comes back is a step at or after the last sync" % rounds, rounds == int(os.environ.get("MODELS", "3")))
+    # ---- More than one name for a file, on the drive (docs/links.md) ----
+    blank(64); out = keep_run(["keeps write 3", "keep"]); plain_img = kimg + ".plain"; sh2.copy(kimg, plain_img)
+    step("a drive with no second names on it keeps the superblock older kernels read", open(kimg, "rb").read(8) == b"BLODKEP2" and b"format 2, " in out and b"with names" not in out)
+    out = keep_run(["lkeep make", "keep"]); made_img = kimg + ".made"; sh2.copy(kimg, made_img)
+    out2 = keep_run(["lkeep check", "lkeep whole", "keeps check", "keep", "keeps write 4"]); names_img = kimg + ".names"; sh2.copy(kimg, names_img)
+    step("names made in kept folders are there after a restart, as names of one file: three for one file, one for a file made under /tmp, one for a file of the disk image, one the image has for another file",
+         b"lkeep: made" in out and b"with names" in out and b"lkeep: all names there, each file one file" in out2 and b"lkeep: whole, 3 1 2 names and the fourth" in out2 and version(out2) == 3
+         and open(kimg, "rb").read(8) == b"BLODKEP3" and b"trap:" not in out + out2)
+    out = keep_run(["lkeep step2", "keep"]); out2 = keep_run(["lkeep check2", "keeps check", "keep"])
+    step("the name a file was saved under is removed: the others keep the file, and only what was written is written again",
+         b"lkeep: step 2 made" in out and re.search(rb"wrote (4|8|12) KiB", out.split(b"step 2 made")[-1]) is not None and b"the first name is gone, the others hold the new text" in out2 and version(out2) == 4 and b"trap:" not in out + out2)
+    blank(64); out = keep_run(["lkeep big", "keep", "lkeep big2", "keep"]); out2 = keep_run(["lkeep big3", "keep"])
+    step("a big file loses the name it was saved under: its bytes are not written again, and it is there under the other",
+         b"big has 2 names, the first there, 1048576 bytes" in out and b"big has 1 names, the first gone, 1048576 bytes" in out and re.search(rb"wrote (4|8) KiB", out.split(b"first gone")[-1]) is not None
+         and b"big has 1 names, the first gone, 1048576 bytes" in out2 and b"trap:" not in out + out2)
+    # A power cut at every write of the first save that has names, which is also the save that changes the superblock.
+    def cut_all(base, cmd, fine, what):
+        cuts = 0; n = 1; whole = True
+        while whole and n < 200:
+            sh2.copy(base, kimg); out = keep_run([cmd], words="keepcut=%d" % n)
+            if b"DID NOT ANSWER" not in out: break
+            back = keep_run(["lkeep whole", "lkeep check", "lkeep check2", "keeps check", "keep"])
+            whole = b"lkeep: whole" in back and fine(back) and b"DAMAGED" not in back and b"DID NOT" not in back and b"trap:" not in back and b"NOT SAVING" not in back and b"the one before" not in back
+            if not whole: print("     cut at write", n, "of", cmd, ":", back[-500:])
+            cuts += 1; n += 1
+        step("power cut at every write of %s, %d places: every name leads to its file, and the files are whole" % (what, cuts), whole and cuts >= 2)
+    cut_all(plain_img, "lkeep make", lambda b: version(b) == 3 and (b"lkeep: whole, 0 0 1 names\r" in b or b"all names there" in b), "the first save with names")
+    cut_all(made_img, "lkeep step2", lambda b: version(b) == 3 and (b"all names there" in b or b"the first name is gone" in b), "a save that drops the name a file was saved under")
+    # Name records in a hostile table, with checksums that are right: the save before is used, and nothing trapped.
+    rn = roots(names_img); newn = 0 if rn[0]["seq"] > rn[1]["seq"] else 1
+    def path_of(t, rec): return bytes(t[rec[0] + 40:rec[0] + 40 + rec[1]])
+    def names_of(t, recs): return [x for x in recs if struct.unpack("<Q", t[x[0]:x[0] + 8])[0] & 0xF000 == 0x1000]
+    def name_rec(t, recs, path): return [x for x in names_of(t, recs) if path_of(t, x) == path][0]
+    def put_text(t, at, text): t[at:at + len(text)] = text
+    def hostile_names(name, change):
+        sh2.copy(names_img, kimg); rr = roots(kimg); r = rr[newn]; change(r["table"], r["recs"]); put_root(kimg, newn, r)
+        out = keep_run(["keep", "keeps check", "lkeep whole", "lkeep check", "write x.txt y", "keep"])
+        fine = b"trap:" not in out and b"DID NOT" not in out and b"DAMAGED" not in out and b"the one before it" in out and version(out) == 3 and b"all names there" in out
+        if not fine: print("     hostile names:", name, out[-500:])
+        return fine
+    step("the drive for the hostile tables has four name records in its newest save", len(names_of(rn[newn]["table"], rn[newn]["recs"])) == 4)
+    badn = [("a name for a file that is not in the table", lambda t, a: put_text(t, name_rec(t, a, b"/root/lk/b")[0] + 40 + 10 + 9, b"q")),
+            ("two names the same", lambda t, a: put_text(t, name_rec(t, a, b"/root/lk/h")[0] + 40, b"/root/lk/b")),
+            ("a name that a file of the table has", lambda t, a: put_text(t, name_rec(t, a, b"/root/lk/b")[0] + 40, b"/root/lk/d")),
+            ("a name for what is itself a name", lambda t, a: put_text(t, name_rec(t, a, b"/root/lk/h")[0] + 40 + 10, b"/root/lk/b")),
+            ("a name with a size", lambda t, a: poke(t, name_rec(t, a, b"/root/lk/b")[0] + 8, "<Q", 4096)),
+            ("a name with blocks", lambda t, a: poke(t, name_rec(t, a, b"/root/lk/b")[0] + 36, "<I", 1)),
+            ("a name for nothing", lambda t, a: poke(t, name_rec(t, a, b"/root/lk/b")[0] + 34, "<H", 0)),
+            ("a name that does not start at /", lambda t, a: put_text(t, name_rec(t, a, b"/root/lk/b")[0] + 40, b"x")),
+            ("a file after the names", lambda t, a: poke(t, names_of(t, a)[-1][0], "<H", 0x81A4)),
+            ("a folder after the names", lambda t, a: poke(t, names_of(t, a)[-1][0], "<H", 0x41ED))]
+    failed = [name for name, change in badn if not hostile_names(name, change)]
+    step("name records in a hostile table, %d kinds: the save before is used, nothing trapped" % len(badn), not failed)
+    def put_super(img, magic, feats=None):
+        with open(img, "r+b") as f:
+            s = bytearray(f.read(512)); s[:8] = magic
+            if feats is None: s[24:32] = struct.pack("<Q", ksum(bytes(s[:24]))); s[32:40] = bytes(8)
+            else: s[24:32] = struct.pack("<Q", feats); s[32:40] = struct.pack("<Q", ksum(bytes(s[:32])))
+            f.seek(0); f.write(s)
+    sh2.copy(names_img, kimg); put_super(kimg, b"BLODKEP2"); was = open(kimg, "rb").read(); out = keep_run(["keep", "lkeep whole", "write x.txt y", "sync", "keep"])
+    step("name records on a drive whose superblock does not allow them: damage, said so, nothing written, no trap",
+         out.count(b"NOT SAVING: both saves") >= 2 and b"sync: NOT saved" in out and b"trap:" not in out and b"DID NOT" not in out and open(kimg, "rb").read() == was)
+    sh2.copy(names_img, kimg); put_super(kimg, b"BLODKEP3", 3); was = open(kimg, "rb").read(); out = keep_run(["keep", "write x.txt y", "sync", "keep"])
+    step("a drive with a feature this kernel does not know is refused, and not written to",
+         out.count(b"written by a newer BloodOS") >= 2 and b"sync: NOT saved" in out and b"trap:" not in out and b"DID NOT" not in out and open(kimg, "rb").read() == was)
+    sh2.copy(names_img, kimg); put_super(kimg, b"BLODKEP3", 0); out = keep_run(["keep", "keeps check", "write x.txt y", "keep"])
+    step("a later superblock that allows no names, over a table with names: damage, no trap", out.count(b"NOT SAVING: both saves") >= 2 and b"trap:" not in out and b"DID NOT" not in out)
+    # Damaged bytes in a file with several names, in blocks both saves share: the file and its names are left out and told.
+    sh2.copy(names_img, kimg); r = rn[newn]; rec = [x for x in r["recs"] if path_of(r["table"], x) == b"/root/lk/a"][0]
+    x = struct.unpack("<Q", r["table"][rec[0] + 40 + rec[1] + rec[2]:rec[0] + 48 + rec[1] + rec[2]])[0]
+    with open(kimg, "r+b") as f: f.seek(4096 + (x >> 32) * 4096 + 5); f.write(b"\xff\xfe\xfd")
+    out = keep_run(["keep", "lkeep whole", "keeps check", "write x.txt y", "sync", "keep accept", "write x.txt z", "sync", "keep"]); out2 = keep_run(["keep", "lkeep whole", "keeps check", "cat x.txt"])
+    step("a damaged file with four names is left out with all of them and that is said; the rest loads; nothing is saved until keep accept",
+         b"1 file on the drive is damaged and was left out: /root/lk/a (and 3 other names of the same)" in out and b"lkeep: whole, 0 1 2 names\r" in out and version(out) == 4 and b"sync: NOT saved" in out
+         and b"going on without" in out and out.count(b"sync: saved") == 1 and b"trap:" not in out + out2 and b"left out" not in out2 and b"lkeep: whole, 0 1 2 names\r" in out2 and version(out2) == 4 and b"z" in out2.split(b"cat x.txt")[-1])
+    # The first format cannot write a second name down: there the old rule holds, and a save that would need one is refused with the reason.
+    blank(64); kfmt = "keepfmt=1"; out = keep_run(["links edges old", "lkeep try", "keep"]); kfmt = ""
+    step("a drive in the first format: names only under /tmp and /dev/shm, as before, and `keep` says why",
+         b"links: edges old 6 of 6 right" in out and b"link outside /tmp says -1 (errno 1)" in out and b"lkeep: sync says 0" in out and b"Old format:" in out and b"trap:" not in out)
+    blank(64); out = keep_run(["links edges", "lkeep make", "keep format old", "write x.txt y", "sync", "keep", "keep upgrade"]); out2 = keep_run(["keep", "lkeep whole"])
+    step("names made, then the drive wiped into the first format: the save is refused and says why, and so is the upgrade",
+         b"links: edges 6 of 6 right" in out and b"lkeep: made" in out and b"has more than one name, and the old format cannot keep that" in out and b"sync: NOT saved" in out and b"not upgraded: some file outside /tmp has more than one name" in out
+         and b"nothing saved yet" in out2 and b"trap:" not in out + out2)
+    # The model again, where a step may also give a file a second name or take a name away, and some names are under /tmp.
+    rounds = 0
+    for seed in range(1, 1 + int(os.environ.get("MODELS", "3"))):
+        blank(64); out = keep_run([], kill=("model lrun %d" % seed, b"model: synced 33", .3 + random.random() * 2.5))
+        synced = [int(x) for x in re.findall(rb"model: synced (\d+)", out)]
+        back = keep_run(["model lcheck %d %d" % (seed, (max(synced) if synced else 0) + 30000), "keep"]); m = re.search(rb"model: state of step (\d+) to (\d+)", back)
+        if synced and m and int(m[2]) >= max(synced) and b"trap:" not in back and b"DID NOT" not in back: rounds += 1
+        else: print("     model with names, seed", seed, "synced", synced[-2:], back[-400:]); break
+    step("the model with link and unlink among its steps, %d runs cut at a random moment: what comes back is a step at or after the last sync" % rounds, rounds == int(os.environ.get("MODELS", "3")))
+    for f in (plain_img, made_img, names_img):
+        if os.path.exists(f): os.remove(f)
     for f in (kimg, good_img, old_img):
         if os.path.exists(f): os.remove(f)
     good &= kept_ok

@@ -446,7 +446,7 @@ fn disk_empty(d: Disk, dir: str) -> bool {
 }
 
 /// Renames a file or a whole folder. Anything it replaces is dropped and reported in `victim`.
-fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 needs { Hw } {
+fn disk_rename(mut d: Disk, old: str, new: str, wide: bool, mut victim: u64) -> u64 needs { Hw } {
     victim = NONE
     let .Some(n) = d.index.lookup(old) else { return fault_code(ENOENT) }
     if old == new { return 0 }
@@ -460,8 +460,9 @@ fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 needs { 
     let .Some(up) = d.index.lookup(parent_of(new)) else { return fault_code(ENOENT) }
     if !is_dir(d, up) { return fault_code(ENOTDIR) }
     let folder = is_dir(d, n)
-    // A file with more than one name stays where links may be, and so does a folder holding one: out of there, `mv` copies.
-    if !unkept(new) {
+    // On a drive in the old format a file with more than one name stays where links may be, and so does a folder
+    // holding one: out of there, `mv` copies.
+    if !wide && !unkept(new) {
         if links_of(d, n) > 0 { return fault_code(EXDEV) }
         if folder { for i in inside(d, n) { if same_of(d, i) != NONE || links_of(d, i) > 0 { return fault_code(EXDEV) } } }
     }

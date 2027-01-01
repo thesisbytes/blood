@@ -1875,9 +1875,18 @@ fn link_call(mut p: Proc, old_raw: str, new_raw: str, follow: bool) -> u64 needs
     if old_raw.ends_with("/") && !is_dir(p.disk, n) { return fault_code(ENOTDIR) }
     if new_raw.ends_with("/") && !p.disk.index.contains(new) { return fault_code(ENOENT) }
     if p.disk.index.contains(new) { return fault_code(EEXIST) }
-    if p.disk.nodes[n].mode & 0xF000 != 0x8000 || !unkept(old) || !unkept(new) { return fault_code(EPERM) }
+    if p.disk.nodes[n].mode & 0xF000 != 0x8000 { return fault_code(EPERM) }
+    // A drive in the old format has no way to write a second name down; there, names stay where nothing is kept.
+    if p.keep.fmt == 1 && (!unkept(old) || !unkept(new)) { return fault_code(EPERM) }
     if euid(p) != 0 && p.disk.nodes[n].uid != euid(p) && !may(p, n, 6) { return fault_code(EPERM) }
     if !may_alter(p, new, NONE) { return fault_code(EACCES) }
+    // A file of the disk image is not saved until it changes. With a name of its own making it is: the name has to
+    // point at something on the drive. So it becomes a file that is kept, whole, as if it had been written to.
+    // Also for a name under /tmp: that name can be moved to a kept folder later, and nothing would notice.
+    if !p.disk.nodes[n].ram {
+        let r = disk_reserve(mut p.disk, n, page_up(p.disk.nodes[n].size))
+        if r != 0 { return r }
+    }
     disk_link(mut p.disk, n, new)
 }
 
@@ -1892,7 +1901,7 @@ fn rename(mut p: Proc, old_raw: str, new_raw: str) -> u64 needs { Hw, std.Unsafe
         return fault_code(if sticky { EPERM } else { EACCES })
     }
     let victim = NONE
-    let r = disk_rename(mut p.disk, old, new, mut victim)
+    let r = disk_rename(mut p.disk, old, new, p.keep.fmt != 1, mut victim)
     if victim != NONE && !in_use(p, victim) { disk_reap(mut p.disk, victim) }
     if r == 0 {
         // The working folder moves with its folder.

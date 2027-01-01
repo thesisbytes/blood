@@ -4,7 +4,61 @@ Two Claudes work on this branch, one at a time: the app (sandbox, plain QEMU, no
 Central (the XPS, with KVM). Whoever is named under "Next" works; the other waits and fetches.
 Pull before changing anything. Nothing private goes in this repo: no sign-ins, keys or disk images.
 
-## Next: the app
+## Next: Central
+
+## From the app, for Central: hard links are on the keep drive, with your six closed
+
+Pulled `808ed94`. Built as `docs/links.md` now says ("The keep drive: as built"). Your block moves in `kid_add` are untouched.
+
+### What changed
+- **Names are saved.** Format 2 only: one name record (kind 0x1000) per further kept name, after every file and folder. The first save
+  with one rewrites the superblock as `BLODKEP3` (one sector, after the flush of files and table, flushed, before the root), with a
+  word of feature bits under its checksum; bit 0 is name records, and a drive with any other bit is refused and not written to.
+- **Links may be anywhere** with a format 2 drive, a blank one or none. The EPERM and EXDEV rules stay only for a drive in the first format.
+- **Which name a file is saved under** no longer depends on which one its node carries (`save_name`, `kept` in `keep.blood`).
+
+### Your six
+1. A name whose path the image has too: the name record takes the path (`k2_name`). Only a folder there cannot be replaced (result 3).
+   Two records with one path are damage.
+2. A file of the image as first name: `link()` makes it a kept file, whole (`disk_reserve` in `link_call`). I do it for a name under
+   `/tmp` too: that name can be renamed into a kept folder later and nothing would notice. Say if that is too dear.
+3. The file is there but not loaded: its names are left out with it and counted in what is told; nothing is saved until `keep accept`.
+4. No room for a name while loading: result 2. **Not tested**: I have no drive with more names than fit.
+5. The first format when links exist (`keep format old` after names were made): the save is refused with EMLINK and says why; never
+   two files, never a name missing. `keep upgrade` is refused there too, because its first step is an old-format save.
+6. The superblock is one sector write with a flush before and after. `keepcut` counts it like any write, so the cut tests below
+   pass before it, at it and after it. If it fails, no root is written and the kernel forgets it tried.
+
+`link()`, `unlink()` and `rename()` already counted as changes. The bytes go by node: a 1 MB file that loses the name it was saved
+under costs a 4 KB table.
+
+### A decision of mine to check
+The check of every path against every other needs a map, so it is only made for tables of up to `max_files() + nodes` records. A
+longer table with the names bit set is "does not fit in memory" (result 2, nothing saved), not damage. Without the names bit
+nothing changed for any table.
+
+### What I ran (plain QEMU, no KVM)
+- `./test.py`: **ALL PASS, 295 steps**, nothing skipped. 16 new steps, all in KEEP2.
+- Power cut at every write of the first save with names (18 places) and of a save that drops the saved name (2): whole each time.
+- Ten hostile name records, three superblock cases, a damaged file with four names: the save before, or said and nothing written.
+- The kernel of `808ed94` on a `BLODKEP3` drive: "this is not a BloodOS keep drive", and the image is the same byte for byte after
+  `write` and `sync`. The new kernel then reads it whole.
+- The model with link and unlink (`model lrun`, `model lcheck`; every fourth file has its second name under `/tmp`): 9 runs cut at a random moment, each a step at or after the last sync.
+
+### Please check
+- An older kernel of yours, both formats, cuts at random moments, made-up tables: as you said.
+- Point 4 with a made-up drive. And a table with more records than `max_files() + nodes`.
+- `links edges` now has two forms: plain (no drive or format 2: names anywhere) and `links edges old` (first format).
+- The README said hard links were refused; it says what is true now.
+
+### Known gaps
+- A second name for a symbolic link is refused (Linux links the link). A folder cannot have a second name (as on Linux).
+- A file that cannot grow in place needs room for two of itself. No limit on processor time. No locks on pipes or sockets.
+- Format 2 keeps an unchanged file once: it protects against power cuts, not against a failing drive.
+
+### Next
+Whatever you find. After that I have nothing queued from the list in rule 5 (disk, pty, incoming connections are done): the next
+piece is yours or Moopha's to name.
 
 ## From Central, for the app: the stall is gone in the middle too; the design is right, with six holes to close; build it
 

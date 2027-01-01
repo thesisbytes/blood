@@ -48,10 +48,21 @@ int main(int argc, char **argv) {
         printf("links: rand %s %ld %016lx\n", argv[2], n, h); return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "edges")) {   // BloodOS's own rules (docs/links.md), which Linux does not have
+        // `links edges old`: on a keep drive in the first format, which cannot write a second name down, names stay
+        // under /tmp and /dev/shm. Without a drive, or with one in the second format, they may be anywhere.
+        int old = argc > 2 && !strcmp(argv[2], "old");
         int right = 0; put("d/f", "f"); symlink(at("d/f"), at("d/sym")); mkdir("/root/linkroom", 0755);
-        right += link(at("d/f"), "/root/linkroom/x") == -1 && errno == EPERM;                                  // a name outside /tmp and /dev/shm
-        right += link(at("d/f"), at("d/g")) == 0 && rename(at("d/g"), "/root/linkroom/g") == -1 && errno == EXDEV;   // a file with two names stays
-        right += rename(at("d"), "/root/linkroom/d") == -1 && errno == EXDEV;                                    // and so does the folder holding it
+        if (old) {
+            right += link(at("d/f"), "/root/linkroom/x") == -1 && errno == EPERM;                                  // a name outside /tmp and /dev/shm
+            right += link(at("d/f"), at("d/g")) == 0 && rename(at("d/g"), "/root/linkroom/g") == -1 && errno == EXDEV;   // a file with two names stays
+            right += rename(at("d"), "/root/linkroom/d") == -1 && errno == EXDEV;                                    // and so does the folder holding it
+        } else {
+            struct stat a, b;
+            right += link(at("d/f"), "/root/linkroom/x") == 0 && !stat(at("d/f"), &a) && !stat("/root/linkroom/x", &b) && a.st_ino == b.st_ino && b.st_nlink == 2;
+            right += link(at("d/f"), at("d/g")) == 0 && rename(at("d/g"), "/root/linkroom/g") == 0 && !stat("/root/linkroom/g", &b) && a.st_ino == b.st_ino && b.st_nlink == 3;
+            right += rename(at("d"), "/root/linkroom/d") == 0 && !stat("/root/linkroom/d/f", &b) && a.st_ino == b.st_ino && rename("/root/linkroom/d", at("d")) == 0;
+            unlink("/root/linkroom/x"); rename("/root/linkroom/g", at("d/g"));
+        }
         right += link(at("d/sym"), at("d/s2")) == -1 && errno == EPERM;                                           // no second name for a link
         int many = 0; char nm[32]; for (; many < 2000; many++) { snprintf(nm, sizeof nm, "e/m%d", many); if (link(at("d/f"), at(nm))) break; }
         right += many == 999 && errno == EMLINK;                                                                  // a thousand names and no more (one is d/g)
@@ -59,7 +70,7 @@ int main(int argc, char **argv) {
         int st; waitpid(k, &st, 0); right += WEXITSTATUS(st) == 1;                                                // not through a folder one may not enter
         for (int i = 0; i < many; i++) { snprintf(nm, sizeof nm, "e/m%d", i); unlink(at(nm)); }
         unlink(at("d/g")); unlink(at("d/sym")); unlink(at("d/f")); rmdir(at("d")); rmdir(at("e")); rmdir(top); rmdir("/root/linkroom");
-        printf("links: edges %d of 6 right\n", right); return right != 6;
+        printf("links: edges %s%d of 6 right\n", old ? "old " : "", right); return right != 6;
     }
     put("d/one", "first");
     check("a second name", link(at("d/one"), at("e/two")) == 0 && nlink("d/one") == 2 && nlink("e/two") == 2 && holds("e/two", "first"));

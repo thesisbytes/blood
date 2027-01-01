@@ -56,7 +56,7 @@ program is slow. What a program leaves running (a tmux server, a job put in the 
 while the `blood>` prompt waits, and the prompt can start other programs beside it: `ps` lists them,
 `kill PID` stops one. When nothing is left running, all their memory goes back. Ctrl-C three times ends
 the program in front and its session, not what detached itself into the background.
-Stopping and resuming jobs (Ctrl-Z, `bg`, `fg`) is not there, and `link` (hard links) is refused.
+Stopping and resuming jobs (Ctrl-Z, `bg`, `fg`) is not there.
 
 Virtual terminals work: `/dev/ptmx` and `/dev/pts/N`, line editing and echo, raw mode, window size with
 SIGWINCH, Ctrl-C to the terminal's foreground group, SIGHUP when the terminal is closed, a controlling
@@ -174,7 +174,10 @@ reboot or a kernel trap. With one (next section), they come back.
 - A deleted file stays readable by whatever still has it open or mapped.
 - A shared mapping of a file open for writing is the file itself: writes show in every process, and are on the keep
   drive after fsync, msync(MS_SYNC) or sync.
-- Not supported: hard links.
+- A file can have more than one name (`link`, `ln`): up to 1,000 besides its first, plain files only. The names are
+  kept on the keep drive like the file. The first save that holds one makes the drive one that a BloodOS from before
+  2027 refuses to touch (it would not know what to make of it). A drive still in the first format cannot hold
+  them: there a second name is allowed only under `/tmp` and `/dev/shm`, until `keep upgrade` (`docs/links.md`).
 
 ## The keep drive: files that survive a restart
 

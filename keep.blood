@@ -70,12 +70,18 @@ struct Keep {
     /// loaded, and then (`partial`) nothing is saved until the user accepts the loss with `keep accept`.
     bad: Vec<str>
     partial: bool
+    /// Format 2: the superblock is the later one ("BLODKEP3"), which kernels from before it refuse, and the word of
+    /// features it carries. Bit 0: the table may hold name records (docs/links.md).
+    v3: bool
+    feats: u64
+    /// Names of damaged files that were left out with them.
+    bad_names: u64
 }
 
 fn empty_keep() -> Keep {
     Keep { on: false, io: 0, ring: 0, size: 0, seen: 0, req: 0, buf: 0, flush: false, sectors: 0, slot: 0, active: NONE, seq: 0,
            why: "", note: "", saved: 0, last: 0, took: 0, files: 0, bytes: 0, told: false, fails: 0, last_fail: "", full: 0, warned: false,
-           fmt: 0, blocks: 0, map: [], free: 0, hint: 0, root: NONE, held_ver: [], held_sum: [], held_runs: [], table_runs: [], wrote: 0, cut: 0, writes: 0, bad: [], partial: false }
+           fmt: 0, blocks: 0, map: [], free: 0, hint: 0, root: NONE, held_ver: [], held_sum: [], held_runs: [], table_runs: [], wrote: 0, cut: 0, writes: 0, bad: [], partial: false, v3: false, feats: 0, bad_names: 0 }
 }
 
 // ---- The drive: legacy virtio-blk over PCI port I/O, polled ----
@@ -205,7 +211,15 @@ fn keep_start(io: u64) -> Keep needs { Hw, std.Unsafe } {
         k.note = "new"
         return k
     }
-    if peek64(k.buf) == KEEP2_MAGIC && Hw.sum(k.buf, 24, 0) == peek64(k.buf + 24) {
+    let later = peek64(k.buf) == KEEP3_MAGIC && Hw.sum(k.buf, 32, 0) == peek64(k.buf + 32)
+    if later && peek64(k.buf + 24) >> 1 != 0 {
+        // A feature this kernel has never heard of. It could not read the drive right, so it does not write to it.
+        k.why = "the drive was written by a newer BloodOS and holds things this one cannot read; nothing on it is touched"
+        return k
+    }
+    if later || (peek64(k.buf) == KEEP2_MAGIC && Hw.sum(k.buf, 24, 0) == peek64(k.buf + 24)) {
+        k.v3 = later
+        k.feats = if later { peek64(k.buf + 24) } else { 0 }
         // The second format. Its size is part of it: a drive that shrank or grew is not this drive.
         if peek64(k.buf + 8) > k.sectors || peek64(k.buf + 16) != (peek64(k.buf + 8) - KEEP_HEAD) / 8 || peek64(k.buf + 8) < KEEP_HEAD + 64 {
             k.why = "the drive is smaller than when it was set up"
@@ -255,6 +269,8 @@ fn keep_format(mut k: Keep, d: Disk, old: bool) -> bool needs { Hw, std.Unsafe }
     if !keep_flush(mut k) { return false }
     if old {
         if !keep_setup(mut k) { return false }
+        k.v3 = false
+        k.feats = 0
         k.fmt = 1
         k.map = []
         k.held_ver = []
@@ -262,6 +278,8 @@ fn keep_format(mut k: Keep, d: Disk, old: bool) -> bool needs { Hw, std.Unsafe }
         k.held_runs = []
     } else {
         k2_cap(mut k)
+        k.v3 = false
+        k.feats = 0
         if !k2_super(mut k) { return false }
         k2_blank(mut k)
     }
@@ -279,13 +297,34 @@ fn keep_format(mut k: Keep, d: Disk, old: bool) -> bool needs { Hw, std.Unsafe }
 
 // ---- What gets kept ----
 
+/// A name in a folder whose contents are saved.
+fn kept_path(path: str) -> bool {
+    !(path.is_empty() || path == "/" || path == "/tmp" || path.starts_with("/tmp/") || path == "/dev/shm" || path.starts_with("/dev/shm/"))
+}
+
+/// The name file `n` is saved under: its own if that is in a kept folder, else the first of its further names that
+/// is. "" if it has none. Which of a file's names the node itself carries is an accident and must not matter.
+fn save_name(d: Disk, n: u64) -> str {
+    if kept_path(d.nodes[n].path) { return d.nodes[n].path.clone() }
+    if links_of(d, n) > 0 { for a in d.names[n] { if kept_path(d.nodes[a].path) { return d.nodes[a].path.clone() } } }
+    ""
+}
+
 fn kept(d: Disk, n: u64) -> bool {
     let node = d.nodes[n]
-    if node.gone || node.path.is_empty() || node.path == "/" { return false }
-    if node.path == "/tmp" || node.path.starts_with("/tmp/") || node.path == "/dev/shm" || node.path.starts_with("/dev/shm/") { return false }
+    // A further name of a file is not a file: it is saved with the file, as a name record.
+    if node.gone || same_of(d, n) != NONE { return false }
     // A socket's name means nothing after a restart.
     if node.mode & 0xF000 == 0xC000 { return false }
-    node.made || (node.ram && !is_dir(d, n))
+    if !(node.made || (node.ram && !is_dir(d, n))) { return false }
+    kept_path(node.path) || (links_of(d, n) > 0 && !save_name(d, n).is_empty())
+}
+
+/// Whether some file has more than one name and at least one of them in a kept folder. The first format has no
+/// way to write that down.
+fn kept_links(d: Disk) -> bool {
+    for n in 0..d.links.len() { if d.links[n] > 0 && n < d.nodes.len() && kept(d, n) { return true } }
+    false
 }
 
 fn depth_of(path: str) -> u64 {
@@ -313,6 +352,9 @@ fn data_sum(d: Disk, n: u64) -> u64 needs { Hw } {
 /// on the drive that matters: the last good save is still the one found at boot.
 fn keep_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     if !k.on || !k.why.is_empty() { return fault_code(EIO) }
+    // This format saves a file under one name and has no place for another. Saving such a file as two files, or
+    // with one name missing, would be a lie told at the next start; so nothing is saved, and the reason is said.
+    if kept_links(d) { return fault_code(EMLINK) }
     let began = Hw.info(12)
     // Parents before children, so loading can make each folder before what is in it.
     let order: Vec<u64> = []
@@ -581,12 +623,12 @@ fn keep_sync(mut k: Keep, d: Disk, mut con: Con, must: bool) -> u64 needs { Hw, 
         return 0
     }
     k.fails += 1
-    k.last_fail = if r == fault_code(ENOSPC) { "the kept files (${k.full / 1048576} MiB) did not fit on the drive" } else if r == fault_code(ENOMEM) { "out of memory" } else { "the drive failed" }
+    k.last_fail = if r == fault_code(ENOSPC) { "the kept files (${k.full / 1048576} MiB) did not fit on the drive" } else if r == fault_code(ENOMEM) { "out of memory" } else if r == fault_code(EMLINK) { "files with more than one name cannot be kept in the old format" } else { "the drive failed" }
     // Try again later, not at once.
     k.last = Hw.info(12)
     if !k.told {
         k.told = true
-        let why = if r == fault_code(ENOSPC) { "the kept files need ${k.full / 1048576} MiB and the drive has room for ${room / 1048576}. Files stay in memory only, until some are removed" } else if r == fault_code(ENOMEM) { "out of memory" } else { "the drive failed" }
+        let why = if r == fault_code(EMLINK) { "some file outside /tmp has more than one name, and the old format cannot keep that. `keep upgrade` changes the format; or remove the extra names" } else if r == fault_code(ENOSPC) { "the kept files need ${k.full / 1048576} MiB and the drive has room for ${room / 1048576}. Files stay in memory only, until some are removed" } else if r == fault_code(ENOMEM) { "out of memory" } else { "the drive failed" }
         paint(mut con, RED, "\n[keep] not saved: $why\n")
     }
     r
@@ -598,12 +640,14 @@ fn keep_text(k: Keep) -> str {
         let state = if !k.why.is_empty() { "NOT SAVING: ${k.why}" } else if k.seq == 0 { "nothing saved yet" } else { "save ${k.seq}: ${k.files} files, ${k.bytes / 1024} KiB, ${k.full * 100 / (k.blocks * PAGE)}% full, wrote ${k.wrote / 1024} KiB in ${k.took} ms." }
         let extra = if k.note.is_empty() || k.note == "new" { "" } else { " (${k.note})" }
         let failed = if k.fails == 0 { "" } else { " ${k.fails} saves failed since boot, the last because ${k.last_fail}." }
-        return "keep: ${k.sectors / 2048} MiB drive, format 2, ${k.free * PAGE / 1048576} MiB free. $state$extra$failed\n"
+        let names = if k.feats & 1 != 0 { ", with names" } else { "" }
+        return "keep: ${k.sectors / 2048} MiB drive, format 2$names, ${k.free * PAGE / 1048576} MiB free. $state$extra$failed\n"
     }
     let room = k.slot * 512 / 1048576
     let fill = if k.slot == 0 { 0 } else { k.full * 100 / (k.slot * 512) }
     let state = if !k.why.is_empty() { "NOT SAVING: ${k.why}" } else if k.seq == 0 { "nothing saved yet" } else { "save ${k.seq}: ${k.files} files, ${k.bytes / 1024} KiB, $fill% full, ${k.took} ms." }
     let extra = if k.note.is_empty() || k.note == "new" { "" } else { " (${k.note})" }
     let failed = if k.fails == 0 { "" } else { " ${k.fails} saves failed since boot, the last because ${k.last_fail}." }
-    "keep: ${k.sectors / 2048} MiB drive, room for $room MiB of files. $state$extra$failed\n"
+    let old = if k.fmt == 1 { "      Old format: a file can have a second name only under /tmp and /dev/shm. `keep upgrade` lifts that.\n" } else { "" }
+    "keep: ${k.sectors / 2048} MiB drive, room for $room MiB of files. $state$extra$failed\n$old"
 }
