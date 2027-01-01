@@ -1078,7 +1078,9 @@ fn stat_path(mut p: Proc, raw: str, at: u64, follow: bool, wide: bool) -> u64 ne
     let path = resolve(p, raw, follow)
     if !may_reach(p, path) { return fault_code(EACCES) }
     if p.disk.index.lookup(path) is .Some(n) {
-        let r = put_stat(mut p, at, p.disk.nodes[n].mode, p.disk.nodes[n].size, n + 2, p.disk.nodes[n].mtime, wide)
+        // A link is as long as what it says: git compares that, and takes a link of 0 bytes for a changed file.
+        let size = if p.disk.nodes[n].link.is_empty() { p.disk.nodes[n].size } else { p.disk.nodes[n].link.len() }
+        let r = put_stat(mut p, at, p.disk.nodes[n].mode, size, n + 2, p.disk.nodes[n].mtime, wide)
         if r == 0 { put_owner(at, wide, p.disk.nodes[n].uid, p.disk.nodes[n].gid) }
         return r
     }
@@ -1461,8 +1463,8 @@ fn stat_fs(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
     poke64(at + 16, p.disk.limit / PAGE)
     poke64(at + 24, free)
     poke64(at + 32, free)
-    poke64(at + 40, MAX_FILES)
-    poke64(at + 48, if MAX_FILES > p.disk.made { MAX_FILES - p.disk.made } else { 0 })
+    poke64(at + 40, max_files())
+    poke64(at + 48, if max_files() > p.disk.made { max_files() - p.disk.made } else { 0 })
     poke64(at + 72, 255)
     poke64(at + 80, PAGE)
     0

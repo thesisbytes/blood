@@ -10,7 +10,14 @@ const EFBIG: u64 = 27
 const ENOSPC: u64 = 28
 const ENAMETOOLONG: u64 = 36
 const ENOTEMPTY: u64 = 39
-const MAX_FILES: u64 = 1000000
+/// The most files and folders there can be. Names and entries live in the kernel's own heap (a quarter of memory), so
+/// the count follows its size, 2 KB for each.
+fn max_files() -> u64 needs { Hw } { Hw.info(24) / 2048 }
+
+/// Whether the kernel's heap still has room for another name. The last quarter is the kernel's: with names of a
+/// thousand letters the heap is full long before the count is, and a kernel without memory is a dead machine.
+fn room_for_name() -> bool needs { Hw } { Hw.info(25) < Hw.info(24) / 4 * 3 }
+
 const MAX_PATH: u64 = 1024
 /// Sizes and offsets past this are refused as too big (EFBIG). Below it, not fitting means the disk is full (ENOSPC).
 const MAX_SIZE: u64 = 0x10000000000
@@ -127,7 +134,7 @@ fn disk_create(mut d: Disk, path: str, mode: u64, link: str) -> u64 needs { Hw }
     if d.index.contains(path) { return fault_code(EEXIST) }
     let .Some(up) = d.index.lookup(parent_of(path)) else { return fault_code(ENOENT) }
     if !is_dir(d, up) { return fault_code(ENOTDIR) }
-    if d.made >= MAX_FILES || d.used + NODE_COST > d.limit { return fault_code(ENOSPC) }
+    if d.made >= max_files() || !room_for_name() || d.used + NODE_COST > d.limit { return fault_code(ENOSPC) }
     let node = Node { path: path.clone(), data: 0, size: 0, cap: 0, mode, link: link.clone(), ram: true, made: true, gone: false, mtime: now_secs(d), uid: 0, gid: 0 }
     let n = d.free.pop() ?? NONE
     if n == NONE {
@@ -255,7 +262,7 @@ fn disk_empty(d: Disk, dir: str) -> bool {
 }
 
 /// Renames a file or a whole folder. Anything it replaces is dropped and reported in `victim`.
-fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 {
+fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 needs { Hw } {
     victim = NONE
     let .Some(n) = d.index.lookup(old) else { return fault_code(ENOENT) }
     if old == new { return 0 }
@@ -269,7 +276,10 @@ fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 {
         // Everything inside moves too. Refuse if any path would get too long, before changing anything:
         // otherwise nesting a folder over and over grows paths without limit and eats the kernel's memory.
         let grows = if new.len() > old.len() { new.len() - old.len() } else { 0 }
-        for i in inside(d, n) { if d.nodes[i].path.len() + grows > MAX_PATH { return fault_code(ENAMETOOLONG) } }
+        let all = inside(d, n)
+        for i in all { if d.nodes[i].path.len() + grows > MAX_PATH { return fault_code(ENAMETOOLONG) } }
+        // And all of them longer must still leave the kernel its share of the heap. Each name is held twice.
+        if grows > 0 && Hw.info(25) + all.len() * grows * 3 > Hw.info(24) / 4 * 3 { return fault_code(ENOSPC) }
     }
     if d.index.lookup(new) is .Some(t) {
         if folder && !is_dir(d, t) { return fault_code(ENOTDIR) }

@@ -86,18 +86,26 @@ int fflush(void*f){ (void)f; return 0; }
 // ---- heap: first fit, coalescing, 64-byte granules. Header sits just below the payload. ----
 typedef struct blk { u64 size; struct blk*next; u64 used, pad[5]; } blk;   // 64 bytes
 static blk *heap; static u64 heap_total, heap_used;
-static void heap_init(u64 a,u64 e){ a=(a+63)&~63ull; e&=~63ull; heap=(blk*)a; heap->size=e-a-64; heap->next=0; heap->used=0; heap_total=heap->size; }
+// `low[k]`: no free block of 2^k bytes or more lies before it, so a search starts there and not at the first of tens of
+// thousands of names in use. Free neighbours that only together are big enough are found by a second look, from the start.
+static blk *low[64]; static u64 heap_size, heap_mine;
+static int cls(u64 n){ return 63-__builtin_clzll(n|1); }
+static void lower(blk*b){ for(int k=0;k<=cls(b->size);k++) if(b<low[k]) low[k]=b; }
+static void join(blk*b){ blk*x=b->next; b->size+=64+x->size; b->next=x->next; for(int k=0;k<64;k++) if(low[k]==x) low[k]=b; }
+static void heap_init(u64 a,u64 e){ a=(a+63)&~63ull; e&=~63ull; heap=(blk*)a; heap->size=e-a-64; heap->next=0; heap->used=0; heap_total=heap_size=heap->size; for(int k=0;k<64;k++) low[k]=heap; }
 static void cut(blk*b,u64 n){ if(b->size>=n+128){ blk*r=(blk*)((u8*)(b+1)+n); r->size=b->size-n-64; r->next=b->next; r->used=0; b->size=n; b->next=r; } }
 int posix_memalign(void**out,size_t al,size_t n){ if(al<64) al=64; if(n>(1ull<<40)) return 12; n=n?(n+63)&~63ull:64;
-  for(blk*b=heap;b;b=b->next) if(!b->used){
-    while(b->next&&!b->next->used){ b->size+=64+b->next->size; b->next=b->next->next; }
+  int k=cls(n);
+  for(int again=0;again<2;again++) for(blk*b=again?heap:low[k],*first=0;b;b=b->next) if(!b->used){
+    if(b->next&&!b->next->used){ while(b->next&&!b->next->used) join(b); lower(b); }
+    if(!first&&!again&&cls(b->size)>=k) first=low[k]=b;
     u64 p=(u64)(b+1), q=(p+al-1)&~(al-1); if(q!=p&&q-p<128) q+=al;
     if(q-p+n>b->size) continue;
     if(q!=p){ cut(b,q-p-64); b=b->next; }
-    cut(b,n); b->used=1; heap_used+=b->size; *out=b+1; return 0; }
+    cut(b,n); b->used=1; heap_used+=b->size; heap_mine+=b->size+64; *out=b+1; return 0; }
   return 12; }
 void *malloc(size_t n){ void*p; if(posix_memalign(&p,64,n)){ errno_=12; return 0; } return p; }
-void free(void*p){ if(p){ blk*b=(blk*)p-1; heap_used-=b->size; b->used=0; } }
+void free(void*p){ if(p){ blk*b=(blk*)p-1; heap_used-=b->size; heap_mine-=b->size+64; b->used=0; lower(b); } }
 void *calloc(size_t a,size_t b){ size_t n; if(__builtin_mul_overflow(a,b,&n)) return 0; void*p=malloc(n); if(p) memset(p,0,n); return p; }
 void *realloc(void*p,size_t n){ if(!p) return malloc(n); blk*b=(blk*)p-1; if(b->size>=n) return p;
   void*q=malloc(n); if(q){ memcpy(q,p,b->size); free(p); } return q; }
@@ -276,7 +284,7 @@ u64 hw_info(u32 k){ switch(k){
   case 5: return (u64)font_psf; case 6: return heap_total; case 7: return heap_used; case 8: return restarts;
   case 9: return (u64)klog; case 10: return klog_len; case 11: return (u64)brand; case 12: return now_ns()/1000000;
   case 13: return tsc_hz; case 14: return have_serial||vcon_on; case 15: return fb_rgb; case 16: klog_len=0; return 0;
-  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; case 22: return cmdline; case 23: return vcon_on?1+vcon_keeps:0; }
+  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; case 22: return cmdline; case 23: return vcon_on?1+vcon_keeps:0; case 24: return heap_size; case 25: return heap_mine; }
   return 0; }
 
 static void map_high(u64 a){ a+=KBASE; static u64 pd[512] __attribute__((aligned(4096))), pt3[512] __attribute__((aligned(4096)));

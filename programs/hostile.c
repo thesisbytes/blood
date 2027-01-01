@@ -102,6 +102,19 @@ static int signal_modes(const char *mode) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "names")) {
+        // Names of a thousand letters until there is no room: the kernel keeps names in its own memory and must say
+        // ENOSPC while it still has some. Then renaming the folder above must not make them all longer.
+        char part[240], p[300]; int i, n = 0; memset(part, 'n', 239); part[239] = 0;
+        mkdir("/root/names", 0755); if (chdir("/root/names")) return 1;
+        for (i = 0; i < 3; i++) { mkdir(part, 0755); if (chdir(part)) return 1; }
+        for (;; n++) { snprintf(p, sizeof p, "%07d%.150s", n, part); int f = open(p, O_CREAT | O_WRONLY, 0644); if (f < 0) break; close(f); }
+        int full = errno == ENOSPC, longer = rename("/root/names", "/root/names-and-thirty-letters-more-than-it-had") == -1 && errno == ENOSPC;
+        for (i = 0; i < n; i++) { snprintf(p, sizeof p, "%07d%.150s", i, part); unlink(p); }
+        int again = open("again", O_CREAT | O_WRONLY, 0644); unlink("again");
+        for (i = 0; i < 3; i++) { if (chdir("..")) return 1; rmdir(part); } rmdir("/root/names");
+        printf("hostile: names %s\n", full && longer && again >= 0 ? "stopped in time" : "GOT THROUGH"); return 0;
+    }
     if (argc > 1) { int r = signal_modes(argv[1]); if (r >= 0) return r; }
     // `hostile jump`: run code from a page that isn't executable. Linux kills the program; it must not fault forever.
     if (argc > 1 && !strcmp(argv[1], "jump")) {
