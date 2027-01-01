@@ -445,19 +445,24 @@ fn pty_named(p: Proc, path: str) -> u64 {
     if i < p.ptys.len() && p.ptys[i].used { i } else { NONE }
 }
 
-/// Whether the caller may open terminal `i` by its name, for reading and writing as `how` asks.
-fn pty_may(p: Proc, i: u64, how: u64) -> bool {
+/// What the caller may do with terminal `i` by its name: read 4, write 2, run 1.
+fn pty_bits(p: Proc, i: u64) -> u64 {
     let me = euid(p)
-    if me == 0 { return true }
+    if me == 0 { return 7 }
     let t = p.ptys[i]
-    let bits = if t.uid == me { (t.mode >> 6) & 7 } else if t.gid == egid(p) { (t.mode >> 3) & 7 } else { t.mode & 7 }
+    if t.uid == me { (t.mode >> 6) & 7 } else if t.gid == egid(p) { (t.mode >> 3) & 7 } else { t.mode & 7 }
+}
+
+/// Whether the caller may open it, for reading and writing as `how` asks.
+fn pty_may(p: Proc, i: u64, how: u64) -> bool {
     let want = (if how & 3 != 1 { 4 } else { 0 }) | (if how & 3 != 0 { 2 } else { 0 })
-    bits & want == want
+    pty_bits(p, i) & want == want
 }
 
 /// chown on a terminal: root hands it to the user who signed in. -1 leaves an id as it is.
 fn pty_chown(mut p: Proc, i: u64, uid: u64, gid: u64) -> u64 {
     if euid(p) != 0 { return fault_code(EPERM) }
+    if too_big(uid) || too_big(gid) { return fault_code(EINVAL) }
     if uid & 0xFFFFFFFF != 0xFFFFFFFF { p.ptys[i].uid = uid & 0xFFFFFF }
     if gid & 0xFFFFFFFF != 0xFFFFFFFF { p.ptys[i].gid = gid & 0xFFFFFF }
     0

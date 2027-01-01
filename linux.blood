@@ -738,6 +738,9 @@ fn feed_key(mut p: Proc, mut con: Con, k: u64) needs { Hw, std.Unsafe } {
     }
     if k == 3 {
         print(mut con, "^C\n")
+        // What was typed before it is thrown away, as on Linux: it must not run at the prompt afterwards.
+        p.typed = []
+        p.line = []
         // Every process in the foreground group gets SIGINT; what each does with it is its business.
         let _ = signal_to(mut p, NONE - p.fg + 1, 0, 2, true)
     } else if k == 8 {
@@ -827,12 +830,30 @@ fn copy_fd(p: Proc, fd: u64) -> Fd {
     Fd { kind: p.fds[fd].kind, node: p.fds[fd].node, pos: 0, flags: p.fds[fd].flags, text: p.fds[fd].text.clone(), cell: p.fds[fd].cell, cloexec: false }
 }
 
+/// The number of the open file that `path` names (/dev/stdin and its like, /dev/fd/N, or /proc/self/fd/N when that
+/// is not a file with a path of its own), or NONE.
+fn named_fd(path: str) -> u64 {
+    match path { "/dev/stdin" => return 0, "/dev/stdout" => return 1, "/dev/stderr" => return 2, _ => {} }
+    let from = if path.starts_with("/dev/fd/") { 8u64 } else if path.starts_with("/proc/self/fd/") { 14u64 } else { 0u64 }
+    if from == 0 { return NONE }
+    std.num.parse_u64(path[from..path.len()]) catch { _ => NONE }
+}
+
 fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
     // O_PATH (0x200000) only names a file: nothing is made, cut short, read or written through it.
     let named = asked & 0x200000 != 0
     let how = if named { asked & 0x2B0000 } else { asked }
     let path = resolve(p, raw, true)
+    // The caller's own open files by name: a file is opened again, by its mode; anything else is the same one.
+    let own_fd = named_fd(path)
+    if own_fd != NONE {
+        if !fd_ok(p, own_fd) { return fault_code(ENOENT) }
+        match p.fds[own_fd].kind { .File | .Dir => return open(mut p, "/proc/self/fd/$own_fd", asked, mode), _ => {} }
+        let made = dup_fd(mut p, own_fd, 0)
+        if made >> 63 == 0 { p.fds[made].cloexec = how & 0x80000 != 0 }
+        return made
+    }
     if how & 0x20000 != 0 || how & 0xC0 == 0xC0 {
         // O_NOFOLLOW, or "only if it is new": a link in the last place is not followed.
         let flat = resolve(p, raw, false)
@@ -858,7 +879,7 @@ fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Uns
         if mine == NONE { return fault_code(ENXIO) }
         if mine > 0 { return pty_slave(mut p, mine - 1, how | 0x100) }
     }
-    if path == "/dev/tty" || path == "/dev/console" || path == "/dev/stdin" || path == "/dev/stdout" {
+    if path == "/dev/tty" || path == "/dev/console" {
         return new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: how, text: "", cell: NONE, cloexec: false })
     }
     if path == "/dev/null" { return new_fd(mut p, 0, Fd { kind: .Sink, node: 0, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 }) }
@@ -1478,6 +1499,25 @@ fn msg_io(mut p: Proc, mut con: Con, fd: u64, hdr: u64, flags: u64, send: bool) 
     total
 }
 
+/// A long console write is over: the registers it moved along (buffer and length) go back to what the program
+/// put there, since a system call changes only its result, rcx and r11.
+fn carried(mut p: Proc, j: u64) needs { std.Unsafe } {
+    let ctx = p.threads[j].ctx
+    let done = p.threads[j].carry
+    poke64(ctx + 32, peek64(ctx + 32) - done)
+    poke64(ctx + 24, peek64(ctx + 24) + done)
+    p.threads[j].carry = 0
+}
+
+/// Whether the caller may use what is at the real path `full` as access() asks: files and terminals alike.
+fn may_at(p: Proc, full: str, want: u64) -> bool {
+    if want == 0 { return true }
+    let i = pty_named(p, full)
+    if i != NONE { return pty_bits(p, i) & want == want }
+    if full == "/dev/console" { return euid(p) == 0 }
+    match p.disk.index.lookup(full) { .Some(n) => may(p, n, want), .None => true }
+}
+
 fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 needs { Hw, std.Unsafe } {
     match n {
         0 => read_fd(mut p, a, b, c, NONE),
@@ -1487,20 +1527,19 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             // the program sees one write: it waits here until every byte is out, as on Linux.
             let me = p.cur
             let console = fd_ok(p, a) && (match p.fds[a].kind { .Console => true, _ => false }) && p.fds[a].flags & 0x800 == 0
-            if !console { return r }
             let done = p.threads[me].carry
-            if r == BLOCK { return BLOCK }
+            if r == BLOCK || (!console && done == 0) { return r }
             if r >> 63 == 1 {
-                p.threads[me].carry = 0
+                carried(mut p, me)
                 return if done > 0 { done } else { r }
             }
-            if r < c {
+            if console && r < c {
                 p.threads[me].carry = done + r
                 poke64(p.ctx + 32, b + r)
                 poke64(p.ctx + 24, c - r)
                 return BLOCK
             }
-            p.threads[me].carry = 0
+            carried(mut p, me)
             done + r
         },
         18 => write_fd(mut p, mut con, a, b, c, d),
@@ -1653,8 +1692,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         21 => {
             let path = load_text(mut p, a)
             let full = resolve(p, path, true)
-            let want = b & 7
-            if want != 0 && p.disk.index.lookup(full) is .Some(node) && !may(p, node, want) { return fault_code(EACCES) }
+            if !may_at(p, full, b & 7) { return fault_code(EACCES) }
             exists(p, path)
         },
         26 | 27 => {
@@ -2076,8 +2114,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         269 | 439 => {
             let path = at_path(mut p, a, b)
             let full = resolve(p, path, true)
-            let want = c & 7
-            if want != 0 && p.disk.index.lookup(full) is .Some(node) && !may(p, node, want) { return fault_code(EACCES) }
+            if !may_at(p, full, c & 7) { return fault_code(EACCES) }
             exists(p, path)
         },
         284 | 290 => {
@@ -2620,8 +2657,15 @@ fn settle_front(mut p: Proc, mut con: Con) needs { Hw, std.Unsafe } {
     // What was typed in line mode and never read goes on to the prompt. Not after raw mode (those were keys for
     // a full-screen program) and not after the program was stopped from the keyboard.
     if !p.raw && !p.escaped {
-        for b in p.typed { if p.ahead.len() < 4000 { p.ahead.push(b) } }
-        for b in p.line { if p.ahead.len() < 4000 { p.ahead.push(b) } }
+        // A terminal's own answers (focus, cursor place, colors) are not typing.
+        let all: Vec<u8> = []
+        all.push_bytes(p.typed)
+        all.push_bytes(p.line)
+        let esc = 0u64
+        for b in all {
+            let k = key_step(mut esc, b.to_u64())
+            if k != 0 && k < 128 && p.ahead.len() < 4000 { p.ahead.push(b) }
+        }
     }
     p.alive = false
     p.escaped = false

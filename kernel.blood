@@ -224,20 +224,41 @@ fn poll_key(mut keys: Keys) -> u64 needs { Hw } {
     if typed != 0 { typed } else { board_key(mut keys) }
 }
 
+/// Takes one byte from a terminal: a key, or 0 while inside an escape sequence. `esc` is where in one it is:
+/// 1 after Escape, 2 in a code such as `ESC [ 24 ; 80 R`, 3 in a string (a color, a name), 4 before the last letter of `ESC O x`.
+fn key_step(mut esc: u64, b: u64) -> u64 {
+    let was = esc
+    // Enter and Ctrl-C always count, so a broken sequence cannot hold the keyboard.
+    if b == 13 || b == 10 || b == 3 {
+        esc = 0
+        return if b == 3 { 3 } else { 10 }
+    }
+    if b == 27 {
+        esc = 1
+        return 0
+    }
+    if was == 1 {
+        esc = if b == '[' { 2 } else if b == ']' || b == 'P' || b == '_' || b == '^' { 3 } else if b == 'O' { 4 } else { 0 }
+        // Escape and a letter (Alt) is the letter; the backslash ends a string.
+        return if esc != 0 || b == '\\' { 0 } else if b == 127 { 8 } else { b }
+    }
+    if was == 2 && b >= 0x20 && b < 0x40 { return 0 }
+    if was == 2 || was == 4 {
+        esc = 0
+        return if b == 'A' { KEY_UP } else if b == 'B' { KEY_DOWN } else { 0 }
+    }
+    if was == 3 {
+        if b == 7 { esc = 0 }
+        return 0
+    }
+    if b == 127 { 8 } else { b }
+}
+
 /// One byte from the serial line, as a shell key: escape sequences become arrow keys or nothing.
 fn serial_key(mut keys: Keys) -> u64 needs { Hw } {
     if Hw.info(14) == 1 && Hw.inb(0x3FD) & 1 == 1 {
         let b = Hw.inb(0x3F8).to_u64()
-        if keys.escape == 1 && b == '[' {
-            keys.escape = 2
-            return 0
-        }
-        if keys.escape == 2 {
-            keys.escape = 0
-            return if b == 'A' { KEY_UP } else if b == 'B' { KEY_DOWN } else { 0 }
-        }
-        keys.escape = if b == 27 { 1 } else { 0 }
-        return if b == 13 { 10 } else if b == 127 { 8 } else if b == 27 { 0 } else { b }
+        return key_step(mut keys.escape, b)
     }
     0
 }
@@ -644,11 +665,13 @@ pub fn kmain() {
         let shown = 0u64
         while true {
             Hw.ser_drain()
-            let k = poll_key(mut keys)
-            if k == 0 && !sh.p.ahead.is_empty() {
-                // Keys typed ahead, while the last program ran.
+            let k = 0u64
+            if !sh.p.ahead.is_empty() {
+                // Keys typed ahead, while the last program ran. They go before any typed since.
                 let b = sh.p.ahead.remove(0) ?? 0
                 k = if b == '\n' { 10 } else if b >= 32 && b < 127 { b.to_u64() } else { 0 }
+            } else {
+                k = poll_key(mut keys)
             }
             if k == 0 {
                 let now = Hw.info(12) / 250

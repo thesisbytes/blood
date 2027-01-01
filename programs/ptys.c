@@ -71,7 +71,10 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "timing")) return timing();
     if (argc > 1 && !strcmp(argv[1], "bigwrite")) {   // one write of 100,000 bytes to the terminal must put out all of them
         static char big[100000]; for (int i = 0; i < 100000; i++) big[i] = i % 64 == 63 ? '\n' : '.';
-        long w = write(1, big, sizeof big); printf("\nbigwrite: wrote %ld of 100000\n", w); return w != 100000;
+        long w, at = (long)big, n = sizeof big;   // and, as every system call, leave the buffer and length registers alone
+        __asm__ volatile("syscall" : "=a"(w), "+S"(at), "+d"(n) : "0"(1L), "D"(1L) : "rcx", "r11", "memory");
+        if (at != (long)big || n != sizeof big) { puts("\nbigwrite: registers moved"); return 1; }
+        printf("\nbigwrite: wrote %ld of 100000\n", w); return w != 100000;
     }
     setvbuf(stdout, 0, _IONBF, 0);
     char b[256]; int st;

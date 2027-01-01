@@ -86,7 +86,7 @@ if len(specs) == 15:
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
                   ("hostile storm", b"hostile: storm survived"), ("hello", b"hello from a Linux program!"),
-                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("ptys careless", b""), ("users", b"users: 35/35 passed"), ("ptys bigwrite", b"bigwrite: wrote 100000 of 100000"), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
+                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("ptys careless", b""), ("users", b"users: 37/37 passed"), ("ptys bigwrite", b"bigwrite: wrote 100000 of 100000"), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
                   ("procs", b"procs: 26/26 passed"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
@@ -285,5 +285,8 @@ if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(
                   ("bash -c 'tmux kill-server; awk \"NR>1 && \\$1-p>3 {bad++} {p=\\$1} END {print (NR>3 ? \\\"gaps\\\" : \\\"short\\\"), bad+0}\" /root/clock'", b"gaps 0"),
                   # Keys typed while a program runs, and not read by it, go to the prompt afterwards.
                   ("bash -c 'sleep 3'", b"hello from a Linux program", b"hello\r", b"sleep 3"),
+                  # A terminal's own answers are not typing, and Ctrl-C throws away what was typed before it.
+                  ("bash -c 'sleep 3; :'", b"\nclean\r", b"\x1b[I\x1b[24;80Recho cl\x1b[O\x1b]11;rgb:0/0/0\x07ean\r", b"sleep 3"),
+                  ("bash -c 'sleep 4; :'", b"\nright\r", b"echo wrong \x03echo right\r", b"sleep 4"),
                   ("claude --version", b"(Claude Code)"), ("claude --help", b"Usage: claude"), ("claude auth status", b'"loggedIn": false')], shots)
 print("ALL PASS" if good else "FAILED"); sys.exit(not good)

@@ -63,7 +63,10 @@ static int powerless(void) {
     check("a shared folder takes the user's file, and it is the user's", f >= 0 && fstat(f, &st) == 0 && st.st_uid == 1000); close(f);
     check("in a sticky folder, root's file stays", denied(unlink(in("drop/roots"))) && denied(rename(in("drop/mine"), in("drop/roots"))));
     check("the user's own file can go", unlink(in("drop/mine")) == 0);
-    check("root's terminal cannot be opened by its name", pts[0] == 0 || denied(open(pts, O_RDWR | O_NOCTTY)));
+    check("root's terminal cannot be opened by its name", pts[0] == 0 || (denied(open(pts, O_RDWR | O_NOCTTY)) && denied(access(pts, R_OK))));
+    int in0 = dup(0); close(0); check("/dev/stdin is the caller's own, not the console", open("/dev/stdin", O_RDWR) == -1);
+    int pp[2]; char z = 0; pipe(pp); write(pp[1], "p", 1); f = open("/dev/stdin", O_RDONLY); check("and reads what is there", f >= 0 && read(f, &z, 1) == 1 && z == 'p');
+    close(f); close(pp[0]); close(pp[1]); dup2(in0, 0); close(in0);
     check("chroot is root's", denied(chroot(in("jail"))));
     int s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_port = htons(81);
     check("ports under 1024 are root's", s < 0 || denied(bind(s, (struct sockaddr *)&a, sizeof a))); if (s >= 0) close(s);
