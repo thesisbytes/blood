@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <poll.h>
 #include <termios.h>
+#include <time.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -41,8 +42,29 @@ static int console(void) {
     waitpid(k, &st, 0); good += st == 0; if (st) printf("console: WRONG: another session took Ctrl-C\n");
     printf("console: %d of 4 right\n", good); return good != 4;
 }
+// The console without anyone typing: reads that do not wait (VMIN 0), reads that wait a little (VTIME),
+// and a new size arriving as SIGWINCH.
+static long ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static int timing(void) {
+    int good = 0; struct termios t, o; char b[8]; tcgetattr(0, &t); o = t;
+    t.c_lflag &= ~(ICANON | ECHO); t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0; tcsetattr(0, TCSANOW, &t);
+    long a = ms_now(); int r = read(0, b, 8); long took = ms_now() - a;
+    int y = r == 0 && took < 200; good += y; if (!y) printf("timing: WRONG: VMIN 0 read gave %d after %ld ms\n", r, took);
+    t.c_cc[VTIME] = 3; tcsetattr(0, TCSANOW, &t);
+    a = ms_now(); r = read(0, b, 8); took = ms_now() - a;
+    y = r == 0 && took >= 250 && took < 2000; good += y; if (!y) printf("timing: WRONG: VTIME 3 read gave %d after %ld ms\n", r, took);
+    struct termios back; tcgetattr(0, &back); y = back.c_cc[VMIN] == 0 && back.c_cc[VTIME] == 3;
+    tcsetattr(0, TCSANOW, &o);
+    struct winsize w, w2; ioctl(0, TIOCGWINSZ, &w); struct winsize n = w; n.ws_row = w.ws_row == 33 ? 34 : 33; n.ws_col = 99;
+    signal(SIGWINCH, on_winch); winched = 0; ioctl(0, TIOCSWINSZ, &n); for (int i = 0; i < 100 && !winched; i++) usleep(10000);
+    ioctl(0, TIOCGWINSZ, &w2); y = y && winched && w2.ws_row == n.ws_row && w2.ws_col == 99; good += y;
+    if (!y) printf("timing: WRONG: settings read back or resize (winch %d, %dx%d)\n", winched, w2.ws_row, w2.ws_col);
+    ioctl(0, TIOCSWINSZ, &w);
+    printf("timing: %d of 3 right\n", good); return good != 3;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "console")) return console();
+    if (argc > 1 && !strcmp(argv[1], "timing")) return timing();
     setvbuf(stdout, 0, _IONBF, 0);
     char b[256]; int st;
     int m = posix_openpt(O_RDWR | O_NOCTTY);

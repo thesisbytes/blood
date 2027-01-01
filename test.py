@@ -83,7 +83,7 @@ if len(specs) == 13:
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
                   ("hostile storm", b"hostile: storm survived"), ("hello", b"hello from a Linux program!"),
-                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
+                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("ptys timing", b"timing: 3 of 3 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
                   ("procs", b"procs: 26/26 passed"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
@@ -218,5 +218,9 @@ if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(
                   ("bash -c 'seq 3 | wc -l'", b"3\r\n"),
                   ("bash -c 'echo up; sleep 100'", b"up\r\n", 1), ("ps", b"/bin/tmux"),    # Ctrl-C is for the program in front only
                   ("tmux attach", b"kept-7", b"echo $MARK; exit\r", b"0:bash"), ("ps", b"nothing is running"),
+                  # Nobody reads the serial line for 8 seconds while a program floods it: a clock in the background must not lose time.
+                  ("bash -c 'tmux new -d \"while sleep 1; do date +%s >> /root/clock; done\"'", b""),
+                  ("flood", b"yyyy", 8.0),
+                  ("bash -c 'tmux kill-server; awk \"NR>1 && \\$1-p>3 {bad++} {p=\\$1} END {print (NR>3 ? \\\"gaps\\\" : \\\"short\\\"), bad+0}\" /root/clock'", b"gaps 0"),
                   ("claude --version", b"(Claude Code)"), ("claude --help", b"Usage: claude"), ("claude auth status", b'"loggedIn": false')], shots)
 print("ALL PASS" if good else "FAILED"); sys.exit(not good)

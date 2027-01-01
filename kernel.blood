@@ -23,6 +23,9 @@ extern service Hw {
     fn random() -> u64 = "hw_random"
     fn file_pages(n: u64) -> u64 = "hw_file_pages"
     fn reset_files() = "hw_reset_files"
+    fn ser_put(b: u64) -> u64 = "hw_ser_put"
+    fn ser_drain() = "hw_ser_drain"
+    fn ser_room() -> u64 = "hw_ser_room"
     fn sum(at: u64, n: u64, seed: u64) -> u64 = "hw_sum"
 }
 
@@ -125,10 +128,10 @@ fn newline(mut con: Con) needs { std.Unsafe } {
     for x in 0..con.cols { cell(mut con, x, con.rows - 1, 32, TEXT) }
 }
 
+/// One byte for the serial line. It is queued and sent when the line takes it; with the queue full (nobody
+/// has read for a long while) it is dropped. Programs do not lose output this way: their writes wait for room.
 fn serial(b: u8) needs { Hw } {
-    if Hw.info(14) == 0 { return }
-    while Hw.inb(0x3FD) & 0x20 == 0 {}
-    Hw.outb(0x3F8, b)
+    let _ = Hw.ser_put(b.to_u64())
 }
 
 fn serial_text(s: str) needs { Hw } {
@@ -491,6 +494,8 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         },
         "size" => {
             let parts = rest.split(" ")
+            let rows_was = sh.p.rows
+            let cols_was = sh.p.cols
             if parts.len() == 2 {
                 sh.p.rows = std.num.parse_u64(parts[0]) catch { _ => 0 }
                 sh.p.cols = std.num.parse_u64(parts[1]) catch { _ => 0 }
@@ -501,6 +506,14 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             } else {
                 ask_size(mut sh.p, true)
                 sh.p.typed = []
+            }
+            // Whoever still has the console in front hears that it changed.
+            if (sh.p.rows != rows_was || sh.p.cols != cols_was) && sh.p.rows != 0 {
+                let rows = sh.p.rows
+                let cols = sh.p.cols
+                sh.p.rows = rows_was
+                sh.p.cols = cols_was
+                resize_console(mut sh.p, rows, cols)
             }
             if sh.p.rows == 0 { print(mut con, "size: the terminal did not say. size ROWS COLS sets it.\n") }
             else { print(mut con, "size: ${sh.p.rows} rows, ${sh.p.cols} columns\n") }
@@ -618,6 +631,7 @@ pub fn kmain() {
         let recall = 0u64
         let shown = 0u64
         while true {
+            Hw.ser_drain()
             let k = poll_key(mut keys)
             if k == 0 {
                 let now = Hw.info(12) / 250

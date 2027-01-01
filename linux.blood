@@ -111,6 +111,9 @@ struct Proc {
     rows: u64
     cols: u64
     unanswered: u64
+    /// The console's VMIN and VTIME: how many bytes a raw read waits for, and for how many tenths of a second.
+    vmin: u64
+    vtime: u64
     boot_time: u64
 }
 
@@ -859,7 +862,15 @@ fn read_fd(mut p: Proc, fd: u64, at: u64, len: u64, from: u64) -> u64 needs { Hw
                     p.eof = false
                     return 0
                 }
-                return if p.fds[fd].flags & 0x800 != 0 { fault_code(EAGAIN) } else { BLOCK }
+                if p.fds[fd].flags & 0x800 != 0 { return fault_code(EAGAIN) }
+                if p.raw && p.vmin == 0 {
+                    // VMIN 0: whatever is there, even nothing; with VTIME, after waiting that many tenths of a second.
+                    if p.vtime == 0 { return 0 }
+                    let me = p.cur
+                    if p.threads[me].state != 4 { p.threads[me].until = Hw.info(12) + p.vtime * 100 }
+                    if Hw.info(12) >= p.threads[me].until { return 0 }
+                }
+                return BLOCK
             }
             let n = least(len, p.typed.len())
             if !ready(mut p, at, n, true) { return fault_code(EFAULT) }
@@ -897,7 +908,12 @@ fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, from: u64) ->
     match p.fds[fd].kind {
         .Console => {
             // At most a screenful per call, so a program flooding the screen can still be interrupted.
-            let some = least(len, 4096)
+            // And only as much as the serial line has room for: a terminal that is not reading makes this
+            // program wait, nobody else.
+            Hw.ser_drain()
+            let room = Hw.ser_room()
+            if room < 256 && len > 0 { return if p.fds[fd].flags & 0x800 != 0 { fault_code(EAGAIN) } else { BLOCK } }
+            let some = least(len, least(4096, room / 8))
             if !ready(mut p, at, some, false) { return fault_code(EFAULT) }
             for i in 0..some { emit(mut p, mut con, peek8(at + i).to_u8()) }
             some
@@ -1048,20 +1064,31 @@ fn terminal_ioctl(mut p: Proc, con: Con, fd: u64, what: u64, at: u64) -> u64 nee
         },
         0x5429 => if store32(mut p, at, 100) { 0 } else { fault_code(EFAULT) },
         // Its size is the screen's: asking to change it is accepted and changes nothing.
-        0x5414 | 0x5409 | 0x540A | 0x540B => 0,
+        0x5414 => {
+            // Telling the console its size (stty rows N cols M): programs asking get that, and the ones in
+            // front are told it changed.
+            if !ready(mut p, at, 8, false) { return fault_code(EFAULT) }
+            resize_console(mut p, peek16(at), peek16(at + 2))
+            0
+        },
+        0x5409 | 0x540A | 0x540B => 0,
         0x5401 => {
             if !zero(mut p, at, 36) { return fault_code(EFAULT) }
             poke32(at, 0x500)
             poke32(at + 4, 5)
             poke32(at + 8, 0xBF)
             poke32(at + 12, if p.raw { 0 } else { 0x8A3B })
-            let _ = store_text(mut p, at + 17, "\x03\x1c\x7f\x15\x04\x00\x01")
+            let _ = store_text(mut p, at + 17, "\x03\x1c\x7f\x15\x04")
+            poke8(at + 22, p.vtime.to_u8())
+            poke8(at + 23, p.vmin.to_u8())
             0
         },
         0x5402 | 0x5403 | 0x5404 => {
             if !ready(mut p, at, 36, false) { return fault_code(EFAULT) }
             let was_lines = !p.raw
             p.raw = peek32(at + 12) & 2 == 0
+            p.vtime = peek8(at + 22)
+            p.vmin = peek8(at + 23)
             if what == 0x5404 {
                 p.typed = []
                 p.line = []
@@ -2086,10 +2113,21 @@ fn new_proc(move disk: Disk, move net: Net, move keep: Keep) -> Proc needs { Hw 
     let p = Proc {
         ctx: 0, threads: [], cur: 0, next_tid: 100, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: move disk, net: move net, keep: move keep, ptys: [], objs: [], tasks: [], spaces: [], task: 0, space: NONE, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
         brk_base: 0, brk: 0, top: 0x500000000000, alive: false, code: 0, trace: false, errors: false, only: [], raw: false, escape: 0, typed: [],
-        calls: 0, faults: 0, boot_time: 0, main: NONE, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0,
+        calls: 0, faults: 0, boot_time: 0, main: NONE, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, vmin: 1, vtime: 0,
     }
     p.boot_time = p.disk.boot
     p
+}
+
+/// The console has a new size: remember it and send SIGWINCH to the group in front. Sizes that make no
+/// sense are ignored.
+fn resize_console(mut p: Proc, rows: u64, cols: u64) {
+    if rows < 2 || cols < 2 || rows > 9999 || cols > 9999 { return }
+    if rows == p.rows && cols == p.cols { return }
+    p.rows = rows
+    p.cols = cols
+    p.tty_gen += 1
+    if p.fg >= 2 { let _ = signal_to(mut p, NONE - p.fg + 1, 0, 28, true) }
 }
 
 /// How many processes there are, finished-but-uncollected ones included.
@@ -2114,6 +2152,7 @@ fn ask_size(mut p: Proc, force: bool) needs { Hw, std.Unsafe } {
             got.push(b)
             if b == 'R' { break }
         } else {
+            Hw.ser_drain()
             spins += 1
             if spins % 256 == 0 && Hw.info(12) >= until { break }
         }
@@ -2261,6 +2300,7 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
         // Round robin: the next thread that can run, or whose wait just ended.
         let now = Hw.info(12)
         ring_alarms(mut p, now)
+        Hw.ser_drain()
         if p.disk.changes != p.keep.saved { let _ = keep_sync(mut p.keep, p.disk, mut con, false) }
         let count = p.threads.len()
         let i = NONE

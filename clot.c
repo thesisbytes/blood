@@ -39,7 +39,16 @@ size_t strlen(const char*s){ size_t n=0; while(s[n]) { n++; __asm__ volatile("")
 
 // ---- serial + kernel log (what the runtime prints when it traps) ----
 static int have_serial; static char klog[2048]; static u64 klog_len;
-static void ser(u8 c){ if(!have_serial) return; for(int i=0;i<100000&&!(inb(0x3FD)&0x20);i++); outb(0x3F8,c); }
+// Serial output waits in a ring and goes out whenever the line can take it, so a terminal that has stopped
+// reading holds up only whoever is writing to it, not the whole kernel.
+static u8 ser_ring[65536]; static u32 ser_head, ser_tail;
+u64 hw_ser_room(void){ return 65535 - ((ser_head - ser_tail) & 0xFFFF); }
+void hw_ser_drain(void){ if(!have_serial){ ser_tail=ser_head; return; }
+  while(ser_tail!=ser_head && (inb(0x3FD)&0x20)){ for(int i=0;i<16 && ser_tail!=ser_head;i++){ outb(0x3F8,ser_ring[ser_tail&0xFFFF]); ser_tail++; } } }
+u64 hw_ser_put(u64 b){ if(!have_serial) return 1; if(hw_ser_room()==0){ hw_ser_drain(); if(hw_ser_room()==0) return 0; }
+  ser_ring[ser_head&0xFFFF]=(u8)b; ser_head++; hw_ser_drain(); return 1; }
+// The trap path: what is waiting goes first if it can, then this byte, with a bounded wait.
+static void ser(u8 c){ if(!have_serial) return; hw_ser_drain(); for(int i=0;i<100000&&!(inb(0x3FD)&0x20);i++); outb(0x3F8,c); }
 static void sputs(const char*s){ while(*s) ser(*s++); }
 static void shex(u64 v){ for(int i=60;i>=0;i-=4) ser("0123456789abcdef"[v>>i&15]); }
 long write(int fd,const void*b,size_t n){ const char*p=b; (void)fd;
