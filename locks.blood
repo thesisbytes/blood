@@ -14,9 +14,29 @@ const LOCK_END: u64 = 0x8000000000000000
 /// 2: flock, held by open file `owner`. Bytes `from` up to, not including, `to`.
 struct Lock { node: u64, from: u64, to: u64, write: bool, kind: u64, owner: u64 }
 
-/// Process `who` is waiting for a lock that process `on` holds, as of `at` (milliseconds). For finding two that wait
-/// for each other. A waiter asks again all the time, so an entry not renewed lately is no longer true.
-struct LockWait { who: u64, on: u64, at: u64 }
+/// Process `who` is waiting for a lock that process `on` holds. For finding two that wait for each other. True only as
+/// long as `who` is parked in fcntl (`lock_waiting`): one that was killed, or gave up at a signal, says nothing here.
+struct LockWait { who: u64, on: u64 }
+
+/// How many locks one owner may have, and everyone together. Each costs kernel memory, and every call looks at all.
+const LOCKS_EACH: u64 = 4096
+const LOCKS_ALL: u64 = 16384
+const ENOLCK: u64 = 37
+const EOVERFLOW: u64 = 75
+
+fn lock_waiting(p: Proc, who: u64) -> bool needs { std.Unsafe } {
+    for t in p.threads { if t.state == 4 && t.task < p.tasks.len() && p.tasks[t.task].used && p.tasks[t.task].pid == who && peek64(t.ctx) == 72 { return true } }
+    false
+}
+
+/// Whether this owner may have two more: what a new lock, or an unlock in the middle of one, can add.
+fn lock_room(p: Proc, kind: u64, owner: u64) -> bool {
+    if p.locks.len() + 2 > LOCKS_ALL { return false }
+    if p.locks.len() + 2 <= LOCKS_EACH { return true }
+    let n = 0u64
+    for l in p.locks { if l.kind == kind && l.owner == owner { n += 1 } }
+    n + 2 <= LOCKS_EACH
+}
 
 /// The first lock in the way of this one, or NONE.
 fn lock_clash(p: Proc, node: u64, from: u64, to: u64, write: bool, kind: u64, owner: u64) -> u64 {
@@ -57,10 +77,10 @@ fn locks_drop(mut p: Proc, kind: u64, owner: u64, node: u64) {
     p.locks = next
 }
 
-fn lock_unwait(mut p: Proc, who: u64) {
+fn lock_unwait(mut p: Proc, who: u64) needs { std.Unsafe } {
     if p.lock_waits.is_empty() { return }
     let next: Vec<LockWait> = []
-    for w in p.lock_waits { if w.who != who { next.push(LockWait { who: w.who, on: w.on, at: w.at }) } }
+    for w in p.lock_waits { if w.who != who && lock_waiting(p, w.who) { next.push(LockWait { who: w.who, on: w.on }) } }
     p.lock_waits = next
 }
 
@@ -85,14 +105,14 @@ fn lock_call(mut p: Proc, fd: u64, cmd: u64, at: u64) -> u64 needs { Hw, std.Uns
     if ofd && peek32(at + 24) != 0 { return fault_code(EINVAL) }
     let base = if whence == 0 { 0 } else if whence == 1 { if p.fds[fd].cell != NONE { p.cells[p.fds[fd].cell] } else { 0 } } else { p.disk.nodes[node].size }
     // Offsets are signed numbers on the program's side; here they are worked out without ever going below zero.
-    let far: u64 = 0x4000000000000000
+    let far = LOCK_END - 1    // the last byte a file can have
     let from = 0u64
     if start >> 63 == 1 {
         let back = fault_code(start)
         if back > base { return fault_code(EINVAL) }
         from = base - back
     } else {
-        if start >= far || base >= far { return fault_code(EINVAL) }
+        if base > far || start > far - base { return fault_code(EOVERFLOW) }
         from = base + start
     }
     let to = LOCK_END
@@ -101,7 +121,8 @@ fn lock_call(mut p: Proc, fd: u64, cmd: u64, at: u64) -> u64 needs { Hw, std.Uns
         if back > from { return fault_code(EINVAL) }
         to = from
         from = from - back
-    } else if len != 0 && len < far {
+    } else if len != 0 {
+        if len - 1 > far - from { return fault_code(EOVERFLOW) }
         to = from + len
     }
     let write = kind == 1
@@ -109,8 +130,12 @@ fn lock_call(mut p: Proc, fd: u64, cmd: u64, at: u64) -> u64 needs { Hw, std.Uns
     let owner = if ofd { p.fds[fd].cell } else { me }
     let which: u64 = if ofd { 1 } else { 0 }
     if get {
-        if kind == 2 { return fault_code(EINVAL) }
-        let i = lock_clash(p, node, from, to, write, which, owner)
+        if kind == 2 && !ofd { return fault_code(EINVAL) }
+        let i = NONE
+        if kind == 2 {
+            // The open-file kind can also ask "which locks do I hold here myself?" (Linux since 6.6).
+            for j in 0..p.locks.len() { if i == NONE && p.locks[j].node == node && p.locks[j].kind == 1 && p.locks[j].owner == owner && p.locks[j].to > from && p.locks[j].from < to { i = j } }
+        } else { i = lock_clash(p, node, from, to, write, which, owner) }
         if i == NONE {
             poke16(at, 2)
             return 0
@@ -124,6 +149,7 @@ fn lock_call(mut p: Proc, fd: u64, cmd: u64, at: u64) -> u64 needs { Hw, std.Uns
         return 0
     }
     if kind == 2 {
+        if !lock_room(p, which, owner) && (from != 0 || to != LOCK_END) { return fault_code(ENOLCK) }
         lock_put(mut p, node, from, to, false, true, which, owner)
         return 0
     }
@@ -131,6 +157,7 @@ fn lock_call(mut p: Proc, fd: u64, cmd: u64, at: u64) -> u64 needs { Hw, std.Uns
     if (!write && !can_read(p, fd)) || (write && p.fds[fd].flags & 3 == 0) { return fault_code(EBADF) }
     let i = lock_clash(p, node, from, to, write, which, owner)
     if i == NONE {
+        if !lock_room(p, which, owner) { return fault_code(ENOLCK) }
         lock_put(mut p, node, from, to, write, false, which, owner)
         if !ofd { lock_unwait(mut p, me) }
         return 0
@@ -139,11 +166,10 @@ fn lock_call(mut p: Proc, fd: u64, cmd: u64, at: u64) -> u64 needs { Hw, std.Uns
     if !ofd && p.locks[i].kind == 0 {
         // Waiting for a process that, through others, waits for this one would never end: the one who asks last is told.
         let on = p.locks[i].owner
-        let now = Hw.info(12)
         let cur = on
         for _ in 0..64 {
             let next = NONE
-            for w in p.lock_waits { if w.who == cur && w.at + 300 > now { next = w.on } }
+            for w in p.lock_waits { if w.who == cur && lock_waiting(p, cur) { next = w.on } }
             if next == NONE { break }
             if next == me {
                 lock_unwait(mut p, me)
@@ -152,7 +178,7 @@ fn lock_call(mut p: Proc, fd: u64, cmd: u64, at: u64) -> u64 needs { Hw, std.Uns
             cur = next
         }
         lock_unwait(mut p, me)
-        p.lock_waits.push(LockWait { who: me, on, at: now })
+        p.lock_waits.push(LockWait { who: me, on })
     }
     BLOCK
 }
@@ -169,6 +195,10 @@ fn flock_call(mut p: Proc, fd: u64, how: u64) -> u64 needs { Hw, std.Unsafe } {
         lock_put(mut p, node, 0, LOCK_END, false, true, 2, owner)
         return 0
     }
+    // Another kind of lock than it has: the old one goes first, also when the new one is then refused, as on Linux.
+    for l in p.locks { if l.node == node && l.kind == 2 && l.owner == owner && l.write == (what == 2) { return 0 } }
+    lock_put(mut p, node, 0, LOCK_END, false, true, 2, owner)
+    if !lock_room(p, 2, owner) { return fault_code(ENOLCK) }
     if lock_clash(p, node, 0, LOCK_END, what == 2, 2, owner) != NONE { return if how & 4 != 0 { fault_code(EAGAIN) } else { BLOCK } }
     lock_put(mut p, node, 0, LOCK_END, what == 2, false, 2, owner)
     0
