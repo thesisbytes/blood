@@ -204,10 +204,12 @@ static u8* vavail(int q){ return vring[q]+16*vqn[q]; }
 static u8* vused(int q){ return vring[q]+4096; }
 static void vdesc(int q,int i,void*buf,u32 len,u16 flags){ u8*d=vring[q]+i*16; *(u64*)d=vphys(buf); *(u32*)(d+8)=len; *(u16*)(d+12)=flags; *(u16*)(d+14)=0; }
 static void vpost(int q,u16 id){ u8*a=vavail(q); u16 idx=*(u16*)(a+2); *(u16*)(a+4+(idx%vqn[q])*2)=id; VBAR; *(volatile u16*)(a+2)=idx+1; VBAR; }
-// One control message to the device: which port, what about it, a value. Waits (briefly) until it is taken.
-static void vctl(u32 port,u16 event,u16 value){
+// One control message to the device: which port, what about it, a value. Waits until it is taken, by the clock:
+// with KVM a million rounds are under a millisecond, and a busy host answers later than that. Says if it was.
+static int vctl(u32 port,u16 event,u16 value){
   *(u32*)vctx=port; *(u16*)(vctx+4)=event; *(u16*)(vctx+6)=value; vdesc(3,0,vctx,8,0); vpost(3,0); hw_outw(vio+0x10,3);
-  u8*u=vused(3); for(int i=0;i<1000000 && vseen[3]==*(volatile u16*)(u+2);i++) VBAR; vseen[3]=*(volatile u16*)(u+2); }
+  u8*u=vused(3); u64 end=now_ns()+2000000000ull; while(vseen[3]==*(volatile u16*)(u+2)) if(now_ns()>end) return 0;
+  VBAR; vseen[3]=*(volatile u16*)(u+2); return 1; }
 // Control messages from the device: which ports exist (event 1), which are consoles (event 4).
 static void vctl_read(u32*added,u32*consoles){ u8*u=vused(2); int any=0;
   while(vseen[2]!=*(volatile u16*)(u+2)){ VBAR; u8*e=u+4+(vseen[2]%vqn[2])*8; u32 id=*(u32*)e,len=*(u32*)(e+4);
@@ -233,9 +235,11 @@ static void vcon_init(void){
     if(multi){
       for(int i=0;i<8;i++){ vdesc(2,i,vcrx[i],16,2); vpost(2,i); } hw_outw(vio+0x10,2);
       u32 added=0,consoles=0;
-      vctl(0,0,1); vctl_read(&added,&consoles);                       // we are ready: the device names its ports
+      if(!vctl(0,0,1)){ outb(vio+0x12,0); return; }
+      vctl_read(&added,&consoles);                       // we are ready: the device names its ports
       if(nq==6 && (added&2)){ vctl(1,3,1); vctl_read(&added,&consoles); } // port 1 is ready: the device says if it is a console
       if(nq==6 && (added&2) && !(consoles&2)){ vrxq=4; vtxq=5; vcon_keeps=1; vctl(1,6,1); }
+      else if(!(added&1)){ outb(vio+0x12,0); return; }   // no port we know: serial
       else { vctl(0,3,1); vctl_read(&added,&consoles); vctl(0,6,1); }
     }
     for(int i=0;i<8;i++){ vdesc(vrxq,i,vrx[i],256,2); vpost(vrxq,i); vtx_free[i]=1; }

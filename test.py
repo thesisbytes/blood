@@ -235,23 +235,48 @@ if len(specs) == 15:
     os.remove(kimg); good &= kept_ok
 else:
     print("LINUX\n   skipped: no C compiler")
+# remote/blood-vm itself, on a terminal of its own: a long paste must come in once, whole and in order. (Typing that
+# goes through QEMU's mux to a virtio port does not: the mux repeats its 32-byte buffer.)
+print("BLOOD-VM"); import pty, select
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ.update(BLOODOS_DIR=os.getcwd(), BLOODOS_KEEP="none", BLOODOS_NET="none", TERM="xterm", BLOODOS_ACCEL=os.environ.get("ACCEL", "tcg"))
+    os.execvp("bash", ["bash", "remote/blood-vm"])
+def tread(want, secs):
+    out = b""; end = time.time() + secs
+    while time.time() < end and not want(out):
+        if select.select([fd], [], [], .1)[0]:
+            try: out += os.read(fd, 65536)
+            except OSError: break
+    return out
+up = PROMPT in tread(lambda o: PROMPT in o, 120); tread(lambda o: False, 1)
+body = b"".join(b"%04d." % i for i in range(700)); os.write(fd, b"echo " + body + b"\r")
+out = tread(lambda o: PROMPT in o, 60); pasted = up and out.count(body) == 2
+print("  ", "ok  " if pasted else "FAIL", "3,500 characters pasted into a real terminal"); good &= pasted
+if not pasted: print(repr(out[-600:]))
+os.write(fd, b"\x01x"); off = b"BloodOS is off" in tread(lambda o: b"BloodOS is off" in o, 20)
+print("  ", "ok  " if off else "FAIL", "Ctrl-A x turns it off"); good &= off
+os.close(fd)
 # The virtio console: the same socket carries the serial port and the console (as remote/blood-vm sets it up);
 # output must arrive whole, and typing and Ctrl-C must work.
+# wait=on: QEMU starts once we are connected. If the kernel prints to the port before that, QEMU holds the port back for good.
 if os.path.exists("build/test-disk.img"):
     print("VCON"); d = tempfile.mkdtemp(); s = d + "/s"
     p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-m", "512", "-display", "none", "-no-reboot", "-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img",
-                          "-chardev", f"socket,id=tty,path={s},server=on,wait=off,mux=on", "-serial", "chardev:tty", "-device", "virtio-serial-pci", "-device", "virtserialport,chardev=tty,name=bloodos.console"], stderr=subprocess.DEVNULL)
+                          "-chardev", f"socket,id=tty,path={s},server=on,wait=on,mux=on", "-serial", "chardev:tty", "-device", "virtio-serial-pci", "-device", "virtserialport,chardev=tty,name=bloodos.console"], stderr=subprocess.DEVNULL)
     for _ in range(100):
         try: c = socket.socket(socket.AF_UNIX); c.connect(s); break
         except OSError: time.sleep(.1)
     c.settimeout(.2); log = b""
+    seen = 0    # how far the log has been looked at: what one wait found may have brought the next thing along with it
     def vwait(want, secs):
-        global log; end = time.time() + secs; n = len(log)
-        while time.time() < end:
+        global log, seen; end = time.time() + secs
+        while True:
+            at = log.find(want, seen)
+            if at >= 0: seen = at + len(want); return True
+            if time.time() >= end: return False
             try: log += c.recv(1 << 20)
             except socket.timeout: pass
-            if want in log[n:]: return True
-        return False
     def vtype(line):
         for ch in line: c.sendall(bytes([ch])); time.sleep(.005)
     vok = vwait(PROMPT, 120)
