@@ -146,6 +146,10 @@ What differs from the proposal above:
   together. Asking for more (mmap of usable memory, brk) is ENOMEM, and a page that would go past it is not handed
   out, so the program faults there. Counted through the page tables at most every 50 ms and kept up in between.
   Pages borrowed from the disk image or shared with a file do not count.
+  A copy of a process (fork) counts in full, so a program that forks needs room for two of itself; past the limit fork is
+  ENOMEM. Shared memory with no file counts for the service that asked for it. Before anybody is told no, it is counted
+  afresh, so memory given back is free again at once. The first no of each run is said in the service's log.
+  Not counted: files it writes (they are in memory too, up to the disk's own limit) and the kernel's page tables.
 - **`every 30m`** (s, m, h or d; 1s to 30d) or **`at 04:10`** (UTC, every day) makes it a service that runs at times.
   It is not started at the machine's start, and not started again when it ends; its next time does that. `every`
   counts from the machine's start. When its time comes and its last run is still going, a line in its log says so

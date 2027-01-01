@@ -207,6 +207,16 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     if share {
         p.spaces[s].refs += 1
     } else {
+        // The child's copy of the memory counts against the limit of its service too.
+        let i = if p.tasks[me].svc == 0 || p.tasks[me].svc > p.services.len() { NONE } else { p.tasks[me].svc - 1 }
+        if i != NONE && p.services[i].memory != 0 {
+            let more = pages_owned(Hw.info(19), 0)
+            if svc_over(mut p, i, more * PAGE) {
+                Hw.free(ctx, 1)
+                return fault_code(ENOMEM)
+            }
+            p.services[i].mem_pages += more
+        }
         s = new_space(mut p)
         let ok = s != NONE && copy_tables(p.spaces[s].table, Hw.info(19), 0)
         if !ok {

@@ -191,7 +191,7 @@ fn read_image() -> Vec<Node> needs { Hw, std.Unsafe } {
         nodes.push(Node {
             path: text_at(img + peek64(e), peek64(e + 8)), data: img + peek64(e + 16), size: peek64(e + 24),
             mode: peek64(e + 32), link: text_at(img + peek64(e + 40), peek64(e + 48)),
-            cap: 0, ram: false, made: false, gone: false, mtime: 0, uid: 0, gid: 0,
+            cap: 0, ram: false, made: false, gone: false, mtime: 0, uid: 0, gid: 0, svc: 0,
         })
     }
     nodes
@@ -573,7 +573,7 @@ fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.U
     // A page of its own. For a service with a memory limit this is where the limit holds whatever was asked for before.
     if p.task < p.tasks.len() && p.tasks[p.task].svc != 0 && p.tasks[p.task].svc <= p.services.len() && p.services[p.tasks[p.task].svc - 1].memory != 0 {
         let i = p.tasks[p.task].svc - 1
-        if svc_pages(mut p, i) * PAGE >= p.services[i].memory { return false }
+        if svc_over(mut p, i, PAGE) { return false }
         p.services[i].mem_pages += 1
     }
     let fresh = Hw.pages(1)
@@ -769,7 +769,7 @@ fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u6
     let back = node
     if shared {
         // A shared anonymous mapping: a file with no name holds the pages, so a child sees the same ones.
-        let hidden = Node { path: "", data: 0, size: 0, cap: 0, mode: 0x8180, link: "", ram: true, made: false, gone: true, mtime: 0, uid: 0, gid: 0 }
+        let hidden = Node { path: "", data: 0, size: 0, cap: 0, mode: 0x8180, link: "", ram: true, made: false, gone: true, mtime: 0, uid: 0, gid: 0, svc: if p.task < p.tasks.len() { p.tasks[p.task].svc } else { 0 } }
         back = p.disk.free.pop() ?? NONE
         if back == NONE {
             back = p.disk.nodes.len()
@@ -783,6 +783,8 @@ fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u6
             disk_reap(mut p.disk, back)
             return fault_code(ENOMEM)
         }
+        let i = p.disk.nodes[back].svc
+        if i != 0 && i <= p.services.len() { p.services[i - 1].mem_pages += size / PAGE }
     }
     p.vmas.push(Vma { start: at, end: at + size, prot, node: back, off, shared: shared || filed, locked: how & 1 != 0 && node != NONE && !filed })
     at
@@ -2044,31 +2046,35 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             }
             // Growing means moving: only if the caller allows that (MREMAP_MAYMOVE), and not to a fixed place.
             if d & 1 == 0 || d & 2 != 0 { return fault_code(ENOMEM) }
-            let to = map(mut p, 0, new, prot | 3, 0x22, NONE, 0)
+            if !svc_room(mut p, mut con, new - old) { return fault_code(ENOMEM) }
+            let to = map(mut p, 0, new, prot, 0x22, NONE, 0)
             if to >> 63 == 1 { return to }
-            // Memory nobody may read right now moves too: it is made readable for the copy, and given back or gone after.
-            if prot & 1 == 0 { protect(mut p, a, a + old, prot | 1) }
+            // The pages themselves move, so it needs no second copy of them. First every table the new place wants:
+            // after that nothing can fail halfway.
             let done = 0u64
+            while done < old + 0x200000 {
+                if slot(to + least(done, old - PAGE), true) == 0 {
+                    unmap(mut p, to, to + new)
+                    return fault_code(ENOMEM)
+                }
+                done += 0x200000
+            }
+            done = 0
             while done < old {
-                // Page by page, and only pages the program has touched: the rest read as zeros in both places.
                 let at = slot(a + done, false)
                 if at != 0 && peek64(at) & 1 != 0 {
-                    if !ready(mut p, to + done, PAGE, true) || !ready(mut p, a + done, PAGE, false) {
-                        unmap(mut p, to, to + new)
-                        if prot & 1 == 0 { protect(mut p, a, a + old, prot) }
-                        return fault_code(ENOMEM)
-                    }
-                    Hw.copy(to + done, a + done, PAGE)
+                    poke64(slot(to + done, true), peek64(at))
+                    poke64(at, 0)
                 }
                 done += PAGE
             }
-            if prot != prot | 3 { protect(mut p, to, to + new, prot) }
             unmap(mut p, a, a + old)
             to
         },
         9 => {
-            // Memory that can be used at once counts against a service's limit when it is asked for.
-            if c & 7 != 0 && b < KBASE && !svc_room(mut p, mut con, page_up(b)) { return fault_code(ENOMEM) }
+            // Memory that can be used at once counts against a service's limit when it is asked for. Not a file that is
+            // only read: its pages are the file's.
+            if c & 7 != 0 && b < KBASE && (d & 0x20 != 0 || (d & 1 == 0 && c & 2 != 0)) && !svc_room(mut p, mut con, page_up(b)) { return fault_code(ENOMEM) }
             if d & 0x20 != 0 { return map(mut p, a, b, c & 7, d, NONE, 0) }
             let fd = e & 0xFFFFFFFF
             if !fd_ok(p, fd) { return fault_code(EBADF) }
@@ -3185,6 +3191,8 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
         if why == 14 && addr < KBASE {
             p.faults += 1
             if touch(mut p, addr, err & 2 != 0, err & 16 != 0) { continue }
+            // If it was its service's limit that said no, that is said once: a crash alone would not tell why.
+            let _ = svc_room(mut p, mut con, PAGE)
         }
         // A program may catch its own faults.
         let sig = fault_signal(why)

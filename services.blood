@@ -143,7 +143,7 @@ fn svc_read(p: Proc, name: str, n: u64) -> Service needs { std.Unsafe } {
                 let unit: u64 = if value.ends_with("G") { 1073741824 } else if value.ends_with("M") { 1048576 } else if value.ends_with("K") { 1024 } else { 1 }
                 let digits = if unit == 1 { value.clone() } else { value[0..value.len() - 1].clone() }
                 let n = std.num.parse_u64(digits) catch { _ => 0 }
-                if n == 0 || n > 68719476736 || n * unit < 1048576 || n * unit > 68719476736 { return svc_refused(name, "memory is a size from 1M to 64G, like 200M") }
+                if n == 0 || n > 68719476736 / unit || n * unit < 1048576 { return svc_refused(name, "memory is a size from 1M to 64G, like 200M") }
                 s.memory = n * unit
             },
             "port" => {
@@ -350,6 +350,7 @@ fn service_start(mut p: Proc, mut con: Con, i: u64) needs { Hw, std.Unsafe } {
     p.services[i].state = 1
     p.services[i].since = now
     p.services[i].kick = false
+    p.services[i].mem_said = false
     if !bad.is_empty() { task_exit(mut p, mut con, 127 * 256) }
 }
 
@@ -486,6 +487,7 @@ fn service_do(mut p: Proc, mut con: Con, name: str, what: str) -> str needs { Hw
     match p.services[i].state {
         1 => "$name: started, pid ${p.services[i].pid}\n",
         3 => "$name was refused: ${p.services[i].why}\n",
+        5 => "$name: started, and ended at once with status ${(p.services[i].status >> 8) & 255}\n",
         _ => "$name: not started yet, it is tried again\n",
     }
 }
@@ -514,9 +516,21 @@ fn svc_pages(mut p: Proc, i: u64) -> u64 needs { Hw, std.Unsafe } {
         seen.push(t.space)
         pages += pages_owned(if t.space == p.space { Hw.info(19) } else { p.spaces[t.space].table }, 0)
     }
+    // Shared memory with no file belongs to whoever asked for it, as long as anybody has it.
+    for n in p.disk.dead { if p.disk.nodes[n].gone && p.disk.nodes[n].svc == i + 1 { pages += p.disk.nodes[n].cap / PAGE } }
     p.services[i].mem_pages = pages
     p.services[i].mem_at = now
     pages
+}
+
+/// Whether `more` bytes would take service `i` past its limit. Memory given back since the last count still counts in
+/// the number kept up, so before anybody is told no it is counted again.
+fn svc_over(mut p: Proc, i: u64, more: u64) -> bool needs { Hw, std.Unsafe } {
+    let most = p.services[i].memory
+    if more > most { return true }
+    if svc_pages(mut p, i) * PAGE + more <= most { return false }
+    p.services[i].mem_at = 0
+    svc_pages(mut p, i) * PAGE + more > most
 }
 
 /// Whether the running process may have `more` bytes of memory. Only a service with a `memory` line is ever told no.
@@ -525,10 +539,11 @@ fn svc_room(mut p: Proc, mut con: Con, more: u64) -> bool needs { Hw, std.Unsafe
     let i = p.tasks[p.task].svc - 1
     let most = p.services[i].memory
     if most == 0 { return true }
-    if svc_pages(mut p, i) * PAGE + more <= most { return true }
+    if !svc_over(mut p, i, more) { return true }
     if !p.services[i].mem_said {
         p.services[i].mem_said = true
         paint(mut con, RED, "\n[service] ${p.services[i].name} is at its memory limit of ${most / 1048576} MB. It gets no more.\n")
+        svc_note(mut p, i, "[service] it is at its memory limit of ${most / 1048576} MB and gets no more\n")
     }
     false
 }
@@ -551,4 +566,5 @@ fn svc_note(mut p: Proc, i: u64, line: str) needs { Hw, std.Unsafe } {
     let size = p.disk.nodes[n].size
     if size + line.len() > LOG_MOST || disk_resize(mut p.disk, n, size + line.len()) != 0 { return }
     for j in 0..line.len() { poke8(p.disk.nodes[n].data + size + j, line.byte(j)) }
+    if !p.disk.moved.is_empty() { fix_moved(mut p) }
 }

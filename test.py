@@ -6,6 +6,8 @@ PROMPT = b"blood> \x1b[0m"
 PASTE = b"abcDEF0123456789-_" * 12
 # ACCEL=kvm ./test.py runs everything with hardware acceleration instead of plain emulation.
 ACCEL = ["-accel", "kvm", "-cpu", "host"] if os.environ.get("ACCEL") == "kvm" else ["-cpu", "max"]
+# How long one step may take. Plain emulation on a warm laptop needs minutes where KVM needs seconds.
+LONG = 120 if os.environ.get("ACCEL") == "kvm" else 400
 
 def boot(name, args, mem, steps, shots=None, keyboard=False):
     if os.environ.get("ONLY", name) != name: return True    # ONLY=LINUX ./test.py runs one part (KEEP always runs)
@@ -57,7 +59,7 @@ def boot(name, args, mem, steps, shots=None, keyboard=False):
             ok = wait(want, 120); time.sleep(more[0]); c.sendall(b"\x03"); t0 = time.time()
             ok = ok and wait(b"^C", 10) and wait(PROMPT, 10)
             print("  ", "ok  " if ok else "FAIL", f"{line}, stopped by Ctrl-C in {time.time() - t0:.1f}s"); continue
-        ok = wait(want, 120) and wait(PROMPT, 120)
+        ok = wait(want, LONG) and wait(PROMPT, LONG)
         print("  ", "ok  " if ok else "FAIL", line)
         if line in ("cpu", "trap", "claude --version"): shot(line.split()[0])
     if ok and keyboard:   # the real PS/2 keyboard path, through the QEMU monitor
@@ -160,7 +162,7 @@ if len(specs) == len(PROGS):
     # not root on a port of its own, and files a hostile hand might leave in /etc/services. None of it may trap, and the prompt answers.
     os.makedirs("build/t/services", exist_ok=True)
     files = {"self": "run /bin/svc stopself\n", "often": "run /bin/svc quit\nevery 2s\n", "slow": "run /bin/svc wait 7\nevery 2s\n", "nightly": "run /bin/svc quit\nat 04:10\n",
-             "when": "run /bin/svc quit\nat 25:00\n", "both": "run /bin/svc quit\nat 04:10\nevery 5m\n", "eater": "run /bin/svc eat\nmemory 20M\n", "eats": "run /bin/svc eat\nmemory lots\n", "stay": "run /bin/svc stay\n", "quit": "run /bin/svc quit\n", "flood": "run /bin/svc flood\n", "big": "run /bin/svc big\n", "deaf": "run /bin/svc deaf\n", "left": "run /bin/svc left\n", "linked": "run /bin/svc stay\n",
+             "when": "run /bin/svc quit\nat 25:00\n", "both": "run /bin/svc quit\nat 04:10\nevery 5m\n", "eater": "run /bin/svc eat\nmemory 20M\n", "eats": "run /bin/svc eat\nmemory lots\n", "limits": "run /bin/svc limits\nmemory 20M\n", "late": "run /bin/svc late\nmemory 20M\n", "huge": "run /bin/svc stay\nmemory 68719476736G\n", "stay": "run /bin/svc stay\n", "quit": "run /bin/svc quit\n", "flood": "run /bin/svc flood\n", "big": "run /bin/svc big\n", "deaf": "run /bin/svc deaf\n", "left": "run /bin/svc left\n", "linked": "run /bin/svc stay\n",
              "web": "# not root, one low port\nrun /bin/svc port 80\nuser nobody\nport 80\ndir /tmp\n", "norun": "user root\n", "gone": "run /bin/nothere\n",
              "long": "run /bin/svc stay " + "x" * 100000 + "\n", "who": "run /bin/svc stay\nuser whoever\n", "key": "run /bin/svc stay\nnice 5\n",
              "bytes": "run /bin/svc stay\n\x01\n", "UPPER": "run /bin/svc stay\n"}
@@ -188,6 +190,9 @@ if len(specs) == len(PROGS):
                   ("services", b"nightly: not started; its next time is in "), ("services", b"when: REFUSED: at is a time of day"), ("services", b"both: REFUSED: every is a time"),
                   # A service with a memory limit gets that much and no more, and the rest of the machine is not its to take.
                   ("cat /var/log/eater.log", b" MB, then was told no"), ("services", b"eats: REFUSED: memory is a size"), ("services", b"eater: running"),
+                  ("cat /var/log/limits.log", b"svc: a copy refused, given back and taken again 10 of 10, shared stopped, a file to read allowed"),
+                  ("cat /var/log/late.log", b"it is at its memory limit of 20 MB and gets no more"), ("services", b"huge: REFUSED: memory is a size"),
+                  ("svc ask gone start", b"gone was refused"),
                   ("svc logs big", b"svc: log short, the one before kept"), ("cat /var/log/big.log", b"svc: longer refused"),
                   # Stop means stopped, also for one that does not hear it; and what one leaves behind does not keep the next from starting.
                   ("service deaf stop", b"deaf: told to end"), ("services", b"deaf: stopping, 1 still there"), ("svc wait 7", b"svc: waited"), ("services", b"deaf: stopped by hand"), ("service deaf start", b"deaf: started"),
@@ -458,7 +463,7 @@ if len(specs) == len(PROGS):
     for seed in range(1, 1 + int(os.environ.get("MODELS", "3"))):
         blank(64); out = keep_run([], kill=("model run %d" % seed, b"model: synced 33", .3 + random.random() * 2.5))
         synced = [int(x) for x in re.findall(rb"model: synced (\d+)", out)]
-        back = keep_run(["model check %d %d" % (seed, (max(synced) if synced else 0) + 3000), "keep"]); m = re.search(rb"model: state of step (\d+) to (\d+)", back)
+        back = keep_run(["model check %d %d" % (seed, (max(synced) if synced else 0) + 30000), "keep"]); m = re.search(rb"model: state of step (\d+) to (\d+)", back)
         if synced and m and int(m[2]) >= max(synced) and b"trap:" not in back and b"DID NOT" not in back: rounds += 1
         else: print("     model, seed", seed, "synced", synced[-2:], back[-300:]); break
     step("the model, %d runs cut at a random moment: what comes back is a step at or after the last sync" % rounds, rounds == int(os.environ.get("MODELS", "3")))
