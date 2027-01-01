@@ -175,6 +175,8 @@ it is never part of `disk.img` or the iso.
   then refuses the drive (it says it is not a keep drive, and writes nothing).
 - In both, a power cut at any moment leaves the last finished save, or the one before it, whole; a file is
   never a mix of old and new.
+- In the second format, a file whose bytes on the drive are damaged is left out and named at start; the rest is
+  loaded, and nothing is saved until `keep accept`.
 - The second format keeps an unchanged file on the drive once. If the drive itself loses bytes of such a
   file, both saves are damaged. The first format kept everything twice.
 - When it saves: at `fsync`, `fdatasync`, `sync` (done before they return); when a program ends; after a

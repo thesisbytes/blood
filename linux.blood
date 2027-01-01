@@ -275,7 +275,19 @@ fn proc_who(p: Proc, path: str, mut rest: str) -> u64 {
 }
 
 /// /proc/PID/stat, status, cmdline and comm: enough for `ps` to list what is running.
-fn proc_file(p: Proc, path: str) -> Option<str> {
+/// How many pages an address space has in memory. `root` is its top table.
+fn pages_in(root: u64, level: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = if level == 0 { 192 } else { 512 }
+    let count = 0u64
+    for i in 0..n {
+        let e = peek64(root + i * 8)
+        if e & 1 == 0 { continue }
+        if level == 3 { count += 1 } else { count += pages_in(KBASE + (e & FRAME), level + 1) }
+    }
+    count
+}
+
+fn proc_file(p: Proc, path: str) -> Option<str> needs { Hw, std.Unsafe } {
     let rest = ""
     let k = proc_who(p, path, mut rest)
     if k == NONE { return .None }
@@ -287,14 +299,32 @@ fn proc_file(p: Proc, path: str) -> Option<str> {
     match rest {
         "/comm" => .Some("$comm\n"),
         "/cmdline" => .Some(if t.zombie { "" } else { t.cmd.clone() }),
-        "/stat" => .Some("${t.pid} ($comm) $state ${t.ppid} ${t.pgid} ${t.sid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"),
-        "/status" => .Some("Name:\t$comm\nState:\t$state\nTgid:\t${t.pid}\nPid:\t${t.pid}\nPPid:\t${t.ppid}\nUid:\t${t.ruid}\t${t.euid}\t${t.suid}\t${t.euid}\nGid:\t${t.rgid}\t${t.egid}\t${t.sgid}\t${t.egid}\nVmRSS:\t0 kB\nThreads:\t1\n"),
+        "/stat" | "/statm" | "/status" => {
+            // Memory: what its address space spans, and how many pages of it are in memory now. Time in ticks of 10 ms.
+            let span = 0u64
+            let held = 0u64
+            if !t.zombie && t.space < p.spaces.len() {
+                if t.space == p.space {
+                    for v in p.vmas { span += v.end - v.start }
+                    held = pages_in(Hw.info(19), 0)
+                } else {
+                    for v in p.spaces[t.space].vmas { span += v.end - v.start }
+                    held = pages_in(p.spaces[t.space].table, 0)
+                }
+            }
+            let ticks = t.cpu / 10000
+            if rest == "/statm" { return .Some("${span / PAGE} $held 0 0 0 $held 0\n") }
+            if rest == "/status" {
+                return .Some("Name:\t$comm\nState:\t$state\nTgid:\t${t.pid}\nPid:\t${t.pid}\nPPid:\t${t.ppid}\nUid:\t${t.ruid}\t${t.euid}\t${t.suid}\t${t.euid}\nGid:\t${t.rgid}\t${t.egid}\t${t.sgid}\t${t.egid}\nVmSize:\t${span / 1024} kB\nVmRSS:\t${held * 4} kB\nThreads:\t1\n")
+            }
+            .Some("${t.pid} ($comm) $state ${t.ppid} ${t.pgid} ${t.sid} 0 -1 0 0 0 0 0 $ticks 0 0 0 20 0 1 0 ${t.born / 10} $span $held 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+        },
         _ => .None,
     }
 }
 
 /// Files Linux makes up on the spot.
-fn made_up(p: Proc, path: str) -> Option<str> needs { Hw } {
+fn made_up(p: Proc, path: str) -> Option<str> needs { Hw, std.Unsafe } {
     if path.starts_with("/proc/") && proc_file(p, path) is .Some(text) { return .Some(text) }
     match path {
         "/proc/sys/vm/overcommit_memory" => .Some("0"),
@@ -318,7 +348,14 @@ fn made_up(p: Proc, path: str) -> Option<str> needs { Hw } {
         "/proc/self/cgroup" => .Some("0::/\n"),
         "/proc/self/statm" => .Some("${Hw.info(7) / PAGE} ${Hw.info(7) / PAGE} 1000 1000 0 1000 0\n"),
         "/proc/uptime" => .Some("${Hw.info(12) / 1000}.00 0.00\n"),
-        "/proc/meminfo" => .Some("MemTotal: ${Hw.info(6) / 1024} kB\nMemFree: ${(Hw.info(6) - Hw.info(7)) / 1024} kB\nMemAvailable: ${(Hw.info(6) - Hw.info(7)) / 1024} kB\n"),
+        "/proc/meminfo" => .Some("MemTotal: ${Hw.info(6) / 1024} kB\nMemFree: ${(Hw.info(6) - Hw.info(7)) / 1024} kB\nMemAvailable: ${(Hw.info(6) - Hw.info(7)) / 1024} kB\nBuffers: 0 kB\nCached: ${p.disk.used / 1024} kB\nShmem: 0 kB\nSReclaimable: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n"),
+        // One file system, in memory: what `df` looks up before it asks how full it is.
+        "/proc/mounts" | "/etc/mtab" | "/proc/self/mounts" => .Some("bloodfs / bloodfs rw 0 0\n"),
+        "/proc/loadavg" => {
+            let live = 0u64
+            for t in p.tasks { if t.used && !t.zombie { live += 1 } }
+            .Some("0.00 0.00 0.00 1/$live ${p.tasks[p.task].pid}\n")
+        },
         "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" => .Some("0\n"),
         // One processor, as programs count them (node counts the cpuN lines of /proc/stat). The times are in ticks of 10 ms.
         "/proc/stat" => {
@@ -429,7 +466,9 @@ fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.U
     let at = slot(base, true)
     if at == 0 { return false }
     if v.shared {
-        // Map the hidden file's own page, writable if allowed, and never as a page this process owns.
+        // Map the file's own page, writable if allowed, and never as a page this process owns. Past the end of
+        // what the file holds there is nothing to map.
+        if v.off + (base - v.start) + PAGE > p.disk.nodes[v.node].cap { return false }
         poke64(at, (p.disk.nodes[v.node].data + v.off + (base - v.start) - KBASE) | (flags(v.prot, true) - OWNED))
         Hw.flush(base)
         return true
@@ -465,6 +504,7 @@ fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.U
 /// Checks that the program may use this memory, and brings it in, before the kernel reads or writes it.
 fn ready(mut p: Proc, at: u64, len: u64, write: bool) -> bool needs { Hw, std.Unsafe } {
     if len == 0 { return true }
+    if !p.disk.moved.is_empty() { fix_moved(mut p) }
     if at >= KBASE || len > KBASE || at + len > KBASE { return false }
     let va = page_down(at)
     while va < at + len {
@@ -523,17 +563,62 @@ fn reap_gone(mut p: Proc) needs { Hw, std.Unsafe } {
     }
 }
 
+/// A file that was mapped shared may have been written through the mapping: it counts as changed when the mapping goes.
+fn wrote_mapped(mut p: Proc, v: Vma) {
+    if !v.shared || v.node == NONE || v.node >= p.disk.nodes.len() || p.disk.nodes[v.node].gone { return }
+    p.disk.changes += 1
+    stamp(mut p.disk, v.node)
+}
+
+/// Clears what one address space has mapped between `from` and `to`, without freeing anything: for pages that
+/// belong to a file. `root` is the top table of that space.
+fn forget_pages(root: u64, from: u64, to: u64) needs { Hw, std.Unsafe } {
+    let va = from
+    while va < to {
+        let table = root
+        let skip = 0u64
+        for level in 0..3 {
+            let shift = 39 - level * 9
+            let e = peek64(table + ((va >> shift) & 511) * 8)
+            if e & 1 == 0 {
+                skip = 1 << shift
+                break
+            }
+            table = KBASE + (e & FRAME)
+        }
+        if skip != 0 {
+            va = (va / skip + 1) * skip
+            continue
+        }
+        let at = table + ((va >> 12) & 511) * 8
+        if peek64(at) & 1 != 0 && peek64(at) & OWNED == 0 { poke64(at, 0) }
+        va += PAGE
+    }
+}
+
+/// Files whose bytes moved (they grew, or were emptied) while mapped: every mapping of them, in every process,
+/// forgets where the pages were, and finds them again at the next touch.
+fn fix_moved(mut p: Proc) needs { Hw, std.Unsafe } {
+    let moved = std.mem.replace(mut p.disk.moved, [])
+    for v in p.vmas { if v.shared && moved.contains(v.node) { forget_pages(Hw.info(19), v.start, v.end) } }
+    for s in p.spaces { if s.used { for v in s.vmas { if v.shared && moved.contains(v.node) { forget_pages(s.table, v.start, v.end) } } } }
+    Hw.flush(0)
+}
+
 fn unmap(mut p: Proc, from: u64, to: u64) needs { Hw, std.Unsafe } {
     let keep: Vec<Vma> = []
+    let gone: Vec<Vma> = []
     for v in p.vmas {
         if v.end <= from || v.start >= to {
             keep.push(v)
             continue
         }
+        if v.shared { gone.push(v) }
         if v.start < from { keep.push(Vma { end: from, ..v }) }
         if v.end > to { keep.push(Vma { start: to, off: v.off + (to - v.start), ..v }) }
     }
     p.vmas = keep
+    for v in gone { wrote_mapped(mut p, v) }
     sweep(from, to, NONE)
     reap_gone(mut p)
 }
@@ -563,9 +648,14 @@ fn overlaps(p: Proc, from: u64, to: u64) -> bool {
 fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u64) -> u64 needs { Hw, std.Unsafe } {
     if len == 0 { return fault_code(EINVAL) }
     if len > KBASE { return fault_code(ENOMEM) }
-    // A shared, writable mapping of a file would have to write through to the file, which is not there yet.
-    // Refused, rather than handing out a private copy whose writes silently never arrive.
-    if how & 1 != 0 && node != NONE && prot & 2 != 0 { return fault_code(19) }
+    // A shared, writable mapping of a file is the file's own pages: what is written there is in the file, and every
+    // process that maps it sees the same bytes. The file must hold its bytes in memory of its own for that.
+    let filed = how & 1 != 0 && node != NONE && prot & 2 != 0
+    if filed {
+        if p.disk.nodes[node].mode & 0xF000 != 0x8000 { return fault_code(19) }
+        if !p.disk.nodes[node].ram && disk_reserve(mut p.disk, node, p.disk.nodes[node].size) != 0 { return fault_code(ENOMEM) }
+        p.disk.mapped = true
+    }
     if p.vmas.len() >= 65536 { return fault_code(ENOMEM) }
     let size = page_up(len)
     let fixed = how & 0x10 != 0
@@ -607,7 +697,7 @@ fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u6
             return fault_code(ENOMEM)
         }
     }
-    p.vmas.push(Vma { start: at, end: at + size, prot, node: back, off, shared, locked: how & 1 != 0 && node != NONE })
+    p.vmas.push(Vma { start: at, end: at + size, prot, node: back, off, shared: shared || filed, locked: how & 1 != 0 && node != NONE })
     at
 }
 
@@ -1598,12 +1688,13 @@ fn stat_fs(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
     poke64(at + 32, free)
     poke64(at + 40, max_files())
     poke64(at + 48, if max_files() > p.disk.made { max_files() - p.disk.made } else { 0 })
-    poke64(at + 72, 255)
-    poke64(at + 80, PAGE)
+    // The longest name, then the size blocks are counted in. (These two sat one field too far along, so `df` counted in blocks of 255 bytes.)
+    poke64(at + 64, 255)
+    poke64(at + 72, PAGE)
     0
 }
 
-fn exists(p: Proc, raw: str) -> u64 needs { Hw } {
+fn exists(p: Proc, raw: str) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, true)
     if !may_reach(p, path) { return fault_code(EACCES) }
@@ -2015,6 +2106,13 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 4 => {
                     if p.fds[a].flags & 0x200000 != 0 { return fault_code(EBADF) }
                     p.fds[a].flags = (p.fds[a].flags & 3) | (c - (c & 3))
+                    0
+                },
+                // F_GETLK and its open-file kind: "would this lock be refused?" There are no locks here, so nothing
+                // is in the way, and the answer must say so: left as asked, it reads as "someone holds it" (SQLite then waits for ever).
+                5 | 36 => {
+                    if !ready(mut p, c, 32, true) { return fault_code(EFAULT) }
+                    poke16(c, 2)
                     0
                 },
                 _ => 0,
@@ -2748,7 +2846,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     }
     let pid = p.next_tid
     p.next_tid += 1
-    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "", nofile: 20000, nofile_max: 20000, cmd: "" }
+    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "", nofile: 20000, nofile_max: 20000, cmd: "", cpu: 0, born: Hw.info(12) }
     // Any free place but the one whose things are loaded right now: switching away must put those back there.
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && i != p.task && k == NONE { k = i } }
@@ -2838,7 +2936,9 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
         p.cur = i
         p.ctx = p.threads[i].ctx
         let again = p.threads[i].state == 4
+        let entered = Hw.info(26)
         let why = if again { 256 } else if sane(p.ctx) { Hw.enter(p.ctx) } else { 13 }
+        if !again && p.task < p.tasks.len() { p.tasks[p.task].cpu += Hw.info(26) - entered }
         if why == 32 {
             if fg { poll_input(mut p, mut con, mut keys) }
             p.rr_start = i + 1
@@ -2887,6 +2987,7 @@ fn sched(mut p: Proc, mut con: Con, mut keys: Keys, fg: bool) -> bool needs { Hw
                 let about = if failed { path_of(mut p, n, a, b) } else { "" }
                 paint(mut con, DIM, "[linux] ${p.threads[i].tid}: call $n(${hex(a)}, ${hex(b)}, ${hex(c)}, ${hex(d)}) = $shown $about\n")
             }
+            if !p.disk.moved.is_empty() { fix_moved(mut p) }
             poke64(p.ctx, r)
             p.rr_start = if p.yielded { i + 1 } else { i }
             p.yielded = false

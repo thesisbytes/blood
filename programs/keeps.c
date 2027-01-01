@@ -14,6 +14,8 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <sys/wait.h>
+#include <sys/mman.h>
 
 #define FILES 12
 static char dir[] = "/root/kept";
@@ -90,6 +92,31 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "write") && argc > 2) {
         if (write_all(atoi(argv[2]))) return 1;
         printf("keeps: wrote %d\n", atoi(argv[2])); return 0;
+    }
+    // A file written through a shared mapping: what is put there is in the file, for every process that maps it, also
+    // after the file grew and its bytes moved; and it is saved when the mapping goes. `map` writes, `mapped` looks after a restart.
+    if (!strcmp(mode, "map") || !strcmp(mode, "mapped")) {
+        char name[64]; snprintf(name, sizeof name, "%s/through", dir); mkdir(dir, 0755);
+        long small = 3 * 4096, big = 40 * 4096; int good = 1;
+        if (!strcmp(mode, "map")) {
+            int f = open(name, O_CREAT | O_TRUNC | O_RDWR, 0644); if (f < 0 || ftruncate(f, small)) { puts("keeps: cannot make the file"); return 1; }
+            unsigned char *m = mmap(0, small, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+            if (m == MAP_FAILED) { printf("keeps: no shared mapping (errno %d)\n", errno); return 1; }
+            for (long i = 0; i < small; i++) m[i] = (unsigned char)(i * 7);
+            unsigned char b[16]; good &= pread(f, b, 16, 4096) == 16 && b[3] == (unsigned char)((4096 + 3) * 7);   // read() sees what the mapping wrote
+            good &= pwrite(f, "W", 1, 5) == 1 && m[5] == 'W';                                                       // and the mapping what write() wrote
+            pid_t k = fork(); if (k == 0) { m[6] = 'C'; _exit(0); } int st; waitpid(k, &st, 0); good &= m[6] == 'C';  // another process, the same bytes
+            good &= ftruncate(f, big) == 0 && m[6] == 'C' && m[4095] == (unsigned char)(4095 * 7);                 // the file grew: the old mapping still holds
+            m[7] = 'G'; good &= pread(f, b, 1, 7) == 1 && b[0] == 'G';                                               // and still writes to the file
+            unsigned char *m2 = mmap(0, big, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0); good &= m2 != MAP_FAILED && m2[7] == 'G';
+            for (long i = small; i < big; i++) m2[i] = (unsigned char)(i * 11);
+            munmap(m, small); munmap(m2, big); close(f);
+            printf("keeps: map %s\n", good ? "written through" : "WRONG"); return !good;
+        }
+        int f = open(name, O_RDONLY); unsigned char *b = malloc(big); long n = f < 0 ? -1 : read(f, b, big);
+        good = n == big && b[5] == 'W' && b[6] == 'C' && b[7] == 'G';
+        for (long i = 8; good && i < big; i++) good = b[i] == (unsigned char)(i < small ? i * 7 : i * 11);
+        printf("keeps: mapped file %s\n", good ? "whole" : "WRONG"); return !good;
     }
     if (!strcmp(mode, "loop")) {
         for (int v = argc > 2 ? atoi(argv[2]) : 1;; v++) { if (write_all(v)) return 1; printf("keeps: synced %d\n", v); }

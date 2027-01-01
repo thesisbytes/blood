@@ -66,12 +66,16 @@ struct Keep {
     /// For the tests: after this many writes the machine goes off, as in a power cut. 0: never.
     cut: u64
     writes: u64
+    /// Format 2: files whose bytes on the drive do not match their checksum. They are left out when the rest is
+    /// loaded, and then (`partial`) nothing is saved until the user accepts the loss with `keep accept`.
+    bad: Vec<str>
+    partial: bool
 }
 
 fn empty_keep() -> Keep {
     Keep { on: false, io: 0, ring: 0, size: 0, seen: 0, req: 0, buf: 0, flush: false, sectors: 0, slot: 0, active: NONE, seq: 0,
            why: "", note: "", saved: 0, last: 0, took: 0, files: 0, bytes: 0, told: false, fails: 0, last_fail: "", full: 0, warned: false,
-           fmt: 0, blocks: 0, map: [], free: 0, hint: 0, root: NONE, held_ver: [], held_sum: [], held_runs: [], table_runs: [], wrote: 0, cut: 0, writes: 0 }
+           fmt: 0, blocks: 0, map: [], free: 0, hint: 0, root: NONE, held_ver: [], held_sum: [], held_runs: [], table_runs: [], wrote: 0, cut: 0, writes: 0, bad: [], partial: false }
 }
 
 // ---- The drive: legacy virtio-blk over PCI port I/O, polled ----

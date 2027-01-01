@@ -337,9 +337,12 @@ if len(specs) == 16:
                 x = struct.unpack("<Q", r["table"][at + 40 + pl + ll + 8 * j:at + 48 + pl + ll + 8 * j])[0]; named[w].update(range(x >> 32, (x >> 32) + (x & 0xFFFFFFFF)))
     shared = sorted(named[0] & named[1])
     with open(kimg, "r+b") as f:
-        for b in shared[:3]: f.seek(4096 + b * 4096 + random.randrange(4000)); f.write(os.urandom(3))
-    out = keep_run(["keep", "keeps check", "write x.txt y", "keep"])
-    step("a damaged file that both saves share: said so, nothing written, no trap", bool(shared) and out.count(b"NOT SAVING: both saves") >= 2 and b"keeps: no files" in out and b"trap:" not in out)
+        for b in shared[:1]: f.seek(4096 + b * 4096 + random.randrange(4000)); f.write(os.urandom(3))
+    out = keep_run(["keep", "keeps check", "write x.txt y", "sync", "keep accept", "write x.txt z", "sync", "keep"]); out2 = keep_run(["keep", "keeps check", "cat x.txt"])
+    step("a damaged file that both saves share is left out and named, the rest loads, and nothing is saved until keep accept",
+         bool(shared) and b"1 file on the drive is damaged and was left out: /root/" in out and re.search(rb"keeps: (whole, 12 files|DAMAGED: only 11 of 12 files)", out) is not None and b"sync: NOT saved" in out
+         and b"going on without" in out and out.count(b"sync: saved") == 1 and b"trap:" not in out + out2
+         and b"left out" not in out2 and re.search(rb"keeps: (whole, 12 files|DAMAGED: only 11 of 12 files)", out2) is not None and b"z" in out2.split(b"cat x.txt")[-1])
     out = keep_run(["keep format", "keeps write 5", "keep"]); out2 = keep_run(["keeps check", "keep"])
     step("keep format wipes it and it works again", b"keep: wiped" in out and version(out2) == 5 and b"format 2" in out2)
     blank(3)
@@ -373,6 +376,8 @@ if len(specs) == 16:
     # A huge drive (a file with nothing in it): only the first 16 GB are used, and nothing runs out of memory.
     blank(1 << 20); out = keep_run(["keeps write 4", "keep"]); out2 = keep_run(["keeps check"])
     step("a drive of 1 TB: the first 16 GB are used", b"16384 MiB drive, format 2" in out and version(out2) == 4 and b"trap:" not in out + out2); os.remove(kimg)
+    blank(64); out = keep_run(["keeps map", "keep"]); out2 = keep_run(["keeps mapped"])
+    step("a file written through a shared mapping is in the file, and there after a restart", b"keeps: map written through" in out and b"keeps: mapped file whole" in out2 and b"trap:" not in out + out2)
     # From the first format to the second: only when asked, and whole in one of the two at every write on the way.
     blank(64); kfmt = "keepfmt=1"; out = keep_run(["keeps write 7", "write note.txt from the old format", "sync", "keep"]); kfmt = ""
     old_img = kimg + ".old"; sh2.copy(kimg, old_img)
@@ -520,6 +525,12 @@ if b"/bin/claude" in head:
     # A real ps, run from a shell: it reads /proc/PID/stat and cmdline. And node starting a child and reading what it says.
     daily += [("bash -c 'sleep 30 & sleep 1; ps | grep -c \"^ *$! .*sleep 30\"; tr \"\\0\" \" \" < /proc/$!/cmdline; echo; kill $!'", b"1\r\nsleep 30 \r\n")]
     if b"/bin/node" in head: daily += [("node -e 'console.log(require(\"child_process\").execSync(\"echo from-a-child\").toString().trim() + \"!\")'", b"from-a-child!\r\n")]
+    # SQLite in its write-ahead mode: it shares a file between connections through a writable mapping, and asks about locks.
+    if b"/bin/python3" in head: daily += [("python3 -c 'import sqlite3; c = sqlite3.connect(\"/root/w.db\"); m = c.execute(\"pragma journal_mode=wal\").fetchone()[0]; c.execute(\"create table t(x)\"); [c.execute(\"insert into t values(?)\", (i,)) for i in range(500)]; c.commit(); d = sqlite3.connect(\"/root/w.db\"); print(m, *d.execute(\"select count(*), sum(x) from t\").fetchone())'", b"wal 500 124750\r\n")]
+    # The everyday commands about the machine, from a shell: df with the real size, free, uptime, top seeing a busy program, timeout stopping one.
+    if b"/bin/top" in head and b"/bin/timeout" in head:
+        daily += [("bash -c 'exec 2>/dev/null; m=$(df -m / | tail -1 | tr -s \" \" | cut -d\" \" -f2); [ $m -gt 500 ] && echo -n df-right; (while :; do :; done) & sleep 2; echo -n \" $(free | grep -c Mem:) $(uptime | grep -c load) $(top -b -n 1 | grep -c \" [5-9][0-9]% bash\") \"; kill $!; timeout 1 sleep 9; echo stopped=$?'",
+                   b"df-right 1 1 1 stopped=143\r\n")]
     # Every folder lists itself and the one above it first.
     daily += [("bash -c 'mkdir /tmp/dots && cd /tmp/dots && touch x && echo $(ls -a | tr \"\\n\" \" \")'", b". .. x\r\n")]
     if b"/usr/lib/git-core/git-remote-http" in head and shutil.which("git"):

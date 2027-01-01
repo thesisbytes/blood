@@ -323,7 +323,7 @@ u64 hw_info(u32 k){ switch(k){
   case 5: return (u64)font_psf; case 6: return heap_total; case 7: return heap_used; case 8: return restarts;
   case 9: return (u64)klog; case 10: return klog_len; case 11: return (u64)brand; case 12: return now_ns()/1000000;
   case 13: return tsc_hz; case 14: return have_serial||vcon_on; case 15: return fb_rgb; case 16: klog_len=0; return 0;
-  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; case 22: return cmdline; case 23: return vcon_on?1+vcon_keeps:0; case 24: return heap_size; case 25: return heap_mine; }
+  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; case 22: return cmdline; case 23: return vcon_on?1+vcon_keeps:0; case 24: return heap_size; case 25: return heap_mine; case 26: return now_ns()/1000; }
   return 0; }
 
 static void map_high(u64 a){ a+=KBASE; static u64 pd[512] __attribute__((aligned(4096))), pt3[512] __attribute__((aligned(4096)));

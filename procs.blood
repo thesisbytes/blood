@@ -46,6 +46,9 @@ struct Task {
     nofile_max: u64
     /// Its arguments as it was started, each ended by a zero byte, for /proc/PID/cmdline.
     cmd: str
+    /// Processor time it has used, in microseconds, and when it was started, in milliseconds since boot.
+    cpu: u64
+    born: u64
 }
 
 fn closed_fd() -> Fd { Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "", cell: NONE, cloexec: false } }
@@ -132,6 +135,8 @@ fn switch_task(mut p: Proc, k: u64) needs { Hw, std.Unsafe } {
 
 /// Frees the running address space's memory and page tables.
 fn wipe_space(mut p: Proc) needs { Hw, std.Unsafe } {
+    let gone = std.mem.replace(mut p.vmas, [])
+    for v in gone { wrote_mapped(mut p, v) }
     reset_programs()
     p.vmas = []
     reap_gone(mut p)
@@ -226,7 +231,7 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     for a in p.acts { acts.push(a) }
     let child = Task {
         used: true, pid, ppid: p.tasks[me].pid, pgid: p.tasks[me].pgid, sid: p.tasks[me].sid, space: s, fds: move fds,
-        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0, ctty: p.tasks[me].ctty, ruid: p.tasks[me].ruid, euid: p.tasks[me].euid, suid: p.tasks[me].suid, rgid: p.tasks[me].rgid, egid: p.tasks[me].egid, sgid: p.tasks[me].sgid, root: p.tasks[me].root.clone(), nofile: p.tasks[me].nofile, nofile_max: p.tasks[me].nofile_max, cmd: p.tasks[me].cmd.clone(),
+        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0, ctty: p.tasks[me].ctty, ruid: p.tasks[me].ruid, euid: p.tasks[me].euid, suid: p.tasks[me].suid, rgid: p.tasks[me].rgid, egid: p.tasks[me].egid, sgid: p.tasks[me].sgid, root: p.tasks[me].root.clone(), nofile: p.tasks[me].nofile, nofile_max: p.tasks[me].nofile_max, cmd: p.tasks[me].cmd.clone(), cpu: 0, born: Hw.info(12),
     }
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && k == NONE { k = i } }

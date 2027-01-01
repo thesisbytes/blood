@@ -14,7 +14,13 @@ if [ -n "$BB" ]; then
   set -- "$@" /bin/busybox="$BB"
   for a in sh ls stty cat uname date sleep head tail wc grep find env id pwd vi echo mkdir rm cp mv touch true false sed sort tr which \
            seq basename dirname cut tee xargs awk diff du printf expr test yes more less nl od hexdump md5sum sha256sum tar gzip gunzip \
-           uniq rev tac stat ln chmod readlink realpath mktemp dd hostname whoami nproc rmdir cmp fold paste split tty sync ps pidof pgrep; do set -- "$@" /bin/$a=@busybox; done
+           uniq rev tac stat ln chmod readlink realpath mktemp dd hostname whoami nproc rmdir cmp fold paste split tty sync ps pidof pgrep \
+           timeout df kill killall free top uptime watch time base64 bc cal clear egrep fgrep expand unexpand truncate unlink strings shuf \
+           sha1sum sha512sum xxd unzip bzip2 bunzip2 bzcat xz unxz xzcat zcat chown chgrp getopt groups logname factor dos2unix unix2dos usleep \
+           setsid nc wget renice w who patch cpio ed dc crc32 link ts; do
+    # Only what this machine's busybox really has.
+    if "$BB" --list | grep -qx "$a"; then set -- "$@" /bin/$a=@busybox; fi
+  done
   # Nearly every script npm or pip installs starts with "#!/usr/bin/env node" or the like.
   set -- "$@" /usr/bin/env=@/bin/busybox
 else

@@ -463,8 +463,13 @@ fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, s
         at += REC + path_len + link_len + n_runs * 8
         let kind = mode & 0xF000
         let len = page_up(size)
+        let left_out = false
+        if what == 1 && kind == 0x8000 { for name in k.bad { if name == path { left_out = true } } }
         if what == 2 {
             for r in runs { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = k.map[b] | IN_BEFORE } }
+        } else if left_out {
+            // Its bytes are damaged. It is not loaded, but its blocks still belong to this save.
+            for r in runs { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = k.map[b] | IN_NOW } }
         } else if what == 0 {
             // The bytes, in the same pieces as `data_sum` sums them, gathered from the file's runs.
             let h = 0u64
@@ -487,7 +492,8 @@ fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, s
                 h = Hw.sum(k.buf, n, h)
                 done += n
             }
-            if size > 0 && h != sum { result = 0 }
+            // One file with bad bytes does not make the save unreadable: it is noted, and the rest is checked.
+            if size > 0 && h != sum && result == 1 { k.bad.push(path.clone()) }
         } else if kind == 0x4000 || kind == 0xA000 {
             let n = d.index.lookup(path) ?? NONE
             if n == NONE { n = disk_create(mut d, path, mode, if kind == 0xA000 { link } else { "" }) }
@@ -546,33 +552,76 @@ fn k2_load(mut k: Keep, mut d: Disk) needs { Hw, std.Unsafe } {
     // is never given twice.
     k.seq = if seqs[0] > seqs[1] { seqs[0] } else { seqs[1] }
     let first: u64 = if seqs[1] > seqs[0] { 1 } else { 0 }
-    let damaged = 0u64
+    let torn = 0u64
     // Not a root: blank is fine; anything else was one once. Roots are written in turn, so a broken one is the newest.
-    for which in 0..2 { if seqs[which] == 0 && keep_rw(mut k, 0, root_sector(which), k.buf, 512) && !all_zero(k.buf, 512) { damaged += 1 } }
+    for which in 0..2 { if seqs[which] == 0 && keep_rw(mut k, 0, root_sector(which), k.buf, 512) && !all_zero(k.buf, 512) { torn += 1 } }
+    // The newest save whose table and files are all whole. Failing that, the readable one with the fewest damaged
+    // files: those are left out, the rest is loaded, and nothing is saved until the user has been told and agrees.
+    let readable: Vec<bool> = [false, false]
+    let bads: Vec<Vec<str>> = [[], []]
+    let pick = NONE
+    let damaged = 0u64
     for turn in 0..2 {
         let which = if turn == 0 { first } else { 1 - first }
-        if seqs[which] == 0 { continue }
+        if seqs[which] == 0 || pick != NONE { continue }
+        k.bad = []
         if k2_pass(mut k, mut d, which, 0) != 1 {
             damaged += 1
             continue
         }
-        k.files = 0
-        k.bytes = 0
-        let got = k2_pass(mut k, mut d, which, 1)
-        // The next save goes over the other root: the damaged one, if this is the one before it.
-        k.root = which
-        if got == 3 { k.why = "its list names something that cannot be put back (no folder to put it in); nothing will be saved, so nothing is lost" }
-        else if got != 1 { k.why = "not every kept file fits in memory; nothing will be saved, so nothing is lost" }
-        if damaged > 0 { k.note = "the newest save was damaged; this is the one before it" }
-        // The save before this one stays whole until the next save is on the drive.
-        if turn == 0 && seqs[1 - which] != 0 { let _ = k2_pass(mut k, mut d, 1 - which, 2) }
-        k2_count(mut k)
+        readable[which] = true
+        bads[which] = std.mem.replace(mut k.bad, [])
+        if bads[which].is_empty() { pick = which }
+    }
+    if pick == NONE {
+        for turn in 0..2 {
+            let which = if turn == 0 { first } else { 1 - first }
+            if readable[which] && (pick == NONE || bads[which].len() < bads[pick].len()) { pick = which }
+        }
+    }
+    k.bad = []
+    if pick == NONE {
+        if damaged + torn >= 2 { k.why = "both saves on it are damaged (keep format wipes it)" }
+        else if damaged + torn == 1 { k.note = "its only save was damaged and is ignored" }
         k.saved = d.changes
         return
     }
-    if damaged == 2 { k.why = "both saves on it are damaged (keep format wipes it)" }
-    else if damaged == 1 { k.note = "its only save was damaged and is ignored" }
+    k.bad = bads[pick].clone()
+    k.files = 0
+    k.bytes = 0
+    let got = k2_pass(mut k, mut d, pick, 1)
+    // The next save goes over the other root: the damaged one, if this is the one before it.
+    k.root = pick
+    if got == 3 { k.why = "its list names something that cannot be put back (no folder to put it in); nothing will be saved, so nothing is lost" }
+    else if got != 1 { k.why = "not every kept file fits in memory; nothing will be saved, so nothing is lost" }
+    else if !k.bad.is_empty() {
+        k.partial = true
+        k.why = k2_bad_text(k)
+    }
+    if torn > 0 || (pick != first && seqs[first] != 0) { k.note = "the newest save was damaged; this is the one before it" }
+    // The other save keeps its blocks until the next save is on the drive, if its table can be read at all.
+    if seqs[1 - pick] != 0 { let _ = k2_pass(mut k, mut d, 1 - pick, 2) }
+    k2_count(mut k)
     k.saved = d.changes
+}
+
+/// What to say about files that were left out.
+fn k2_bad_text(k: Keep) -> str {
+    let names = ""
+    for i in 0..least(k.bad.len(), 5) { names = if i == 0 { k.bad[i].clone() } else { "$names, ${k.bad[i]}" } }
+    if k.bad.len() > 5 { names = "$names and ${k.bad.len() - 5} more" }
+    let many = if k.bad.len() == 1 { "1 file on the drive is damaged and was left out" } else { "${k.bad.len()} files on the drive are damaged and were left out" }
+    "$many: $names. Everything else is loaded. `keep accept` goes on without them; until then nothing is saved, so nothing is lost by itself"
+}
+
+/// The user has seen which files are damaged and goes on without them. The next save no longer names them.
+fn k2_accept(mut k: Keep, d: Disk) -> bool {
+    if !k.partial { return false }
+    k.partial = false
+    k.why = ""
+    k.bad = []
+    k.saved = d.changes + 1
+    true
 }
 
 /// Moves a drive in the first format to this one. Only ever done when asked (`keep upgrade`). The old save stays

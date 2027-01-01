@@ -448,8 +448,9 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         let _ = sh.env.pop() ?? ""
         return
     }
-    // `sync` here is the prompt's own even with a /bin/sync on the disk: only ours can say whether it was saved.
-    if !cmd.contains("/") && cmd != "sync" && cmd != "ps" && sh.p.disk.index.contains("/bin/$cmd") {
+    // `sync` here is the prompt's own even with a /bin/sync on the disk: only ours can say whether it was saved. So are
+    // `ps`, `kill` and `df`: they are about the whole machine. A shell started here gets the ones on the disk.
+    if !cmd.contains("/") && cmd != "sync" && cmd != "ps" && cmd != "kill" && cmd != "df" && sh.p.disk.index.contains("/bin/$cmd") {
         let words = split_words(line)
         if Hw.info(20) == 0 { return print(mut con, "this CPU is too old to run Linux programs\n") }
         let _ = run_linux(mut con, mut keys, mut sh.p, sh.env, words, 0, [])
@@ -585,6 +586,8 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         "keep" => {
             if rest == "format" || rest == "format old" {
                 if keep_format(mut sh.p.keep, sh.p.disk, rest == "format old") { print(mut con, "keep: wiped. What is in memory now is saved next.\n") } else { print(mut con, "keep: no drive to wipe, or it failed\n") }
+            } else if rest == "accept" {
+                if k2_accept(mut sh.p.keep, sh.p.disk) { print(mut con, "keep: going on without the damaged files. They are gone from the drive with the next save.\n") } else { print(mut con, "keep: there is nothing to accept\n") }
             } else if rest == "upgrade" {
                 // The first format to the second, only ever when asked. One way: an older kernel refuses the drive afterwards.
                 let why = k2_upgrade(mut sh.p.keep, sh.p.disk)
