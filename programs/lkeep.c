@@ -21,6 +21,7 @@
 static const char *A[] = { D "/a", D "/b", D "/sub/c", 0 }, *TH = "/bin/threads";   // one file, and a fourth name for it that the image has for another
 static const char *T[] = { D "/d", "/tmp/lk/t", 0 };                              // made under /tmp
 static const char *H[] = { "/bin/hello", D "/h", 0 };                             // a file of the image
+static const char *S[] = { D "/s1", D "/sub/s2", 0 };                             // a symbolic link with two names
 static void put(const char *name, const char *text) { int d = open(name, O_CREAT | O_WRONLY | O_TRUNC, 0644); if (d < 0 || write(d, text, strlen(text)) < 0) { printf("lkeep: cannot write %s\n", name); exit(1); } close(d); }
 static int has(const char *name, const char *text) { char b[4096]; int d = open(name, O_RDONLY); if (d < 0) return 0; long n = read(d, b, sizeof b - 1); close(d); if (n < 0) return 0; b[n] = 0; return !strcmp(b, text); }
 // How many of these names are there; -1 if they are not one file, or the file counts another number of names.
@@ -54,6 +55,7 @@ int main(int argc, char **argv) {
         bad += link(T[1], T[0]) != 0;
         bad += link(H[0], H[1]) != 0;
         bad += unlink(TH) != 0; bad += link(A[2], TH) != 0;
+        bad += symlink("a", S[0]) != 0; bad += link(S[0], S[1]) != 0;
         if (bad) { printf("lkeep: %d calls failed, the last with errno %d\n", bad, errno); return 1; }
         if (sync_all()) { printf("lkeep: sync failed, errno %d\n", errno); return 1; }
         puts("lkeep: made"); return 0;
@@ -81,20 +83,23 @@ int main(int argc, char **argv) {
     struct stat st, th; int threads = 0;
     for (int i = 0; A[i]; i++) if (!lstat(A[i], &st) && !lstat(TH, &th) && st.st_ino == th.st_ino) threads = 1;
     int a = group(A, threads), t = group(T, 0), h = group(H, 0);
+    // The link: both names or neither, one link, and it says what it said.
+    char says[64] = ""; int sl = group(S, 0); long sn = sl > 0 ? readlink(S[sl == 2 ? 1 : 0], says, sizeof says - 1) : 0;
+    if (sl == 1 || (sl == 2 && (sn != 1 || says[0] != 'a' || !S_ISLNK((lstat(S[1], &st), st.st_mode))))) sl = -1;
     int first = has(A[1], "one file, three names"), second = has(A[1], "written through the second name");
     if (!strcmp(cmd, "check")) {
-        int ok = a == 3 && threads && first && has(TH, "one file, three names") && t == 1 && has(T[0], "made where nothing is kept") && h == 2;
+        int ok = sl == 2 && a == 3 && threads && first && has(TH, "one file, three names") && t == 1 && has(T[0], "made where nothing is kept") && h == 2;
         printf(ok ? "lkeep: all names there, each file one file\n" : "lkeep: WRONG: %d of 3 names and the fourth, %d of the /tmp one, %d of the image's, text %d\n", a, t, h, first); return !ok;
     }
     if (!strcmp(cmd, "check2")) {
         int gone = lstat(A[0], &st) != 0;
-        int ok = a == 2 && threads && gone && second && has(A[2], "written through the second name") && has(TH, "written through the second name") && t == 1 && h == 2;
+        int ok = sl == 2 && a == 2 && threads && gone && second && has(A[2], "written through the second name") && has(TH, "written through the second name") && t == 1 && h == 2;
         printf(ok ? "lkeep: the first name is gone, the others hold the new text\n" : "lkeep: WRONG: %d of 2 names, first gone %d, %d, %d, text %d\n", a, gone, t, h, second); return !ok;
     }
     if (!strcmp(cmd, "whole")) {
         // A name under /tmp is gone after a restart, so the /tmp-made file has one name or none; the image's file has
         // its own name always.
-        int ok = a >= 0 && t >= 0 && t <= 1 && h >= 1 && (a == 0 || first || second) && (t == 0 || has(T[0], "made where nothing is kept"));
+        int ok = sl >= 0 && a >= 0 && t >= 0 && t <= 1 && h >= 1 && (a == 0 || first || second) && (t == 0 || has(T[0], "made where nothing is kept"));
         if (lstat(TH, &th) || (!threads && th.st_nlink != 1)) ok = 0;      // the image's program, or the fourth name: never nothing
         printf(ok ? "lkeep: whole, %d %d %d names%s\n" : "lkeep: BROKEN: %d %d %d%s\n", a, t, h, threads ? " and the fourth" : ""); return !ok;
     }

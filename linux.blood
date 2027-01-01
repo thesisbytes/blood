@@ -1881,10 +1881,14 @@ fn link_call(mut p: Proc, old_raw: str, new_raw: str, follow: bool) -> u64 needs
     if old_raw.ends_with("/") && !is_dir(p.disk, n) { return fault_code(ENOTDIR) }
     if new_raw.ends_with("/") && !p.disk.index.contains(new) { return fault_code(ENOENT) }
     if p.disk.index.contains(new) { return fault_code(EEXIST) }
-    if p.disk.nodes[n].mode & 0xF000 != 0x8000 { return fault_code(EPERM) }
+    // A plain file, or a symbolic link itself (link() does not follow one; linkat does when asked to).
+    let kind = p.disk.nodes[n].mode & 0xF000
+    if kind != 0x8000 && kind != 0xA000 { return fault_code(EPERM) }
     // A drive in the old format has no way to write a second name down; there, names stay where nothing is kept.
     if p.keep.fmt == 1 && (!unkept(old) || !unkept(new)) { return fault_code(EPERM) }
-    if euid(p) != 0 && p.disk.nodes[n].uid != euid(p) && !may(p, n, 6) { return fault_code(EPERM) }
+    // Who may: root, the owner, or for a plain file whoever may read and write it. A link's own mode says nothing
+    // (it is open to all), so a link only gets a name from its owner.
+    if euid(p) != 0 && p.disk.nodes[n].uid != euid(p) && (kind != 0x8000 || !may(p, n, 6)) { return fault_code(EPERM) }
     if !may_alter(p, new, NONE) { return fault_code(EACCES) }
     // A file of the disk image is not saved until it changes. With a name of its own making it is: the name has to
     // point at something on the drive. So it becomes a file that is kept, whole, as if it had been written to.

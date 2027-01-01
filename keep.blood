@@ -212,7 +212,7 @@ fn keep_start(io: u64) -> Keep needs { Hw, std.Unsafe } {
         return k
     }
     let later = peek64(k.buf) == KEEP3_MAGIC && Hw.sum(k.buf, 32, 0) == peek64(k.buf + 32)
-    if later && peek64(k.buf + 24) >> 1 != 0 {
+    if later && peek64(k.buf + 24) >> 2 != 0 {
         // A feature this kernel has never heard of. It could not read the drive right, so it does not write to it.
         k.why = "the drive was written by a newer BloodOS and holds things this one cannot read; nothing on it is touched"
         return k

@@ -164,6 +164,10 @@ What differs from the proposal above:
   - *What counts*: everything from the moment one of its threads is picked until the kernel is done with it: its own
     code and the system calls made for it, also the look the kernel takes at a call that is still waiting. So a
     service that only waits shows a little time too.
+  - *What is nobody's*: what the scheduler does between two picks (timers, the network, looking for the next thread)
+    is booked to no one. A service that makes very cheap system calls in a loop causes more of it than its share
+    shows: Central measured 31% of the machine for `getppid` in a loop at `cpu 20%`, 37% for two processes that
+    only yield. Booking it to whoever ran last would book other people's work to them too, so it is left.
   - *The others lose nothing.* The time the service may not have goes to whoever else can run. Three seconds of
     computing in front took 3.3 s alone and 4.8 s beside four limited processes (30% together); without the
     limits it would have been a fifth of the processor and fifteen seconds.

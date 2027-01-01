@@ -539,7 +539,7 @@ if len(specs) == len(PROGS):
         fine = b"trap:" not in out and b"DID NOT" not in out and b"DAMAGED" not in out and b"the one before it" in out and version(out) == 3 and b"all names there" in out
         if not fine: print("     hostile names:", name, out[-500:])
         return fine
-    step("the drive for the hostile tables has four name records in its newest save", len(names_of(rn[newn]["table"], rn[newn]["recs"])) == 4)
+    step("the drive for the hostile tables has five name records in its newest save", len(names_of(rn[newn]["table"], rn[newn]["recs"])) == 5)
     badn = [("a name for a file that is not in the table", lambda t, a: put_text(t, name_rec(t, a, b"/root/lk/b")[0] + 40 + 10 + 9, b"q")),
             ("two names the same", lambda t, a: put_text(t, name_rec(t, a, b"/root/lk/h")[0] + 40, b"/root/lk/b")),
             ("a name that a file of the table has", lambda t, a: put_text(t, name_rec(t, a, b"/root/lk/b")[0] + 40, b"/root/lk/d")),
@@ -561,9 +561,12 @@ if len(specs) == len(PROGS):
     sh2.copy(names_img, kimg); put_super(kimg, b"BLODKEP2"); was = open(kimg, "rb").read(); out = keep_run(["keep", "lkeep whole", "write x.txt y", "sync", "keep"])
     step("name records on a drive whose superblock does not allow them: damage, said so, nothing written, no trap",
          out.count(b"NOT SAVING: both saves") >= 2 and b"sync: NOT saved" in out and b"trap:" not in out and b"DID NOT" not in out and open(kimg, "rb").read() == was)
-    sh2.copy(names_img, kimg); put_super(kimg, b"BLODKEP3", 3); was = open(kimg, "rb").read(); out = keep_run(["keep", "write x.txt y", "sync", "keep"])
+    sh2.copy(names_img, kimg); put_super(kimg, b"BLODKEP3", 7); was = open(kimg, "rb").read(); out = keep_run(["keep", "write x.txt y", "sync", "keep"])
     step("a drive with a feature this kernel does not know is refused, and not written to",
          out.count(b"written by a newer BloodOS") >= 2 and b"sync: NOT saved" in out and b"trap:" not in out and b"DID NOT" not in out and open(kimg, "rb").read() == was)
+    sh2.copy(names_img, kimg); put_super(kimg, b"BLODKEP3", 1); was = open(kimg, "rb").read(); out = keep_run(["keep", "write x.txt y", "sync", "keep"])
+    step("a name of a symbolic link on a drive that allows names of plain files only: damage, said so, nothing written",
+         open(names_img, "rb").read(32)[24:32] == struct.pack("<Q", 3) and out.count(b"NOT SAVING: both saves") >= 2 and b"sync: NOT saved" in out and b"trap:" not in out and b"DID NOT" not in out and open(kimg, "rb").read() == was)
     sh2.copy(names_img, kimg); put_super(kimg, b"BLODKEP3", 0); out = keep_run(["keep", "keeps check", "write x.txt y", "keep"])
     step("a later superblock that allows no names, over a table with names: damage, no trap", out.count(b"NOT SAVING: both saves") >= 2 and b"trap:" not in out and b"DID NOT" not in out)
     # Damaged bytes in a file with several names, in blocks both saves share: the file and its names are left out and told.

@@ -17,6 +17,8 @@ const ROOT_MAGIC: u64 = 0x32544F52444F4C42      // "BLODROT2"
 const KEEP3_MAGIC: u64 = 0x3350454B444F4C42     // "BLODKEP3"
 /// Feature bit 0: the table may hold name records.
 const FEAT_NAMES: u64 = 1
+/// Feature bit 1: a name record may be a name of a symbolic link, not only of a plain file.
+const FEAT_LINK_NAMES: u64 = 2
 /// The kind of a name record: one more name for a file that an earlier record of the table holds. Its path is the
 /// name; where a link's target would stand is the path that file was saved under. No bytes, no blocks.
 const K2_NAME: u64 = 0x1000
@@ -199,10 +201,13 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     // Every further kept name of a kept file: the node with the name, and the one with the name its file is saved under.
     let name_at: Vec<u64> = []
     let name_of: Vec<u64> = []
+    // What the drive must say it holds for this save to be read right.
+    let feats = 0u64
     for n in 0..d.nodes.len() {
         if !kept(d, n) { continue }
         let as_node = if links_of(d, n) > 0 { save_node(d, n) } else { n }
         if links_of(d, n) > 0 {
+            let before = name_at.len()
             if n != as_node && kept_path(d.nodes[n].path) {
                 name_at.push(n)
                 name_of.push(as_node)
@@ -213,6 +218,7 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
                     name_of.push(as_node)
                 }
             }
+            if name_at.len() > before { feats = feats | FEAT_NAMES | (if d.nodes[n].mode & 0xF000 == 0xA000 { FEAT_LINK_NAMES } else { 0 }) }
         }
         let dp = depth_of(d.nodes[as_node].path)
         if dp > deepest { deepest = dp }
@@ -343,11 +349,12 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     // The first save with a name record: a kernel from before them would call this table damaged, fall back to the
     // save before, and write its next save over this one. So the drive is made one such a kernel refuses, durably,
     // before the root that names this table is written. If that write fails, no root follows it.
-    if ok && !name_at.is_empty() && k.feats & FEAT_NAMES == 0 {
+    // The same for the first name of a symbolic link, which kernels with name records for plain files only refuse.
+    if ok && k.feats & feats != feats {
         let was_v3 = k.v3
         let was = k.feats
         k.v3 = true
-        k.feats = was | FEAT_NAMES
+        k.feats = was | feats
         if !k2_super(mut k) {
             k.v3 = was_v3
             k.feats = was
@@ -525,7 +532,8 @@ fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, s
         if deep && result == 1 {
             // Two records with one path cannot both be true. A name is for a file that an earlier record holds.
             if paths.contains(path) { result = 0 }
-            if name && (paths.lookup(text_at(at + REC + path_len, link_len)) ?? 0) != 0x8000 { result = 0 }
+            let of = if name { paths.lookup(text_at(at + REC + path_len, link_len)) ?? 0 } else { 0 }
+            if name && of != 0x8000 && !(of == 0xA000 && k.feats & FEAT_LINK_NAMES != 0) { result = 0 }
             paths.insert(path.clone(), kind)
         }
         let runs: Vec<u64> = []
@@ -668,7 +676,7 @@ fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, s
 /// room for it, 3 it cannot be put back.
 fn k2_name(mut d: Disk, path: str, to: str) -> u64 needs { Hw } {
     let n = d.index.lookup(to) ?? NONE
-    if n == NONE || d.nodes[n].mode & 0xF000 != 0x8000 { return 3 }
+    if n == NONE || (d.nodes[n].mode & 0xF000 != 0x8000 && d.nodes[n].mode & 0xF000 != 0xA000) { return 3 }
     // The disk image may have brought something with this name: because the file it had there was removed and the
     // name given to another, or because a newer image has a new file there. The save wins, as it does for a file.
     if d.index.lookup(path) is .Some(t) {

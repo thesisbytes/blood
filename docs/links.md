@@ -53,7 +53,11 @@ Hard links for plain files, where both names are under `/tmp` or `/dev/shm`. Any
 - **Who may**: root, the file's owner, or someone who may read and write it; and they must be able to write the
   folder of the new name and get through the folders on the way. Not a folder, not a link, not a socket.
 - **At most 1,000 further names for one file** (EMLINK), so that looking through a file's names stays cheap.
-- Differs from Linux: a second name for a symbolic link is refused (Linux links the link itself).
+- **A symbolic link** can have a second name too, as on Linux: `link()` names the link itself and does not follow it;
+  `linkat` with AT_SYMLINK_FOLLOW names what it points to. Only the link's owner (or root) may: a link's mode is open
+  to all and says nothing. On the keep drive it is a name record like any other, but the first save that holds one
+  sets feature bit 1 in the superblock, so that a kernel which knows names for plain files only (one day of
+  kernels, `48a99e9` to `642b04e`) refuses the drive instead of calling the save damaged. Tried with `642b04e`.
 
 Tested with `programs/links.c`: 17 fixed checks and a random test (three names in two folders, every answer and every
 `st_nlink`, size and listing folded into one number) that gives Linux's number for the same seed, and `links edges`
@@ -111,7 +115,7 @@ afterwards). A cut just after the superblock leaves a `BLODKEP3` drive whose new
 reads as format 2 does. The magic never goes back, and a drive without names never gets it.
 
 **The last change of magic.** The `BLODKEP3` superblock carries a word of feature bits under its checksum (bit 0:
-name records). A kernel refuses a drive with a bit it does not know ("written by a newer BloodOS"), and writes
+name records; bit 1: a name record may name a symbolic link). A kernel refuses a drive with a bit it does not know ("written by a newer BloodOS"), and writes
 nothing to it. Whatever comes next is a bit, not a magic.
 
 **The first format meets links anyway** in one way: names are made on a format 2 drive or without one, and then

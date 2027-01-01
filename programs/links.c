@@ -63,7 +63,16 @@ int main(int argc, char **argv) {
             right += rename(at("d"), "/root/linkroom/d") == 0 && !stat("/root/linkroom/d/f", &b) && a.st_ino == b.st_ino && rename("/root/linkroom/d", at("d")) == 0;
             unlink("/root/linkroom/x"); rename("/root/linkroom/g", at("d/g"));
         }
-        right += link(at("d/sym"), at("d/s2")) == -1 && errno == EPERM;                                           // no second name for a link
+        {   // A second name for a symbolic link is a name of the link itself, as on Linux; linkat follows it when asked to.
+            // Only its owner may give it one: a link's own mode is open to all and says nothing.
+            struct stat l1, l2, f1, f3; char to[200]; long n;
+            int own = link(at("d/sym"), at("d/s2")) == 0 && !lstat(at("d/sym"), &l1) && !lstat(at("d/s2"), &l2) && l1.st_ino == l2.st_ino && l2.st_nlink == 2 && S_ISLNK(l2.st_mode)
+                      && (n = readlink(at("d/s2"), to, sizeof to - 1)) > 0 && (to[n] = 0, !strcmp(to, at("d/f"))) && holds("d/s2", "f");
+            int through = linkat(AT_FDCWD, at("d/sym"), AT_FDCWD, at("d/s3"), AT_SYMLINK_FOLLOW) == 0 && !stat(at("d/f"), &f1) && !lstat(at("d/s3"), &f3) && f1.st_ino == f3.st_ino && S_ISREG(f3.st_mode);
+            chmod(top, 0777); chmod(at("d"), 0777); fflush(stdout); pid_t who = fork(); if (who == 0) { setgid(1000); setuid(1000); _exit(link(at("d/sym"), at("d/stolen")) == -1 && errno == EPERM); }
+            int how; waitpid(who, &how, 0); chmod(at("d"), 0755);
+            right += own && through && WEXITSTATUS(how) == 1 && unlink(at("d/s2")) == 0 && unlink(at("d/s3")) == 0 && !lstat(at("d/sym"), &l1) && l1.st_nlink == 1;
+        }
         int many = 0; char nm[32]; for (; many < 2000; many++) { snprintf(nm, sizeof nm, "e/m%d", many); if (link(at("d/f"), at(nm))) break; }
         right += many == 999 && errno == EMLINK;                                                                  // a thousand names and no more (one is d/g)
         chmod(at("e"), 0700); fflush(stdout); pid_t k = fork(); if (k == 0) { setgid(1000); setuid(1000); _exit(link(at("e/m1"), "/tmp/stolen") == -1 && errno == EACCES); }
