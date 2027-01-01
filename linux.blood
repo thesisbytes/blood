@@ -2000,6 +2000,11 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 value = p.net.socks[i].err
                 p.net.socks[i].err = 0
             }
+            if b == 0 && c == 4 {
+                // IP_OPTIONS: none. OpenSSH hangs up on a caller whose packets seem to have some.
+                return if e == 0 || !store32(mut p, e, 0) { fault_code(EFAULT) } else { 0 }
+            }
+            if i >> 63 == 0 && b == 1 && c == 30 { value = if p.net.socks[i].state == 3 { 1 } else { 0 } }
             if i >> 63 == 0 && b == 1 && c == 3 { value = if p.net.socks[i].tcp { 1 } else { 2 } }
             if unix_obj(p, a) != NONE && b == 1 && c == 17 {
                 // SO_PEERCRED: who is at the other end. Everyone here is root; the process id is the asker's own.

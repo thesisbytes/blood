@@ -1,5 +1,6 @@
 // Incoming connections. Passes on Linux and on BloodOS.
 //   serve PORT [ADDRESS]   listens (default on every address), answers each line in capitals; "quit" ends it
+//   serve udp PORT         a UDP socket on 127.0.0.1 must not hear what comes from outside
 //   serve self             checks listening, accepting and refusing over 127.0.0.1, inside one machine
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -76,14 +77,31 @@ static int self(void) {
     struct pollfd pw = {w, POLLIN, 0}; int woke = poll(&pw, 1, 5000); long e = read(w, b, 4);
     check("the listener closed with a caller waiting: the caller hears it", w >= 0 && woke == 1 && (e == 0 || (e == -1 && errno == ECONNRESET))); close(w);
     check("and the port refuses again", dial("127.0.0.1", 7100) == -1 && errno == ECONNREFUSED);
-    ls = listener("127.0.0.1", 7100, 8); check("and can be listened on again", ls >= 0); close(ls);
+    ls = listener("127.0.0.1", 7100, 8); check("and can be listened on again", ls >= 0);
+
+    // A listener is not a connection, and shutdown stops it.
+    struct sockaddr_in self_at = at("127.0.0.1", 7100); int yes = 0; socklen_t yl = sizeof yes; char ops[40]; socklen_t ol = sizeof ops;
+    check("no sending, receiving or connecting on a listener", send(ls, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE && recv(ls, b, 1, MSG_DONTWAIT) == -1 && errno == ENOTCONN && connect(ls, (struct sockaddr *)&self_at, sizeof self_at) == -1 && errno == EISCONN);
+    check("it says it listens, and has no IP options", getsockopt(ls, SOL_SOCKET, SO_ACCEPTCONN, &yes, &yl) == 0 && yes == 1 && getsockopt(ls, IPPROTO_IP, IP_OPTIONS, ops, &ol) == 0 && ol == 0);
+    check("shutdown stops it", shutdown(ls, SHUT_RDWR) == 0 && dial("127.0.0.1", 7100) == -1 && errno == ECONNREFUSED && accept(ls, 0, 0) == -1 && errno == EINVAL); close(ls);
 
     printf("serve: %d/%d passed\n", total - bad, total);
     return bad != 0;
 }
 
+// Two UDP sockets, PORT on 127.0.0.1 and PORT+1 on every address. Something is sent to both from outside.
+static int udp(int port) {
+    struct pollfd p[2]; char b[64];
+    for (int i = 0; i < 2; i++) { p[i].fd = socket(AF_INET, SOCK_DGRAM, 0); p[i].events = POLLIN; struct sockaddr_in a = at(i ? "0.0.0.0" : "127.0.0.1", port + i); if (bind(p[i].fd, (struct sockaddr *)&a, sizeof a)) { perror("bind"); return 1; } }
+    printf("udp: waiting\n");
+    int open = poll(p + 1, 1, 10000) == 1 && recv(p[1].fd, b, sizeof b, 0) > 0; usleep(200000);
+    int inside = poll(p, 1, 0) == 1;
+    printf("udp: the open one heard %s, the inside one %s\n", open ? "it" : "nothing", inside ? "TOO" : "nothing"); return !open || inside;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
+    if (argc > 2 && !strcmp(argv[1], "udp")) return udp(atoi(argv[2]));
     if (argc > 1 && !strcmp(argv[1], "self")) return self();
     if (argc < 2) { puts("usage: serve PORT [ADDRESS] | serve self"); return 2; }
     int ls = listener(argc > 2 ? argv[2] : "0.0.0.0", atoi(argv[1]), 8);

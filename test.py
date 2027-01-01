@@ -142,11 +142,16 @@ if len(specs) == 14:
         return good and ask(in1, b"quit\n") == b"bye\n"
     def inside_only(c):  # bound to 127.0.0.1 inside BloodOS: from outside nothing answers; then Ctrl-C
         got = ask(in2, b"hello\n"); c.sendall(b"\x03"); return got == b""
-    steps += [("serve self", b"serve: 16/16 passed"), ("serve 7000", b"told to quit", outside, b"listening on 7000"),
+    def datagrams(c):    # the inside-only port first, so it has had its chance when the open one hears
+        u = so2.socket(so2.AF_INET, so2.SOCK_DGRAM)
+        for p in (in3, in4): u.sendto(b"hello", ("127.0.0.1", p)); time.sleep(.3)
+        u.close(); return True
+    in3, in4 = free_port(), free_port()
+    steps += [("serve udp 7002", b"heard it, the inside one nothing", datagrams, b"udp: waiting"), ("serve self", b"serve: 19/19 passed"), ("serve 7000", b"told to quit", outside, b"listening on 7000"),
               ("serve 7001 127.0.0.1", b"^C", inside_only, b"listening on 7001"), ("net", b"net: virtio card")]
     subprocess.run(["./mkimage.py", "build/test-net.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("NET", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-net.img", "-nic",
-                         f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{in1}-:7000,hostfwd=tcp:127.0.0.1:{in2}-:7001"], "512", steps)
+                         f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{in1}-:7000,hostfwd=tcp:127.0.0.1:{in2}-:7001,hostfwd=udp:127.0.0.1:{in3}-:7002,hostfwd=udp:127.0.0.1:{in4}-:7003"], "512", steps)
     if dns is None: print("   skipped: name lookup (needs root, to answer DNS on port 53)")
     # The keep drive: files survive restarts, traps and power cuts (QEMU killed outright), and a damaged,
     # foreign, shrunken or full drive is refused or worked around, never a reason to trap.
