@@ -1,0 +1,197 @@
+/// Users: every process has a user and a group (real, effective, saved), every file an owner and a mode,
+/// and a process may be shut into a folder (chroot). Root (user 0) may do anything; anyone else is held to
+/// the files' modes, may signal only their own processes, may not take ports under 1024, and cannot become
+/// someone else again. A server such as sshd relies on exactly this for the part of it that talks to
+/// strangers: an empty folder, a powerless user.
+///
+/// Not here: supplementary groups (there are none), capabilities, set-user-ID programs, access control lists.
+namespace bloodos
+
+/// The process whose things are loaded, if there is one. Shell commands run with none, as root.
+fn has_task(p: Proc) -> bool { p.task < p.tasks.len() && p.tasks[p.task].used }
+
+/// The effective user and group of the caller; root when the kernel itself is asking.
+fn euid(p: Proc) -> u64 { if has_task(p) { p.tasks[p.task].euid } else { 0 } }
+fn egid(p: Proc) -> u64 { if has_task(p) { p.tasks[p.task].egid } else { 0 } }
+
+/// The folder the caller is shut into, as a real path; "" for none.
+fn jail(p: Proc) -> str { if has_task(p) { p.tasks[p.task].root.clone() } else { "" } }
+
+/// A real path as the caller sees it from inside its folder.
+fn seen(p: Proc, path: str) -> str {
+    let root = jail(p)
+    if root.is_empty() { return path.clone() }
+    if path == root { return "/" }
+    if path.starts_with("$root/") { return path[root.len()..path.len()].clone() }
+    "/"
+}
+
+/// Whether the caller may read (4), write (2) or run/search (1) node `n`, by its owner and mode.
+fn may(p: Proc, n: u64, want: u64) -> bool {
+    let me = euid(p)
+    if me == 0 { return true }
+    let node = p.disk.nodes[n]
+    let bits = if node.uid == me { (node.mode >> 6) & 7 } else if node.gid == egid(p) { (node.mode >> 3) & 7 } else { node.mode & 7 }
+    bits & want == want
+}
+
+/// Whether every folder on the way to `path` lets the caller through.
+fn may_reach(p: Proc, path: str) -> bool {
+    if euid(p) == 0 { return true }
+    for j in 1..path.len() {
+        if path.byte(j) != '/' { continue }
+        let .Some(n) = p.disk.index.lookup(path[0..j].clone()) else { continue }
+        if !may(p, n, 1) { return false }
+    }
+    true
+}
+
+/// Whether the caller may add or remove the name `path` in its folder. With `victim` (a node about to be
+/// removed or replaced): in a sticky folder such as /tmp only its owner, or the folder's, may.
+fn may_alter(p: Proc, path: str, victim: u64) -> bool {
+    if euid(p) == 0 { return true }
+    if !may_reach(p, path) { return false }
+    let cut = 0u64
+    for j in 0..path.len() { if path.byte(j) == '/' { cut = j } }
+    let parent = if cut == 0 { "/" } else { path[0..cut].clone() }
+    let .Some(d) = p.disk.index.lookup(parent) else { return false }
+    if !may(p, d, 3) { return false }
+    if victim != NONE && p.disk.nodes[d].mode & 0x200 != 0 {
+        let me = euid(p)
+        if p.disk.nodes[victim].uid != me && p.disk.nodes[d].uid != me { return false }
+    }
+    true
+}
+
+/// New files belong to whoever makes them.
+fn own(mut p: Proc, n: u64) {
+    if n >> 63 == 1 { return }
+    p.disk.nodes[n].uid = euid(p)
+    p.disk.nodes[n].gid = egid(p)
+}
+
+/// Whether the caller may signal process `k`: root may, and anyone may signal their own.
+fn may_signal(p: Proc, k: u64) -> bool {
+    if !has_task(p) { return true }
+    let me = p.tasks[p.task]
+    if me.euid == 0 { return true }
+    let t = p.tasks[k]
+    me.ruid == t.ruid || me.ruid == t.suid || me.euid == t.ruid || me.euid == t.suid
+}
+
+/// One of the three ids the caller already has? Anyone may switch among those.
+fn is_mine(a: u64, b: u64, c: u64, want: u64) -> bool { want == a || want == b || want == c }
+
+/// The calls that read and change users and groups. `n` is the system call number.
+fn ids_call(mut p: Proc, n: u64, a: u64, b: u64, c: u64) -> u64 needs { Hw, std.Unsafe } {
+    let k = p.task
+    let t = p.tasks[k]
+    let root = t.euid == 0
+    // -1 in 32 bits means "leave it".
+    let keep = 0xFFFFFFFFu64
+    let x = a & keep
+    let y = b & keep
+    let z = c & keep
+    match n {
+        102 => t.ruid,
+        104 => t.rgid,
+        107 => t.euid,
+        108 => t.egid,
+        105 => {
+            if root {
+                p.tasks[k].ruid = x
+                p.tasks[k].suid = x
+            } else if !is_mine(t.ruid, t.ruid, t.suid, x) {
+                return fault_code(EPERM)
+            }
+            p.tasks[k].euid = x
+            0
+        },
+        106 => {
+            if root {
+                p.tasks[k].rgid = x
+                p.tasks[k].sgid = x
+            } else if !is_mine(t.rgid, t.rgid, t.sgid, x) {
+                return fault_code(EPERM)
+            }
+            p.tasks[k].egid = x
+            0
+        },
+        113 | 114 => {
+            let uids = n == 113
+            let r0 = if uids { t.ruid } else { t.rgid }
+            let e0 = if uids { t.euid } else { t.egid }
+            let s0 = if uids { t.suid } else { t.sgid }
+            if !root && ((x != keep && !is_mine(r0, e0, r0, x)) || (y != keep && !is_mine(r0, e0, s0, y))) { return fault_code(EPERM) }
+            let r1 = if x == keep { r0 } else { x }
+            let e1 = if y == keep { e0 } else { y }
+            // Setting the real id, or an effective id that is not the old real one, also sets the saved one.
+            let s1 = if x != keep || (y != keep && y != r0) { e1 } else { s0 }
+            if uids {
+                p.tasks[k].ruid = r1
+                p.tasks[k].euid = e1
+                p.tasks[k].suid = s1
+            } else {
+                p.tasks[k].rgid = r1
+                p.tasks[k].egid = e1
+                p.tasks[k].sgid = s1
+            }
+            0
+        },
+        117 | 119 => {
+            let uids = n == 117
+            let r0 = if uids { t.ruid } else { t.rgid }
+            let e0 = if uids { t.euid } else { t.egid }
+            let s0 = if uids { t.suid } else { t.sgid }
+            if !root {
+                if (x != keep && !is_mine(r0, e0, s0, x)) || (y != keep && !is_mine(r0, e0, s0, y)) || (z != keep && !is_mine(r0, e0, s0, z)) { return fault_code(EPERM) }
+            }
+            let r1 = if x == keep { r0 } else { x }
+            let e1 = if y == keep { e0 } else { y }
+            let s1 = if z == keep { s0 } else { z }
+            if uids {
+                p.tasks[k].ruid = r1
+                p.tasks[k].euid = e1
+                p.tasks[k].suid = s1
+            } else {
+                p.tasks[k].rgid = r1
+                p.tasks[k].egid = e1
+                p.tasks[k].sgid = s1
+            }
+            0
+        },
+        118 | 120 => {
+            let uids = n == 118
+            let ok = store32(mut p, a, if uids { t.ruid } else { t.rgid }) && store32(mut p, b, if uids { t.euid } else { t.egid }) && store32(mut p, c, if uids { t.suid } else { t.sgid })
+            if ok { 0 } else { fault_code(EFAULT) }
+        },
+        // There are no extra groups: asking gives none, and only root may "set" the empty or any list.
+        115 => 0,
+        116 => if root { 0 } else { fault_code(EPERM) },
+        // The user for file checks is always the effective one; these answer with it and change nothing.
+        122 => t.euid,
+        123 => t.egid,
+        _ => fault_code(ENOSYS),
+    }
+}
+
+/// chroot: shuts the caller, and whatever it starts, into a folder. Every path it names from then on is
+/// looked up inside that folder, ".." stops at its top, and links that point outside lead nowhere.
+fn chroot(mut p: Proc, raw: str) -> u64 needs { Hw } {
+    if euid(p) != 0 { return fault_code(EPERM) }
+    if raw.is_empty() { return fault_code(ENOENT) }
+    let path = resolve(p, raw, true)
+    let .Some(n) = p.disk.index.lookup(path) else { return fault_code(ENOENT) }
+    if !is_dir(p.disk, n) { return fault_code(ENOTDIR) }
+    p.tasks[p.task].root = if path == "/" { "" } else { path }
+    0
+}
+
+/// chown and its relatives: only root gives files away. -1 leaves an id as it is.
+fn chown(mut p: Proc, n: u64, uid: u64, gid: u64) -> u64 {
+    if euid(p) != 0 { return fault_code(EPERM) }
+    if uid & 0xFFFFFFFF != 0xFFFFFFFF { p.disk.nodes[n].uid = uid & 0xFFFFFFFF }
+    if gid & 0xFFFFFFFF != 0xFFFFFFFF { p.disk.nodes[n].gid = gid & 0xFFFFFFFF }
+    p.disk.changes += 1
+    0
+}

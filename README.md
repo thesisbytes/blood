@@ -14,6 +14,7 @@ Linux programs, including the real Claude Code binary, up to its sign-in screen.
 | `procs.blood` | Processes: fork, exec, wait, address spaces, process groups |
 | `pty.blood` | Virtual terminals (/dev/ptmx, /dev/pts/N) with line editing, echo and signals |
 | `unix.blood` | Named local sockets: bind, listen, accept, connect, and passing open files |
+| `users.blood` | Users and groups per process, file owners, permission checks, chroot |
 | `net.blood` | Network: virtio-net driver, ARP, IPv4, UDP, TCP |
 | `clot.c` | Tiny libc for Blood's runtime, plus hardware hooks |
 | `boot.S`, `linker.ld` | From the bootloader to 64-bit mode, and in and out of programs |
@@ -80,6 +81,22 @@ address never leave it. A port nobody listens on answers "refused" at once. A li
 connections waiting and drops further SYNs silently. From outside, nothing is reachable unless QEMU is told
 to forward a port: `BLOODOS_FORWARD="2222:22" remote/blood-vm` lets the machine running QEMU, and only it
 (127.0.0.1), reach port 22 inside as its own port 2222.
+
+Processes have users and groups, files have owners, and anyone but root is held to the files' modes: no
+reading, writing, making or removing where the mode says no, no signalling other users' processes, no ports
+under 1024, no way back to root once it is given up. `chroot` shuts a process into a folder: paths are looked
+up inside it, `..` stops at its top, links pointing out lead nowhere. Everything started from `blood>` runs
+as root. Not there: extra groups, capabilities, set-user-ID programs.
+
+**SSH.** `mkdisk.sh` puts OpenSSH's `sshd` on the disk when your machine has it. It takes keys only, and only
+the one public key the machine is started with; no key of any kind is on `disk.img` or in this repository.
+
+    BLOODOS_SSH_KEY=~/.ssh/id_ed25519.pub BLOODOS_FORWARD=2222:22 remote/blood-vm
+    blood> start-sshd
+    (from the same machine)  ssh -p 2222 root@127.0.0.1
+
+The host key is made on first start and kept by the keep drive. sshd keeps running behind the prompt; `kill all`
+stops everything. The forwarded port is open on 127.0.0.1 of the machine running QEMU only.
 
 Not yet: IPv6, sendfile (refused, so programs fall back to read and write). The `blood>`
 prompt takes lines up to 4000 characters, several `NAME=value` in front, and `#!` scripts by path.

@@ -49,6 +49,41 @@ done
 if [ -d /usr/lib/locale/C.utf8 ]; then
   for f in $(find /usr/lib/locale/C.utf8 -type f); do set -- "$@" "$f=$f"; done
 fi
+# An SSH server: OpenSSH's own sshd and ssh-keygen, a configuration that takes keys only, and a script that
+# starts it. No key of any kind is put on this disk: the host key is made on first start (and kept by the keep
+# drive), and the public key that may sign in is named by whoever starts the machine (see remote/blood-vm).
+if is_elf /usr/sbin/sshd && is_elf "$(readlink -f "$(command -v ssh-keygen || echo /nonexistent)")"; then
+  set -- "$@" /usr/sbin/sshd=/usr/sbin/sshd /bin/ssh-keygen="$(readlink -f "$(command -v ssh-keygen)")"
+  cat > $W/sshd_config <<'EOF'
+Port 22
+HostKey /etc/ssh/ssh_host_ed25519_key
+AuthorizedKeysFile /root/.ssh/authorized_keys
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+UseDNS no
+PidFile none
+StrictModes yes
+EOF
+  cat > $W/start-sshd <<'EOF'
+#!/bin/bash
+# Starts the SSH server. Who may sign in is the one public key the machine was started with:
+#   BLOODOS_SSH_KEY=~/.ssh/id_ed25519.pub BLOODOS_FORWARD=2222:22 remote/blood-vm
+# then, from that machine: ssh -p 2222 root@127.0.0.1
+key=$(sed -n 's/.*sshkey=\(\(ssh-ed25519\|ssh-rsa\|ecdsa-sha2-nistp[0-9]*\) [A-Za-z0-9+\/=]*\).*/\1/p' /proc/cmdline)
+if [ -z "$key" ]; then echo "start-sshd: no public key was given when the machine was started, so nobody could sign in. Not starting."; exit 1; fi
+mkdir -p /run/sshd /root/.ssh && chmod 755 /run/sshd && chmod 700 /root/.ssh || exit 1
+echo "$key" > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys || exit 1
+if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
+  ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key || exit 1
+  echo "start-sshd: made this machine's host key."
+fi
+chmod 600 /etc/ssh/ssh_host_ed25519_key
+/usr/sbin/sshd -f /etc/ssh/sshd_config && echo "start-sshd: listening on port 22, keys only."
+EOF
+  set -- "$@" /etc/ssh/sshd_config=$W/sshd_config /bin/start-sshd=$W/start-sshd
+fi
 # The certificate authorities this machine trusts, in case a program wants them for TLS.
 [ -f /etc/ssl/certs/ca-certificates.crt ] && set -- "$@" /etc/ssl/certs/ca-certificates.crt=/etc/ssl/certs/ca-certificates.crt
 if [ -n "$CL" ] && is_elf "$CL"; then set -- "$@" /bin/claude="$CL"; else echo "no Claude Code binary found, skipping it"; fi

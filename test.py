@@ -74,11 +74,11 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve"):
+for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users"):
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
             specs.append(f"/bin/{prog}=build/t/{prog}"); break
-if len(specs) == 14:
+if len(specs) == 15:
     subprocess.run(["./mkimage.py", "build/test-disk.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
                  [("hello", b"hello from a Linux program! kernel=Linux"), ("size", b"size: "), ("missing", b"system call"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
@@ -86,7 +86,7 @@ if len(specs) == 14:
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
                   ("hostile storm", b"hostile: storm survived"), ("hello", b"hello from a Linux program!"),
-                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("ptys careless", b""), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
+                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("ptys careless", b""), ("users", b"users: 23/23 passed"), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
                   ("procs", b"procs: 26/26 passed"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
@@ -235,7 +235,38 @@ if len(specs) == 14:
 else:
     print("LINUX\n   skipped: no C compiler")
 if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(1 << 16):
-    good &= boot("CLAUDE", ["-kernel", "build/bloodos.bin", "-initrd", "disk.img"], "2G",
+    # Real OpenSSH from this machine, when the disk has sshd and this machine has ssh: a key made for this run only
+    # (in build/, never in the repository), a port forwarded on 127.0.0.1, and a second key that must be refused.
+    import shutil, socket as so3
+    ssh_steps, ssh_args = [], []
+    if b"/usr/sbin/sshd" in open("disk.img", "rb").read(1 << 16) and shutil.which("ssh") and shutil.which("ssh-keygen"):
+        os.makedirs("build/t/ssh", exist_ok=True)
+        for k in ("ok", "other"):
+            for f in (f"build/t/ssh/{k}", f"build/t/ssh/{k}.pub"):
+                if os.path.exists(f): os.remove(f)
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"build/t/ssh/{k}"], check=True)
+        s = so3.socket(); s.bind(("127.0.0.1", 0)); sshp = s.getsockname()[1]; s.close()
+        ssh_args = ["-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{sshp}-:22", "-append", "sshkey=" + " ".join(open("build/t/ssh/ok.pub").read().split()[:2])]
+        def ssh(c, key, cmd, feed=None):
+            a = ["ssh", "-p", str(sshp), "-i", f"build/t/ssh/{key}", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes",
+                 "-o", "BatchMode=yes", "-o", "ConnectTimeout=90", "-o", "LogLevel=ERROR", "root@127.0.0.1", cmd]
+            out = {}
+            def run():
+                try: r = subprocess.run(a, capture_output=True, timeout=150, input=feed); out["r"] = (r.returncode, r.stdout)
+                except subprocess.TimeoutExpired: out["r"] = (-1, b"")
+            th = threading.Thread(target=run); th.start()
+            while th.is_alive():    # keep reading the serial line meanwhile
+                try: c.recv(65536)
+                except OSError: pass
+            return out["r"]
+        def over_ssh(c):
+            time.sleep(2)
+            a = ssh(c, "ok", "echo over-ssh; id -u; exit 7"); b = ssh(c, "other", "echo no"); d = ssh(c, "ok", "wc -c", b"x" * 100000)
+            good = a == (7, b"over-ssh\n0\n") and b[0] == 255 and b[1] == b"" and d == (0, b"100000\n")
+            if not good: print("     ssh said:", a, b, d)
+            c.sendall(b"ps\r"); return good
+        ssh_steps = [("start-sshd", b"/usr/sbin/sshd", over_ssh, b"keys only"), ("kill all", b""), ("hello", b"hello from a Linux program"), ("ps", b"nothing is running")]
+    good &= boot("CLAUDE", ["-kernel", "build/bloodos.bin", "-initrd", "disk.img", *ssh_args], "2G", ssh_steps +
                  [("bash -c 'for w in a b c; do echo $w; done | wc -l'", b"3\r\n"),
                   ("bash -c 'echo %s | wc -c'" % ("x" * 150), b"151\r\n"), ("A=1 B=2 bash -c 'echo $A$B'", b"12\r\n"),
                   ("write s.sh #!/bin/echo scripted", b""), ("/root/s.sh", b"scripted /root/s.sh"), ("rm s.sh", b""), ("bash -c 'cd /tmp; git init -q r; cd r; echo hi >a; git add a'", b""),

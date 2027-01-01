@@ -19,7 +19,7 @@ extern void isr_timer(void), isr_ignore(void), isr_ignore2(void);
 extern void (*__init_start[])(void), (*__init_end[])(void);
 extern void kmain(void);
 extern u64 kernel_fs; extern u64 enter_user(u64*); extern void syscall_entry(void);
-static u64 img,img_len,can_run,fp_states;   // fp_states: which FP state the CPU saves (x87, SSE, AVX)
+static u64 img,img_len,can_run,fp_states,cmdline; static char cmdbuf[4096];   // fp_states: which FP state the CPU saves (x87, SSE, AVX)
 extern const char *kblood_last_trap_msg(void);
 
 _Thread_local _Alignas(64) char tls_pad[64] = {1};   // pins the TLS segment to 64-byte alignment
@@ -183,7 +183,7 @@ u64 hw_info(u32 k){ switch(k){
   case 5: return (u64)font_psf; case 6: return heap_total; case 7: return heap_used; case 8: return restarts;
   case 9: return (u64)klog; case 10: return klog_len; case 11: return (u64)brand; case 12: return now_ns()/1000000;
   case 13: return tsc_hz; case 14: return have_serial; case 15: return fb_rgb; case 16: klog_len=0; return 0;
-  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; }
+  case 17: return img; case 18: return img_len; case 19: return (u64)pml4; case 20: return can_run; case 21: return fp_states; case 22: return cmdline; }
   return 0; }
 
 static void map_high(u64 a){ a+=KBASE; static u64 pd[512] __attribute__((aligned(4096))), pt3[512] __attribute__((aligned(4096)));
@@ -219,6 +219,8 @@ void boot_main(u32 mbp,u32 magic){
   if(have_serial){ outb(0x3F9,0); outb(0x3FB,0x80); outb(0x3F8,1); outb(0x3F9,0); outb(0x3FB,3); outb(0x3FA,0xC7); outb(0x3FC,3); }
   u8*mb=(u8*)(KBASE+mbp); u32 fl=*(u32*)mb;
   if(magic!=0x2BADB002) die("[clot] not started by a multiboot loader\n");
+  // The loader's words are copied out of its memory before the heap can take that memory.
+  if((fl&4)&&*(u32*)(mb+16)){ char*s=(char*)(KBASE+*(u32*)(mb+16)); int i=0; for(;i<4095&&s[i];i++) cmdbuf[i]=s[i]; cmdbuf[i]=0; cmdline=(u64)cmdbuf; }
   if(fl&(1<<12)){ fb=*(u64*)(mb+88); fb_pitch=*(u32*)(mb+96); fb_w=*(u32*)(mb+100); fb_h=*(u32*)(mb+104); fb_type=mb[109]==1&&mb[108]==32?1:mb[109]==2?2:3;
     fb_rgb=mb[110]|mb[112]<<8|mb[114]<<16; }
   if(!(fl&(1<<12))) { fb_type=2; }

@@ -46,8 +46,10 @@ fn unix_bind(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Uns
     if raw.is_empty() { return fault_code(EINVAL) }
     let path = resolve(p, raw, true)
     if p.disk.index.contains(path) || exists(p, path) == 0 { return fault_code(EADDRINUSE) }
+    if !may_alter(p, path, NONE) { return fault_code(EACCES) }
     let made = disk_create(mut p.disk, path, 0xC000 | (0x1FF & ~p.mask), "")
     if made >> 63 == 1 { return made }
+    own(mut p, made)
     p.objs[o].name = path
     0
 }
@@ -70,6 +72,8 @@ fn unix_connect(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.
     let path = resolve(p, raw, true)
     let .Some(node) = p.disk.index.lookup(path) else { return fault_code(ENOENT) }
     if p.disk.nodes[node].mode & 0xF000 != 0xC000 { return fault_code(ECONNREFUSED) }
+    // Connecting is writing to the socket's file, as far as its mode goes.
+    if !may_reach(p, path) || !may(p, node, 2) { return fault_code(EACCES) }
     let to = NONE
     for i in 0..p.objs.len() { if p.objs[i].used && p.objs[i].listening && p.objs[i].name == path { to = i } }
     if to == NONE { return fault_code(ECONNREFUSED) }

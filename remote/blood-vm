@@ -27,7 +27,15 @@ while :; do
     if [ -f "$P" ] && [ -w "$P" ]; then S=(-drive "file=$P,if=none,format=raw,id=keep" -device virtio-blk-pci,drive=keep)
     else echo "No keep drive: cannot use $P. Files will not survive a restart."; fi
   fi
-  qemu-system-x86_64 "${A[@]}" "${M[@]}" "${N[@]}" "${S[@]}" -kernel "$K" -display none -serial mon:stdio
+  # BLOODOS_SSH_KEY=file: the one public key that may sign in over SSH (start-sshd inside). Only its type and
+  # key are passed on, on QEMU's command line; a private key file is refused.
+  W=()
+  if [ -n "${BLOODOS_SSH_KEY:-}" ]; then
+    k=$(head -n 1 -- "$BLOODOS_SSH_KEY" | grep -Eo '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/=]+' || true)
+    if [ -z "$k" ]; then echo "BLOODOS_SSH_KEY: $BLOODOS_SSH_KEY is not a public key file (one line: type, then key)" >&2; exit 2; fi
+    W=(-append "sshkey=$k")
+  fi
+  qemu-system-x86_64 "${A[@]}" "${M[@]}" "${N[@]}" "${S[@]}" "${W[@]}" -kernel "$K" -display none -serial mon:stdio
   # A full-screen program may have left the terminal reporting focus, mouse and pastes. Turn that off,
   # and throw away whatever the terminal already sent, so it is not read as the answer below.
   stty sane 2>/dev/null

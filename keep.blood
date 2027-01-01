@@ -284,7 +284,8 @@ fn keep_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     for n in order {
         let node = d.nodes[n]
         let file = node.mode & 0xF000 == 0x8000
-        poke64(at, node.mode)
+        // The owner and group ride above the mode: user in bits 16 to 39, group from bit 40.
+        poke64(at, (node.mode & 0xFFFF) | ((node.uid & 0xFFFFFF) << 16) | ((node.gid & 0xFFFFFF) << 40))
         poke64(at + 8, if file { node.size } else { 0 })
         poke64(at + 16, node.mtime)
         poke64(at + 24, if file { data_sum(d, n) } else { 0 })
@@ -377,7 +378,10 @@ fn copy_read(mut k: Keep, mut d: Disk, which: u64, into: bool) -> u64 needs { Hw
             result = 0
             break
         }
-        let mode = peek64(at)
+        let packed = peek64(at)
+        let mode = packed & 0xFFFF
+        let uid = (packed >> 16) & 0xFFFFFF
+        let gid = packed >> 40
         let size = peek64(at + 8)
         let mtime = peek64(at + 16)
         let sum = peek64(at + 24)
@@ -412,12 +416,18 @@ fn copy_read(mut k: Keep, mut d: Disk, which: u64, into: bool) -> u64 needs { Hw
         } else if kind == 0x4000 {
             if !d.index.contains(path) {
                 let made = disk_create(mut d, path, mode, "")
-                if made >> 63 == 1 { result = if made == fault_code(ENOSPC) { 2 } else { 3 } }
+                if made >> 63 == 1 { result = if made == fault_code(ENOSPC) { 2 } else { 3 } } else {
+                    d.nodes[made].uid = uid
+                    d.nodes[made].gid = gid
+                }
             }
         } else if kind == 0xA000 {
             if !d.index.contains(path) {
                 let made = disk_create(mut d, path, mode, link)
-                if made >> 63 == 1 { result = if made == fault_code(ENOSPC) { 2 } else { 3 } }
+                if made >> 63 == 1 { result = if made == fault_code(ENOSPC) { 2 } else { 3 } } else {
+                    d.nodes[made].uid = uid
+                    d.nodes[made].gid = gid
+                }
             }
         } else if kind == 0x8000 {
             let n = d.index.lookup(path) ?? NONE
@@ -433,6 +443,8 @@ fn copy_read(mut k: Keep, mut d: Disk, which: u64, into: bool) -> u64 needs { Hw
                 }
                 if size > 0 && size < len { Hw.zero(d.nodes[n].data + size, len - size) }
                 d.nodes[n].mode = mode
+                d.nodes[n].uid = uid
+                d.nodes[n].gid = gid
                 d.nodes[n].mtime = mtime
             }
         }

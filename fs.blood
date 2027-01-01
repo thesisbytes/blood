@@ -17,7 +17,7 @@ const MAX_SIZE: u64 = 0x10000000000
 
 /// `ram`: the bytes are in pages this node owns (`cap` bytes of them), not on the boot image.
 /// `made`: created after boot, so it counts toward the file limit. `gone`: deleted but still open or mapped.
-struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, ram: bool, made: bool, gone: bool, mtime: u64 }
+struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, ram: bool, made: bool, gone: bool, mtime: u64, uid: u64, gid: u64 }
 
 /// `used` is every byte charged against `limit`: each written file's pages, plus one page per created node.
 /// `changes` counts everything that alters what a save would hold; the keep drive saves when it has moved.
@@ -39,7 +39,9 @@ fn new_disk() -> Disk needs { Hw, std.Unsafe } {
     for dir in ["/", "/root", "/tmp"] {
         if d.index.contains(dir) { continue }
         d.index.insert(dir.clone(), d.nodes.len())
-        d.nodes.push(Node { path: dir.clone(), data: 0, size: 0, cap: 0, mode: 0x41ED, link: "", ram: true, made: false, gone: false, mtime: d.boot })
+        // /root is root's alone; /tmp is everyone's, and sticky: only a file's owner may remove it.
+        let mode: u64 = if dir == "/root" { 0x41C0 } else if dir == "/tmp" { 0x43FF } else { 0x41ED }
+        d.nodes.push(Node { path: dir.clone(), data: 0, size: 0, cap: 0, mode, link: "", ram: true, made: false, gone: false, mtime: d.boot, uid: 0, gid: 0 })
     }
     d
 }
@@ -59,7 +61,7 @@ fn disk_create(mut d: Disk, path: str, mode: u64, link: str) -> u64 needs { Hw }
     let .Some(up) = d.index.lookup(parent_of(path)) else { return fault_code(ENOENT) }
     if !is_dir(d, up) { return fault_code(ENOTDIR) }
     if d.made >= MAX_FILES || d.used + PAGE > d.limit { return fault_code(ENOSPC) }
-    let node = Node { path: path.clone(), data: 0, size: 0, cap: 0, mode, link: link.clone(), ram: true, made: true, gone: false, mtime: now_secs(d) }
+    let node = Node { path: path.clone(), data: 0, size: 0, cap: 0, mode, link: link.clone(), ram: true, made: true, gone: false, mtime: now_secs(d), uid: 0, gid: 0 }
     let n = d.free.pop() ?? NONE
     if n == NONE {
         n = d.nodes.len()
@@ -171,7 +173,7 @@ fn disk_reap(mut d: Disk, n: u64) needs { Hw } {
         d.used -= PAGE
         d.made -= 1
     }
-    d.nodes[n] = Node { path: "", data: 0, size: 0, cap: 0, mode: 0, link: "", ram: true, made: false, gone: false, mtime: 0 }
+    d.nodes[n] = Node { path: "", data: 0, size: 0, cap: 0, mode: 0, link: "", ram: true, made: false, gone: false, mtime: 0, uid: 0, gid: 0 }
     d.gone -= 1
     d.free.push(n)
 }

@@ -104,6 +104,10 @@ struct Proc {
     /// `main`: the process in front, started from the prompt (NONE between programs). `rr_*`: where the
     /// scheduler is in its round. `rows`, `cols`: the size the serial terminal reported, 0 if it never did.
     main: u64
+    /// What the boot loader passed along (QEMU's -append), as /proc/cmdline shows it.
+    words: str
+    /// True while a program's own kill is being carried out: then a signal reaches only processes the caller may signal.
+    asking: bool
     rr_start: u64
     rr_stuck: u64
     rr_polled: u64
@@ -147,6 +151,20 @@ fn text_at(at: u64, len: u64) -> str needs { std.Unsafe } {
     v.into_str_lossy()
 }
 
+/// The words the boot loader passed along, or "" if none.
+fn boot_words() -> str needs { Hw, std.Unsafe } {
+    let at = Hw.info(22)
+    if at == 0 { return "\n" }
+    let v: Vec<u8> = []
+    for i in 0..4000 {
+        let b = peek8(at + i)
+        if b == 0 { break }
+        v.push(b.to_u8())
+    }
+    v.push('\n')
+    v.into_str_lossy()
+}
+
 /// The image the bootloader loaded: a table of 64-byte entries, then page-aligned file data.
 fn read_image() -> Vec<Node> needs { Hw, std.Unsafe } {
     let nodes: Vec<Node> = []
@@ -158,7 +176,7 @@ fn read_image() -> Vec<Node> needs { Hw, std.Unsafe } {
         nodes.push(Node {
             path: text_at(img + peek64(e), peek64(e + 8)), data: img + peek64(e + 16), size: peek64(e + 24),
             mode: peek64(e + 32), link: text_at(img + peek64(e + 40), peek64(e + 48)),
-            cap: 0, ram: false, made: false, gone: false, mtime: 0,
+            cap: 0, ram: false, made: false, gone: false, mtime: 0, uid: 0, gid: 0,
         })
     }
     nodes
@@ -184,7 +202,9 @@ fn proc_link(p: Proc, path: str) -> str {
 
 /// An absolute path with `.`, `..` and symbolic links worked out.
 fn resolve(p: Proc, path: str, follow: bool) -> str {
-    let full = if path.starts_with("/") { path.clone() } else { "${p.cwd}/$path" }
+    // A process shut into a folder (chroot) names everything from that folder's top.
+    let root = jail(p)
+    let full = if path.starts_with("/") { "$root$path" } else { "${p.cwd}/$path" }
     for _ in 0..16 {
         let out = ""
         let hopped = false
@@ -193,6 +213,8 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
             let part = parts[i].clone()
             if part.is_empty() || part == "." { continue }
             if part == ".." {
+                // The top of the jail is as far up as it goes.
+                if !root.is_empty() && out.len() <= root.len() { continue }
                 let cut = 0u64
                 for j in 0..out.len() { if out.byte(j) == '/' { cut = j } }
                 out = out[0..cut].clone()
@@ -207,15 +229,19 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
             if !link.is_empty() && (follow || !last) {
                 let rest = ""
                 for j in i + 1..parts.len() { rest = "$rest/${parts[j]}" }
-                full = if link.starts_with("/") { "$link$rest" } else { "$out/$link$rest" }
+                full = if link.starts_with("/") { "$root$link$rest" } else { "$out/$link$rest" }
                 hopped = true
                 break
             }
             out = next
         }
-        if !hopped { return if out.is_empty() { "/" } else { out } }
+        if !hopped {
+            // Whatever the path did, the answer is inside the jail, or its top.
+            if !root.is_empty() && out != root && !out.starts_with("$root/") { return root }
+            return if out.is_empty() { "/" } else { out }
+        }
     }
-    full
+    if root.is_empty() { full } else { root }
 }
 
 /// Files Linux makes up on the spot.
@@ -224,7 +250,9 @@ fn made_up(p: Proc, path: str) -> Option<str> needs { Hw } {
         "/proc/sys/vm/overcommit_memory" => .Some("0"),
         "/etc/resolv.conf" => .Some("nameserver ${ip_text(p.net.dns)}\n"),
         "/etc/hosts" => .Some("127.0.0.1 localhost\n"),
-        "/etc/passwd" => .Some("root:x:0:0:root:/root:/bin/bash\n"),
+        "/etc/passwd" => .Some("root:x:0:0:root:/root:/bin/bash\nsshd:x:109:65534::/run/sshd:/bin/false\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"),
+        // What the machine was started with (QEMU's -append): how a public key gets in without being on a disk.
+        "/proc/cmdline" => .Some(p.words.clone()),
         "/etc/group" => .Some("root:x:0:\n"),
         "/etc/os-release" => .Some("NAME=BloodOS\nID=bloodos\nPRETTY_NAME=\"BloodOS\"\n"),
         "/proc/self/stat" => .Some(stat_line(p)),
@@ -486,7 +514,7 @@ fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u6
     let back = node
     if shared {
         // A shared anonymous mapping: a file with no name holds the pages, so a child sees the same ones.
-        let hidden = Node { path: "", data: 0, size: 0, cap: 0, mode: 0x8180, link: "", ram: true, made: false, gone: true, mtime: 0 }
+        let hidden = Node { path: "", data: 0, size: 0, cap: 0, mode: 0x8180, link: "", ram: true, made: false, gone: true, mtime: 0, uid: 0, gid: 0 }
         back = p.disk.free.pop() ?? NONE
         if back == NONE {
             back = p.disk.nodes.len()
@@ -808,15 +836,21 @@ fn open(mut p: Proc, raw: str, how: u64, mode: u64) -> u64 needs { Hw, std.Unsaf
         return new_fd(mut p, 0, Fd { kind: .Console, node: 0, pos: 0, flags: how, text: "", cell: NONE, cloexec: false })
     }
     if path == "/dev/null" { return new_fd(mut p, 0, Fd { kind: .Sink, node: 0, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 }) }
+    // /dev/zero reads as zeros for ever (node 2).
+    if path == "/dev/zero" { return new_fd(mut p, 0, Fd { kind: .Sink, node: 2, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 }) }
     if path == "/dev/urandom" || path == "/dev/random" { return new_fd(mut p, 0, Fd { kind: .Sink, node: 1, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 }) }
     if !p.disk.index.contains(path) && made_up(p, path) is .Some(text) {
         let kind: Kind = if how & 3 == 0 { .Text } else { .Sink }
         return new_fd(mut p, 0, Fd { kind, node: 0, pos: 0, flags: how, text, cell: NONE, cloexec: how & 0x80000 != 0 })
     }
     let writes = how & 3 != 0
+    if !may_reach(p, path) { return fault_code(EACCES) }
     match p.disk.index.lookup(path) {
         .Some(n) => {
             if how & 0xC0 == 0xC0 { return fault_code(EEXIST) }
+            // The file's mode decides, for anyone but root: reading, writing, cutting it short.
+            let want = (if how & 3 != 1 { 4 } else { 0 }) | (if writes || how & 0x200 != 0 { 2 } else { 0 })
+            if how & 0x200000 == 0 && !may(p, n, want) { return fault_code(EACCES) }
             // A socket's file is only a name to connect to.
             if p.disk.nodes[n].mode & 0xF000 == 0xC000 && how & 0x200000 == 0 { return fault_code(ENXIO) }
             let folder = is_dir(p.disk, n)
@@ -831,8 +865,10 @@ fn open(mut p: Proc, raw: str, how: u64, mode: u64) -> u64 needs { Hw, std.Unsaf
         },
         .None => {
             if how & 0x40 == 0 { return fault_code(ENOENT) }
+            if !may_alter(p, path, NONE) { return fault_code(EACCES) }
             let n = disk_create(mut p.disk, path, 0x8000 | (mode & 0xFFF & ~p.mask), "")
             if n >> 63 == 1 { return n }
+            own(mut p, n)
             new_fd(mut p, 0, Fd { kind: .File, node: n, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 })
         },
     }
@@ -880,8 +916,9 @@ fn read_fd(mut p: Proc, fd: u64, at: u64, len: u64, from: u64) -> u64 needs { Hw
         },
         .Sink => {
             // /dev/urandom and /dev/random (node 1) give random bytes; /dev/null gives end of file.
-            if p.fds[fd].node != 1 { return 0 }
+            if p.fds[fd].node == 0 { return 0 }
             let n = least(len, 1048576)
+            if p.fds[fd].node == 2 { return if zero(mut p, at, n) { n } else { fault_code(EFAULT) } }
             if !ready(mut p, at, n, true) { return fault_code(EFAULT) }
             let rnd = 0u64
             for i in 0..n {
@@ -969,12 +1006,23 @@ fn put_stat(mut p: Proc, at: u64, mode: u64, size: u64, ino: u64, time: u64, wid
     0
 }
 
+/// Writes a file's owner into a stat (or statx) that put_stat just filled.
+fn put_owner(at: u64, wide: bool, uid: u64, gid: u64) needs { std.Unsafe } {
+    poke32(at + (if wide { 20 } else { 28 }), uid.to_u32())
+    poke32(at + (if wide { 24 } else { 32 }), gid.to_u32())
+}
+
 fn stat_path(mut p: Proc, raw: str, at: u64, follow: bool, wide: bool) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, follow)
-    if p.disk.index.lookup(path) is .Some(n) { return put_stat(mut p, at, p.disk.nodes[n].mode, p.disk.nodes[n].size, n + 2, p.disk.nodes[n].mtime, wide) }
+    if !may_reach(p, path) { return fault_code(EACCES) }
+    if p.disk.index.lookup(path) is .Some(n) {
+        let r = put_stat(mut p, at, p.disk.nodes[n].mode, p.disk.nodes[n].size, n + 2, p.disk.nodes[n].mtime, wide)
+        if r == 0 { put_owner(at, wide, p.disk.nodes[n].uid, p.disk.nodes[n].gid) }
+        return r
+    }
     if made_up(p, path) is .Some(_) { return put_stat(mut p, at, 0x8124, 0, 9000, p.boot_time, wide) }
-    if path == "/dev/null" || path == "/dev/tty" || path == "/dev/console" || path == "/dev/urandom" || path == "/dev/random" || path == "/dev/ptmx" {
+    if path == "/dev/null" || path == "/dev/tty" || path == "/dev/console" || path == "/dev/urandom" || path == "/dev/random" || path == "/dev/zero" || path == "/dev/ptmx" {
         let ino: u64 = if path == "/dev/null" { 9001 } else if path == "/dev/tty" { 9008 } else if path == "/dev/console" { 9005 } else if path == "/dev/ptmx" { 9007 } else { 9006 }
         return put_stat(mut p, at, 0x21B6, 0, ino, p.boot_time, wide)
     }
@@ -988,7 +1036,9 @@ fn stat_fd(mut p: Proc, fd: u64, at: u64, wide: bool) -> u64 needs { Hw, std.Uns
     match p.fds[fd].kind {
         .File | .Dir => {
             let n = p.fds[fd].node
-            put_stat(mut p, at, p.disk.nodes[n].mode, p.disk.nodes[n].size, n + 2, p.disk.nodes[n].mtime, wide)
+            let r = put_stat(mut p, at, p.disk.nodes[n].mode, p.disk.nodes[n].size, n + 2, p.disk.nodes[n].mtime, wide)
+            if r == 0 { put_owner(at, wide, p.disk.nodes[n].uid, p.disk.nodes[n].gid) }
+            r
         },
         .Console => put_stat(mut p, at, 0x21B6, 0, 9005, p.boot_time, wide),
         .Sink => put_stat(mut p, at, 0x21B6, 0, if p.fds[fd].node == 1 { 9006 } else { 9001 }, p.boot_time, wide),
@@ -1053,6 +1103,7 @@ fn terminal_ioctl(mut p: Proc, con: Con, fd: u64, what: u64, at: u64) -> u64 nee
         0x540E => {
             if p.tasks[p.task].sid != p.tasks[p.task].pid { return fault_code(EPERM) }
             // Another session has it: only asking with 1 takes it away, as root may on Linux.
+            if at == 1 && euid(p) != 0 { return fault_code(EPERM) }
             if at != 1 && p.main != NONE && p.tasks[p.main].ctty == 0 && p.tasks[p.main].sid != p.tasks[p.task].sid { return fault_code(EPERM) }
             p.tasks[p.task].ctty = 0
             p.fg = p.tasks[p.task].pgid
@@ -1287,6 +1338,8 @@ fn remove(mut p: Proc, raw: str, folder: bool) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, false)
     let .Some(n) = p.disk.index.lookup(path) else { return fault_code(ENOENT) }
+    // Whether the caller may is asked before what is there is told.
+    if !may_alter(p, path, n) { return fault_code(EACCES) }
     if folder {
         if !is_dir(p.disk, n) { return fault_code(ENOTDIR) }
         if path == "/" { return fault_code(16) }
@@ -1303,6 +1356,9 @@ fn rename(mut p: Proc, old_raw: str, new_raw: str) -> u64 needs { Hw, std.Unsafe
     if old_raw.is_empty() || new_raw.is_empty() { return fault_code(ENOENT) }
     let old = resolve(p, old_raw, false)
     let new = resolve(p, new_raw, false)
+    let moved = p.disk.index.lookup(old) ?? NONE
+    let over = p.disk.index.lookup(new) ?? NONE
+    if moved != NONE && (!may_alter(p, old, moved) || !may_alter(p, new, over)) { return fault_code(EACCES) }
     let victim = NONE
     let r = disk_rename(mut p.disk, old, new, mut victim)
     if victim != NONE && !in_use(p, victim) { disk_reap(mut p.disk, victim) }
@@ -1317,7 +1373,9 @@ fn rename(mut p: Proc, old_raw: str, new_raw: str) -> u64 needs { Hw, std.Unsafe
 fn create(mut p: Proc, raw: str, mode: u64, link: str) -> u64 needs { Hw } {
     if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, false)
+    if !p.disk.index.contains(path) && !may_alter(p, path, NONE) { return fault_code(EACCES) }
     let n = disk_create(mut p.disk, path, mode, link)
+    own(mut p, n)
     if n >> 63 == 1 { n } else { 0 }
 }
 
@@ -1339,7 +1397,8 @@ fn stat_fs(mut p: Proc, at: u64) -> u64 needs { Hw, std.Unsafe } {
 fn exists(p: Proc, raw: str) -> u64 needs { Hw } {
     if raw.is_empty() { return fault_code(ENOENT) }
     let path = resolve(p, raw, true)
-    if p.disk.index.contains(path) || path == "/dev/null" || path == "/dev/tty" || path == "/dev/console" || path == "/dev/urandom" || path == "/dev/random" || path == "/dev/ptmx" || path == "/dev/pts" || path == "/dev" || pty_named(p, path) != NONE || made_up(p, path) is .Some(_) { 0 } else { fault_code(ENOENT) }
+    if !may_reach(p, path) { return fault_code(EACCES) }
+    if p.disk.index.contains(path) || path == "/dev/null" || path == "/dev/tty" || path == "/dev/console" || path == "/dev/urandom" || path == "/dev/random" || path == "/dev/zero" || path == "/dev/ptmx" || path == "/dev/pts" || path == "/dev" || pty_named(p, path) != NONE || made_up(p, path) is .Some(_) { 0 } else { fault_code(ENOENT) }
 }
 
 /// A send on a local socket: like write, except MSG_NOSIGNAL (0x4000) asks for no SIGPIPE.
@@ -1500,9 +1559,14 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         130 => sig_suspend(mut p, a),
         131 => sig_altstack(mut p, a, b),
         127 => if store(mut p, a, p.threads[p.cur].pending & p.threads[p.cur].mask) { 0 } else { fault_code(EFAULT) },
-        62 => signal_to(mut p, if a & 0x80000000 != 0 { a | 0xFFFFFFFF00000000 } else { a & 0xFFFFFFFF }, 0, b, true),
-        200 => signal_to(mut p, 0, a & 0xFFFFFFFF, b, false),
-        234 => signal_to(mut p, a & 0xFFFFFFFF, b & 0xFFFFFFFF, c, false),
+        62 | 200 | 234 => {
+            p.asking = true
+            let r = if n == 62 { signal_to(mut p, if a & 0x80000000 != 0 { a | 0xFFFFFFFF00000000 } else { a & 0xFFFFFFFF }, 0, b, true) }
+                    else if n == 200 { signal_to(mut p, 0, a & 0xFFFFFFFF, b, false) }
+                    else { signal_to(mut p, a & 0xFFFFFFFF, b & 0xFFFFFFFF, c, false) }
+            p.asking = false
+            r
+        },
         16 => terminal_ioctl(mut p, con, a, b & 0xFFFFFFFF, c),
         17 => read_fd(mut p, a, b, c, d),
         19 | 20 | 295 | 296 | 327 | 328 => {
@@ -1524,6 +1588,9 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         21 => {
             let path = load_text(mut p, a)
+            let full = resolve(p, path, true)
+            let want = b & 7
+            if want != 0 && p.disk.index.lookup(full) is .Some(node) && !may(p, node, want) { return fault_code(EACCES) }
             exists(p, path)
         },
         26 | 27 => {
@@ -1629,8 +1696,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         // 221 is fadvise64: only a hint.
         // 73 is flock: one program at a time runs here, and whole-file locks between its processes are not kept.
-        // 122 and 123 are setfsuid and setfsgid: everyone is root.
-        157 | 273 | 221 | 73 | 122 | 123 => 0,
+        157 | 273 | 221 | 73 => 0,
         280 => {
             // utimensat: only the modification time is kept. No path means the open file `a`.
             let n2 = NONE
@@ -1642,6 +1708,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 let .Some(found) = p.disk.index.lookup(resolve(p, path, d & 0x100 == 0)) else { return exists(p, path) }
                 n2 = found
             }
+            if euid(p) != 0 && p.disk.nodes[n2].uid != euid(p) && !may(p, n2, 2) { return fault_code(EACCES) }
             let when = now_secs(p.disk)
             if c != 0 {
                 if !ready(mut p, c, 32, false) { return fault_code(EFAULT) }
@@ -1676,6 +1743,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             let .Some(node) = p.disk.index.lookup(full) else { return fault_code(ENOENT) }
             if is_dir(p.disk, node) { return fault_code(EISDIR) }
             if b >> 63 == 1 { return fault_code(EINVAL) }
+            if !may_reach(p, full) || !may(p, node, 2) { return fault_code(EACCES) }
             disk_resize(mut p.disk, node, b)
         },
         77 | 285 => {
@@ -1738,6 +1806,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             let path = if n == 90 { load_text(mut p, a) } else { at_path(mut p, a, b) }
             let bits = if n == 90 { b } else { c }
             let .Some(node) = p.disk.index.lookup(resolve(p, path, true)) else { return exists(p, path) }
+            // Only the owner, or root, changes a file's mode.
+            if euid(p) != 0 && p.disk.nodes[node].uid != euid(p) { return fault_code(EPERM) }
             p.disk.nodes[node].mode = (p.disk.nodes[node].mode & 0xF000) | (bits & 0xFFF)
             p.disk.changes += 1
             0
@@ -1745,24 +1815,30 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         91 => {
             if !fd_ok(p, a) { return fault_code(EBADF) }
             let file = match p.fds[a].kind { .File | .Dir => true, _ => false }
+            if file && euid(p) != 0 && p.disk.nodes[p.fds[a].node].uid != euid(p) { return fault_code(EPERM) }
             if file {
                 p.disk.nodes[p.fds[a].node].mode = (p.disk.nodes[p.fds[a].node].mode & 0xF000) | (b & 0xFFF)
                 p.disk.changes += 1
             }
             0
         },
-        92 | 94 | 132 | 235 => {
-            let path = load_text(mut p, a)
-            exists(p, path)
+        92 | 94 | 260 => {
+            // chown, lchown, fchownat: root gives a file to a user and a group.
+            let path = if n == 260 { at_path(mut p, a, b) } else { load_text(mut p, a) }
+            let .Some(node) = p.disk.index.lookup(resolve(p, path, n == 92)) else { return exists(p, path) }
+            chown(mut p, node, if n == 260 { c } else { b }, if n == 260 { d } else { c })
         },
-        93 => if fd_ok(p, a) { 0 } else { fault_code(EBADF) },
-        260 => {
-            let path = at_path(mut p, a, b)
+        93 => {
+            if !fd_ok(p, a) { return fault_code(EBADF) }
+            match p.fds[a].kind { .File | .Dir => chown(mut p, p.fds[a].node, b, c), _ => 0 }
+        },
+        132 | 235 => {
+            let path = load_text(mut p, a)
             exists(p, path)
         },
         137 | 138 => stat_fs(mut p, b),
         79 => {
-            let s = "${p.cwd}\x00"
+            let s = "${seen(p, p.cwd)}\x00"
             if b < s.len() { return fault_code(34) }
             if store_text(mut p, a, s) { s.len() } else { fault_code(EFAULT) }
         },
@@ -1772,6 +1848,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             let to = resolve(p, path, true)
             let .Some(i) = p.disk.index.lookup(to) else { return fault_code(ENOENT) }
             if p.disk.nodes[i].mode & 0xF000 != 0x4000 { return fault_code(ENOTDIR) }
+            if !may_reach(p, to) || !may(p, i, 1) { return fault_code(EACCES) }
             p.cwd = to
             0
         },
@@ -1794,7 +1871,11 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             poke32(a + 104, 1)
             0
         },
-        102 | 104 | 107 | 108 => 0,
+        102 | 104 | 105 | 106 | 107 | 108 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 120 | 122 | 123 => ids_call(mut p, n, a, b, c),
+        161 => {
+            let path = load_text(mut p, a)
+            chroot(mut p, path)
+        },
         111 => p.tasks[p.task].pgid,
         121 | 124 => {
             // getpgid and getsid of a process, 0 meaning the caller.
@@ -1915,6 +1996,9 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         269 | 439 => {
             let path = at_path(mut p, a, b)
+            let full = resolve(p, path, true)
+            let want = c & 7
+            if want != 0 && p.disk.index.lookup(full) is .Some(node) && !may(p, node, want) { return fault_code(EACCES) }
             exists(p, path)
         },
         284 | 290 => {
@@ -2114,11 +2198,11 @@ fn path_of(mut p: Proc, n: u64, a: u64, b: u64) -> str needs { Hw, std.Unsafe } 
 /// `trace`: 0 quiet, 1 every system call, 2 only the ones that failed.
 /// The one place Linux programs live. It is made once, at boot; programs come and go inside it, and those
 /// left running in the background (a tmux server, say) stay while the prompt waits.
-fn new_proc(move disk: Disk, move net: Net, move keep: Keep) -> Proc needs { Hw } {
+fn new_proc(move disk: Disk, move net: Net, move keep: Keep) -> Proc needs { Hw, std.Unsafe } {
     let p = Proc {
         ctx: 0, threads: [], cur: 0, next_tid: 100, yielded: false, line: [], eof: false, vmas: [], fds: [], disk: move disk, net: move net, keep: move keep, ptys: [], objs: [], tasks: [], spaces: [], task: 0, space: NONE, fg: 100, cells: [], cell_refs: [], acts: [], breaks: [], tty_gen: 0, warned: [], exe: "", cwd: "/root", mask: 0x12,
         brk_base: 0, brk: 0, top: 0x500000000000, alive: false, code: 0, trace: false, errors: false, only: [], raw: false, escape: 0, typed: [],
-        calls: 0, faults: 0, boot_time: 0, main: NONE, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, vmin: 1, vtime: 0,
+        calls: 0, faults: 0, boot_time: 0, main: NONE, words: boot_words(), asking: false, rr_start: 0, rr_stuck: 0, rr_polled: 0, escaped: false, rows: 0, cols: 0, unanswered: 0, vmin: 1, vtime: 0,
     }
     p.boot_time = p.disk.boot
     p
@@ -2260,7 +2344,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     }
     let pid = p.next_tid
     p.next_tid += 1
-    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0 }
+    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "" }
     // Any free place but the one whose things are loaded right now: switching away must put those back there.
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && i != p.task && k == NONE { k = i } }

@@ -298,7 +298,7 @@ fn help(mut con: Con) needs { Hw, std.Unsafe } {
         ("about", "what is this thing"), ("ls", "list files in your home folder (kept in memory)"),
         ("write F TEXT", "save TEXT to file F"), ("cat F", "show file F"), ("rm F", "delete file F"),
         ("programs", "list Linux programs you can run"), ("trace PROGRAM", "run one, showing its system calls"), ("errors PROGRAM", "run one, showing only the calls that failed"),
-        ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("keep", "the drive that keeps files; keep format wipes it"), ("ps", "programs still running"), ("kill PID", "stop one"),
+        ("echo TEXT", "say it back"), ("mem", "memory use"), ("df", "space used by written files"), ("keep", "the drive that keeps files; keep format wipes it"), ("ps", "programs still running"), ("kill PID", "stop one; kill all stops every one"),
         ("size", "ask the terminal its size"), ("missing", "system calls programs wanted and did not get"), ("net", "network card and address"), ("cpu", "processor"),
         ("primes N", "count primes below N"), ("drip", "blood runs down the screen"),
         ("selftest", "check Blood's runtime on bare metal"), ("trap", "crash on purpose, and recover"),
@@ -480,8 +480,15 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             }
         },
         "kill" => {
+            if rest == "all" {
+                // Everything still running, whoever it is.
+                let pids: Vec<u64> = []
+                for t in sh.p.tasks { if t.used && !t.zombie { pids.push(t.pid) } }
+                for pid in pids { let _ = signal_to(mut sh.p, pid, 0, 9, true) }
+                return
+            }
             let pid = std.num.parse_u64(rest) catch { _ => 0 }
-            if pid == 0 { print(mut con, "usage: kill PID (ps lists them)\n") }
+            if pid == 0 { print(mut con, "usage: kill PID, or kill all (ps lists them)\n") }
             else if signal_to(mut sh.p, pid, 0, 9, true) != 0 { print(mut con, "no process $pid\n") }
         },
         "missing" => {

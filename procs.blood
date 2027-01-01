@@ -33,6 +33,14 @@ struct Task {
     every: u64
     /// The controlling terminal: 0 the console, N + 1 virtual terminal N, NONE for none.
     ctty: u64
+    /// Real, effective and saved user and group, and the folder it is shut into ("" for none). See users.blood.
+    ruid: u64
+    euid: u64
+    suid: u64
+    rgid: u64
+    egid: u64
+    sgid: u64
+    root: str
 }
 
 fn closed_fd() -> Fd { Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "", cell: NONE, cloexec: false } }
@@ -213,7 +221,7 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     for a in p.acts { acts.push(a) }
     let child = Task {
         used: true, pid, ppid: p.tasks[me].pid, pgid: p.tasks[me].pgid, sid: p.tasks[me].sid, space: s, fds: move fds,
-        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0, ctty: p.tasks[me].ctty,
+        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0, ctty: p.tasks[me].ctty, ruid: p.tasks[me].ruid, euid: p.tasks[me].euid, suid: p.tasks[me].suid, rgid: p.tasks[me].rgid, egid: p.tasks[me].egid, sgid: p.tasks[me].sgid, root: p.tasks[me].root.clone(),
     }
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && k == NONE { k = i } }
@@ -420,7 +428,7 @@ fn execve(mut p: Proc, mut con: Con, path_at: u64, argv_at: u64, envp_at: u64) -
         if hop == 4 { return fault_code(40) }
         let .Some(node) = p.disk.index.lookup(full) else { return fault_code(ENOENT) }
         let mode = p.disk.nodes[node].mode
-        if mode & 0xF000 != 0x8000 || mode & 0x49 == 0 { return fault_code(EACCES) }
+        if mode & 0xF000 != 0x8000 || mode & 0x49 == 0 || !may_reach(p, full) || !may(p, node, 1) { return fault_code(EACCES) }
         let data = p.disk.nodes[node].data
         let size = p.disk.nodes[node].size
         if size >= 2 && peek8(data) == '#' && peek8(data + 1) == '!' {
@@ -496,11 +504,16 @@ fn execve(mut p: Proc, mut con: Con, path_at: u64, argv_at: u64, envp_at: u64) -
 fn signal_to(mut p: Proc, pid: u64, tid: u64, sig: u64, whole: bool) -> u64 {
     if sig > 64 { return fault_code(EINVAL) }
     let found = false
+    let denied = false
     if !whole {
         if tid == 0 || tid >> 63 == 1 { return fault_code(EINVAL) }
         for i in 0..p.threads.len() {
             if p.threads[i].state == 3 || p.threads[i].tid != tid { continue }
             if pid != 0 && p.tasks[p.threads[i].task].pid != pid { continue }
+            if p.asking && !may_signal(p, p.threads[i].task) {
+                denied = true
+                continue
+            }
             found = true
             if sig != 0 { p.threads[i].pending = p.threads[i].pending | sig_bit(sig) }
         }
@@ -511,6 +524,10 @@ fn signal_to(mut p: Proc, pid: u64, tid: u64, sig: u64, whole: bool) -> u64 {
             if !p.tasks[k].used { continue }
             let hit = if pid == NONE { k != p.task } else if group != 0 { p.tasks[k].pgid == group } else { p.tasks[k].pid == pid }
             if !hit { continue }
+            if p.asking && !may_signal(p, k) {
+                denied = true
+                continue
+            }
             found = true
             if sig == 0 || p.tasks[k].zombie { continue }
             // Any thread of the process may take it: prefer one that is not blocking it.
@@ -522,7 +539,7 @@ fn signal_to(mut p: Proc, pid: u64, tid: u64, sig: u64, whole: bool) -> u64 {
             if to != NONE { p.threads[to].pending = p.threads[to].pending | sig_bit(sig) }
         }
     }
-    if !found { return fault_code(ESRCH) }
+    if !found { return fault_code(if denied { EPERM } else { ESRCH }) }
     if sig != 0 { p.yielded = true }
     0
 }
