@@ -15,6 +15,8 @@ if [ -n "$BB" ]; then
   for a in sh ls stty cat uname date sleep head tail wc grep find env id pwd vi echo mkdir rm cp mv touch true false sed sort tr which \
            seq basename dirname cut tee xargs awk diff du printf expr test yes more less nl od hexdump md5sum sha256sum tar gzip gunzip \
            uniq rev tac stat ln chmod readlink realpath mktemp dd hostname whoami nproc rmdir cmp fold paste split tty sync; do set -- "$@" /bin/$a=@busybox; done
+  # Nearly every script npm or pip installs starts with "#!/usr/bin/env node" or the like.
+  set -- "$@" /usr/bin/env=@/bin/busybox
 else
   echo "no busybox here (sudo apt install busybox-static), skipping it"
 fi
@@ -73,6 +75,7 @@ if is_elf "$PY"; then
   LIB=$("$PY" -c 'import sysconfig; print(sysconfig.get_path("stdlib"))' 2>/dev/null || true)
   if [ -d "$LIB" ]; then
     set -- "$@" /bin/python3="$PY" "$PY=$PY"
+    [ "$PY" = /usr/bin/python3 ] || set -- "$@" /usr/bin/python3=@/bin/python3
     for f in $(find "$LIB" -type f ! -name '* *' ! -path '*/test/*' ! -path '*/tests/*' ! -path '*/__pycache__/*' ! -path '*/idlelib/*' \
                ! -path '*/tkinter/*' ! -path '*/turtledemo/*' ! -path '*/lib2to3/*' ! -path '*/config-*' \
                ! -path '*/dist-packages/*' ! -path '*/site-packages/*'); do set -- "$@" "$f=$f"; done

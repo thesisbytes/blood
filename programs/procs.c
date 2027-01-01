@@ -3,6 +3,7 @@
 // Every signal here goes to a child this program made itself, never to another process.
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -220,6 +221,9 @@ int main(int argc, char **argv) {
     }
     check("300 vfork children", okc == 300);
 
+    // Scheduling: the ordinary kind, for everyone; the real-time kind is refused or not asked for.
+    { int how = -1; struct sched_param sp = {9}; int r = pthread_getschedparam(pthread_self(), &how, &sp);
+      check("how this thread is scheduled", r == 0 && how == SCHED_OTHER && sp.sched_priority == 0 && sched_get_priority_max(SCHED_FIFO) == 99 && sched_getscheduler(999999) == -1 && errno == ESRCH); }
     printf("procs: %d/%d passed\n", total - bad, total);
     return bad != 0;
 }

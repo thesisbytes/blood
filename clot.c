@@ -117,6 +117,7 @@ static void *pages(u64 k,u8 tag){ if(!k||k>pg_n) return 0;
   for(int pass=0;pass<2;pass++) for(u64 i=pass?0:pg_hint,run=0;i<pg_n;i++){ run=pg_map[i]?0:run+1;
     if(run==k){ u64 s=i+1-k; memset(pg_map+s,tag,k); pg_hint=i+1; heap_used+=k*4096; void*q=(void*)(pg_base+s*4096); memset(q,0,k*4096); return q; } }
   return 0; }
+void hw_outl(u16 p,u32 v); u32 hw_inl(u16 p);
 // ---- Starting afresh after a trap ----
 // Nothing the trapped kernel had on its heap is needed by the next one, and after running out of memory there is no room
 // to start beside it. So just before the first start a picture is taken of everything Blood and its runtime can have
@@ -135,8 +136,14 @@ static void snap_take(void){
   memcpy(snap_heap,heap,snap_len); memcpy(snap_rt,__rt_data,d); memcpy(snap_rt+d,__rt_bss,b);
   for(u64 i=0,k=0;i<pg_n&&k<snap_pgs;i++) if(pg_map[i]&&pg_map[i]!=3) memcpy(snap_pg+4096*k++,(void*)(pg_base+i*4096),4096);
   memcpy(snap_map,pg_map,pg_n); snap_used=heap_used; snap_mine=heap_mine; }
+// The network card and the keep drive still know pages of the old kernel, and a packet arriving now would be written into
+// memory that is free again. So they are switched off first; the new kernel sets them up. Not the console (1003).
+static void dma_off(void){
+  for(u32 dev=0;dev<32;dev++){ hw_outl(0xCF8,0x80000000|dev<<11); u32 id=hw_inl(0xCFC); if(id!=0x10001AF4&&id!=0x10011AF4) continue;
+    hw_outl(0xCF8,0x80000000|dev<<11|0x10); u32 bar=hw_inl(0xCFC); if(bar&1) outb((bar&0xFFFC)+0x12,0); } }
 static void snap_back(void){
   if(!snap_heap) return;
+  dma_off();
   u64 fl; __asm__ volatile("pushfq; pop %0; cli":"=r"(fl));
   // No program is left: its half of the address space goes first, its pages with everything else below.
   for(int i=0;i<192;i++) pml4[i]=0;
