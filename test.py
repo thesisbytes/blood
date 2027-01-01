@@ -7,7 +7,7 @@ PASTE = b"abcDEF0123456789-_" * 12
 # ACCEL=kvm ./test.py runs everything with hardware acceleration instead of plain emulation.
 ACCEL = ["-accel", "kvm", "-cpu", "host"] if os.environ.get("ACCEL") == "kvm" else ["-cpu", "max"]
 # How long one step may take. Plain emulation on a warm laptop needs minutes where KVM needs seconds.
-LONG = 120 if os.environ.get("ACCEL") == "kvm" else 400
+LONG = int(os.environ.get("LONG", "120" if os.environ.get("ACCEL") == "kvm" else "400"))    # LONG=1500 ./test.py on a busy machine
 
 def boot(name, args, mem, steps, shots=None, keyboard=False):
     if os.environ.get("ONLY", name) != name: return True    # ONLY=LINUX ./test.py runs one part (KEEP always runs)
