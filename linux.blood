@@ -427,6 +427,7 @@ fn made_up(p: Proc, path: str) -> Option<str> needs { Hw, std.Unsafe } {
         "/proc/meminfo" => .Some("MemTotal: ${Hw.info(6) / 1024} kB\nMemFree: ${(Hw.info(6) - Hw.info(7)) / 1024} kB\nMemAvailable: ${(Hw.info(6) - Hw.info(7)) / 1024} kB\nBuffers: 0 kB\nCached: ${p.disk.used / 1024} kB\nShmem: 0 kB\nSReclaimable: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n"),
         // One file system, in memory: what `df` looks up before it asks how full it is.
         "/proc/mounts" | "/etc/mtab" | "/proc/self/mounts" => .Some("bloodfs / bloodfs rw 0 0\n"),
+        "/proc/services" => .Some(""),
         "/proc/loadavg" => {
             let live = 0u64
             for t in p.tasks { if t.used && !t.zombie { live += 1 } }
@@ -568,6 +569,12 @@ fn touch(mut p: Proc, va: u64, write: bool, run: bool) -> bool needs { Hw, std.U
             if peek64(next) & 1 == 0 { poke64(next, (data + pos + k * PAGE - KBASE) | flags(v.prot, false)) }
         }
         return true
+    }
+    // A page of its own. For a service with a memory limit this is where the limit holds whatever was asked for before.
+    if p.task < p.tasks.len() && p.tasks[p.task].svc != 0 && p.tasks[p.task].svc <= p.services.len() && p.services[p.tasks[p.task].svc - 1].memory != 0 {
+        let i = p.tasks[p.task].svc - 1
+        if svc_pages(mut p, i) * PAGE >= p.services[i].memory { return false }
+        p.services[i].mem_pages += 1
     }
     let fresh = Hw.pages(1)
     if fresh == 0 { return false }
@@ -1106,6 +1113,14 @@ fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Uns
     let named = asked & 0x200000 != 0
     let how = if named { asked & 0x2B0000 } else { asked }
     let path = resolve(p, raw, true)
+    // /proc/services: how a program asks what the prompt's `services` and `service` do. Root's alone. Opened for
+    // reading it is the list. Opened for reading and writing, a line "NAME stop" (or start, restart) written to it is
+    // carried out, and what the prompt would have said can then be read from the same open file.
+    if path == "/proc/services" {
+        if euid(p) != 0 { return fault_code(EACCES) }
+        if how & 3 == 0 { return new_fd(mut p, 0, Fd { kind: .Text, node: 0, pos: 0, flags: how, text: services_text(p), cell: NONE, cloexec: how & 0x80000 != 0 }) }
+        return new_fd(mut p, 0, Fd { kind: .Text, node: 7, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 })
+    }
     // /proc/PID and /proc/PID/fd are folders that exist only as answers: opened for reading, they list what they hold.
     if path.starts_with("/proc/") && !p.disk.index.contains(path) {
         let behind = ""
@@ -1296,6 +1311,35 @@ fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, from: u64) ->
         .Net => net_write(mut p, fd, at, len, 0, 0, 0),
         .Event => counter_write(mut p, fd, at, len),
         .Sink => len,
+        .Text => {
+            // Only /proc/services takes writing: one short line of plain text, from root, also if the open file was handed on.
+            if p.fds[fd].node != 7 { return fault_code(EBADF) }
+            if euid(p) != 0 { return fault_code(EACCES) }
+            if len == 0 || len > 256 { return fault_code(EINVAL) }
+            if !ready(mut p, at, len, false) { return fault_code(EFAULT) }
+            for i in 0..len {
+                let b = peek8(at + i)
+                if (b < 0x20 && b != '\n') || b > 0x7E { return fault_code(EINVAL) }
+            }
+            let line = text_at(at, len).trim()
+            let cut = line.find(" ") ?? line.len()
+            // Starting a service makes another process the running one for a moment: afterwards the caller is put back exactly.
+            let me = p.task
+            let cur = p.cur
+            let ctx = p.ctx
+            let said = if line.is_empty() { services_text(p) } else { service_do(mut p, mut con, line[0..cut].clone(), line[cut..line.len()].trim()) }
+            if p.task != me { switch_task(mut p, me) }
+            p.cur = cur
+            p.ctx = ctx
+            // The answer is for the open file, so for every number this process has for it (a shell writes through a copy).
+            let cell = p.fds[fd].cell
+            for i in 0..p.fds.len() {
+                let same = match p.fds[i].kind { .Text => p.fds[i].node == 7 && p.fds[i].cell == cell, _ => false }
+                if same { p.fds[i].text = said.clone() }
+            }
+            if cell != NONE { p.cells[cell] = 0 }
+            len
+        },
         _ => fault_code(EBADF),
     }
 }
@@ -2023,6 +2067,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             to
         },
         9 => {
+            // Memory that can be used at once counts against a service's limit when it is asked for.
+            if c & 7 != 0 && b < KBASE && !svc_room(mut p, mut con, page_up(b)) { return fault_code(ENOMEM) }
             if d & 0x20 != 0 { return map(mut p, a, b, c & 7, d, NONE, 0) }
             let fd = e & 0xFFFFFFFF
             if !fd_ok(p, fd) { return fault_code(EBADF) }
@@ -2053,6 +2099,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if a >= p.brk_base && a < p.brk_base + 0x40000000 {
                 let old = page_up(p.brk)
                 let new = page_up(a)
+                if new > old && !svc_room(mut p, mut con, new - old) { return p.brk }
                 if new > old { let _ = map(mut p, old, new - old, 3, 0x10, NONE, 0) }
                 if new < old { unmap(mut p, new, old) }
                 p.brk = a

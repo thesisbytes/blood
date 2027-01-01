@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 static void on_term(int s) { (void)s; write(1, "svc: asked to end\n", 18); _exit(0); }
@@ -23,6 +24,36 @@ static int listen_on(int port) { int s = socket(AF_INET, SOCK_STREAM, 0); struct
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0); signal(SIGTERM, on_term);
     const char *mode = argc > 1 ? argv[1] : "";
+    if (!strcmp(mode, "ask") || !strcmp(mode, "stopself")) {   // asks the kernel as `service` does, through /proc/services
+        char line[300], said[4000]; snprintf(line, sizeof line, "%s %s\n", !strcmp(mode, "stopself") ? "self" : argc > 2 ? argv[2] : "", !strcmp(mode, "stopself") ? "stop" : argc > 3 ? argv[3] : "");
+        int f = open("/proc/services", argc > 2 || !strcmp(mode, "stopself") ? O_RDWR : O_RDONLY); if (f < 0) { printf("svc: cannot ask (errno %d)\n", errno); return 1; }
+        if ((argc > 2 || !strcmp(mode, "stopself")) && write(f, line, strlen(line)) < 0) { printf("svc: asking failed (errno %d)\n", errno); return 1; }
+        long n = read(f, said, sizeof said - 1); if (n > 0) write(1, said, n);
+        if (!strcmp(mode, "stopself")) for (;;) sleep(1);
+        return 0;
+    }
+    if (!strcmp(mode, "ask2")) {   // two at once
+        for (int i = 0; i < 2; i++) if (fork() == 0) { int f = open("/proc/services", O_RDWR); char b[200]; _exit(f < 0 || write(f, "stay restart\n", 13) != 13 || read(f, b, sizeof b) <= 0); }
+        int a, b; wait(&a); wait(&b); printf("svc: two asked, %s\n", a == 0 && b == 0 ? "both answered" : "ONE FAILED"); return 0;
+    }
+    if (!strcmp(mode, "attack")) {   // who may not ask, and what may not be asked
+        static char big[100000]; memset(big, 'a', sizeof big); int f = open("/proc/services", O_RDWR);
+        int longer = write(f, big, sizeof big) == -1 && errno == EINVAL, odd = write(f, "st\001ay stop\n", 12) == -1 && errno == EINVAL;
+        int none = write(f, "nothere stop\n", 13) == 13; char said[200] = ""; read(f, said, sizeof said - 1);
+        setgid(65534); setuid(65534);
+        int dropped = write(f, "stay stop\n", 10) == -1 && errno == EACCES, shut = open("/proc/services", O_RDWR) == -1 && errno == EACCES, look = open("/proc/services", O_RDONLY) == -1 && errno == EACCES;
+        printf("svc: a long line %s, odd bytes %s, a name that is none: %.15s, root given up %s, not root %s, not even the list %s\n", longer ? "refused" : "TAKEN", odd ? "refused" : "TAKEN",
+               none ? said : "NOT ANSWERED", dropped ? "refused" : "TAKEN", shut ? "refused" : "TAKEN", look ? "refused" : "SHOWN"); return 0;
+    }
+    if (!strcmp(mode, "eat")) {   // takes memory a megabyte at a time and uses it, until it is told no; then says how much it got, and stays
+        int got = 0; for (; got < 400; got++) { char *b = malloc(1 << 20); if (!b) break; memset(b, 'e', 1 << 20); }
+        printf("svc: ate %d MB, then %s\n", got, got < 400 ? "was told no" : "NOBODY STOPPED IT"); for (;;) sleep(60);
+    }
+    if (!strcmp(mode, "count") && argc > 3) {   // how many lines of NAME's log have WORD in them: "few" below 3, "many" from 3
+        char a[128], line[2000]; snprintf(a, sizeof a, "/var/log/%s.log", argv[2]); FILE *f = fopen(a, "r"); int n = 0;
+        while (f && fgets(line, sizeof line, f)) if (strstr(line, argv[3])) n++;
+        printf("svc: %s in %s's log: %s\n", argv[3], argv[2], n >= 3 ? "many" : n > 0 ? "few" : "none"); return 0;
+    }
     if (!strcmp(mode, "quit")) { printf("svc: quitting, pid %d\n", (int)getpid()); return 3; }
     if (!strcmp(mode, "wait")) { sleep(argc > 2 ? atoi(argv[2]) : 1); puts("svc: waited"); return 0; }
     if (!strcmp(mode, "port") && argc > 2) {

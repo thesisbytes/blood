@@ -36,10 +36,22 @@ struct Service {
     log: u64
     status: u64
     why: str
+    /// `memory`: the most memory of its own all its processes together may have, in bytes; 0 for no limit.
+    /// `mem_pages`: how many pages they have, counted afresh every 50 ms (`mem_at`) and kept up in between.
+    memory: u64
+    mem_pages: u64
+    mem_at: u64
+    mem_said: bool
+    /// A service that runs at times, not all the time. `every`: so many milliseconds apart, counted from the
+    /// machine's start; 0 for none. `at`: at this minute of the day (UTC) plus 1; 0 for none. `due`: when it
+    /// runs next, in milliseconds since the start; 0 until that has been worked out.
+    every: u64
+    at: u64
+    due: u64
 }
 
 fn svc_refused(name: str, why: str) -> Service {
-    Service { name: name.clone(), run: [], user: "root", uid: 0, gid: 0, dir: "/", again: true, port: 0, pid: 0, state: 3, since: 0, next: 0, quick: 0, failing: false, kick: false, ask: false, end_at: 0, hand: false, log: NONE, status: 0, why: why.clone() }
+    Service { name: name.clone(), run: [], user: "root", uid: 0, gid: 0, dir: "/", again: true, port: 0, pid: 0, state: 3, since: 0, next: 0, quick: 0, failing: false, kick: false, ask: false, end_at: 0, hand: false, log: NONE, status: 0, why: why.clone(), memory: 0, mem_pages: 0, mem_at: 0, mem_said: false, every: 0, at: 0, due: 0 }
 }
 
 fn svc_name_ok(name: str) -> bool {
@@ -110,6 +122,29 @@ fn svc_read(p: Proc, name: str, n: u64) -> Service needs { std.Unsafe } {
             "again" => {
                 if value != "yes" && value != "no" { return svc_refused(name, "again is yes or no") }
                 s.again = value == "yes"
+            },
+            "every" => {
+                // A number with s, m, h or d behind it: from a second to 30 days.
+                let unit: u64 = if value.ends_with("d") { 86400000 } else if value.ends_with("h") { 3600000 } else if value.ends_with("m") { 60000 } else if value.ends_with("s") { 1000 } else { 0 }
+                let n = if unit == 0 || value.len() < 2 || value.len() > 8 { 0 } else { std.num.parse_u64(value[0..value.len() - 1]) catch { _ => 0 } }
+                if n == 0 || n * unit > 2592000000 || s.at != 0 { return svc_refused(name, "every is a time from 1s to 30d, like 30m, and not together with at") }
+                s.every = n * unit
+            },
+            "at" => {
+                // HH:MM, in UTC, every day.
+                let ok = value.len() == 5 && value.byte(2) == ':'
+                let h = if ok { std.num.parse_u64(value[0..2]) catch { _ => 99 } } else { 99 }
+                let m = if ok { std.num.parse_u64(value[3..5]) catch { _ => 99 } } else { 99 }
+                if h > 23 || m > 59 || s.every != 0 { return svc_refused(name, "at is a time of day like 04:10, and not together with every") }
+                s.at = h * 60 + m + 1
+            },
+            "memory" => {
+                // A number with K, M or G behind it: from 1 MB to 64 GB.
+                let unit: u64 = if value.ends_with("G") { 1073741824 } else if value.ends_with("M") { 1048576 } else if value.ends_with("K") { 1024 } else { 1 }
+                let digits = if unit == 1 { value.clone() } else { value[0..value.len() - 1].clone() }
+                let n = std.num.parse_u64(digits) catch { _ => 0 }
+                if n == 0 || n > 68719476736 || n * unit < 1048576 || n * unit > 68719476736 { return svc_refused(name, "memory is a size from 1M to 64G, like 200M") }
+                s.memory = n * unit
             },
             "port" => {
                 let port = std.num.parse_u64(value) catch { _ => 0 }
@@ -241,6 +276,11 @@ fn svc_again(mut p: Proc, i: u64) -> bool needs { std.Unsafe } {
     p.services[i].dir = s.dir.clone()
     p.services[i].again = s.again
     p.services[i].port = s.port
+    p.services[i].memory = s.memory
+    // A changed time starts counting anew.
+    if p.services[i].every != s.every || p.services[i].at != s.at { p.services[i].due = 0 }
+    p.services[i].every = s.every
+    p.services[i].at = s.at
     true
 }
 
@@ -330,7 +370,8 @@ fn service_ended(mut p: Proc, mut con: Con, pid: u64, status: u64) needs { Hw, s
             p.services[i].next = now
             continue
         }
-        if !p.services[i].again {
+        // One that runs at times is not started again when it ends: its next time does that.
+        if !p.services[i].again || p.services[i].every != 0 || p.services[i].at != 0 {
             p.services[i].state = 5
             continue
         }
@@ -365,6 +406,19 @@ fn services_tick(mut p: Proc, mut con: Con) needs { Hw, std.Unsafe } {
                 svc_signal(mut p, i, 9)
             }
         }
+        // One that runs at times: when its time has come it is started, unless its last run is still going. Then
+        // that is said in its log and this time is passed over: never two at once.
+        if (p.services[i].every != 0 || p.services[i].at != 0) && p.services[i].state != 3 && p.services[i].state != 4 && !p.services_off {
+            if p.services[i].due == 0 { p.services[i].due = svc_next(p, i, now) }
+            if now >= p.services[i].due {
+                p.services[i].due = svc_next(p, i, now)
+                if svc_live(p, i) > 0 || p.services[i].state == 2 {
+                    svc_note(mut p, i, "[service] it is time, but the last run is still going: this one is left out\n")
+                } else {
+                    service_start(mut p, mut con, i)
+                }
+            }
+        }
         // Not before the last of the old one is gone.
         if p.services[i].state == 2 && now >= p.services[i].next && p.services[i].end_at == 0 && (!p.services_off || p.services[i].hand) { service_start(mut p, mut con, i) }
     }
@@ -382,9 +436,10 @@ fn services_text(p: Proc) -> str needs { Hw } {
             2 => if s.failing { "FAILING: it keeps ending right after it starts; next try in ${if s.next > now { (s.next - now) / 1000 } else { 0 }} s" } else { "to be started again" },
             3 => "REFUSED: ${s.why}",
             4 => if live > 0 { "stopping, $live still there" } else { "stopped by hand" },
-            5 => if live > 0 { "running: its start is done, $live of its programs are there" } else { "ended with status ${(s.status >> 8) & 255}, not to be started again" },
+            5 => if live > 0 { "running: its start is done, $live of its programs are there" } else if s.every != 0 || s.at != 0 { "its last run ended with status ${(s.status >> 8) & 255}" } else { "ended with status ${(s.status >> 8) & 255}, not to be started again" },
             _ => "not started",
         }
+        if (s.every != 0 || s.at != 0) && s.state != 3 && s.state != 4 && !p.services_off && s.due > now { what = "$what; its next time is in ${(s.due - now) / 1000} s" }
         out = "$out  ${s.name}: $what\n"
     }
     out
@@ -433,4 +488,67 @@ fn service_do(mut p: Proc, mut con: Con, name: str, what: str) -> str needs { Hw
         3 => "$name was refused: ${p.services[i].why}\n",
         _ => "$name: not started yet, it is tried again\n",
     }
+}
+
+/// Pages an address space has of its own: not the ones borrowed from the disk image or shared with a file.
+fn pages_owned(root: u64, level: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = if level == 0 { 192 } else { 512 }
+    let count = 0u64
+    for i in 0..n {
+        let e = peek64(root + i * 8)
+        if e & 1 == 0 { continue }
+        if level == 3 { if e & OWNED != 0 { count += 1 } } else { count += pages_owned(KBASE + (e & FRAME), level + 1) }
+    }
+    count
+}
+
+/// How many pages of their own the processes of service `i` have together. Counted through their page tables at
+/// most every 50 ms; in between the number is kept up by whoever hands out a page.
+fn svc_pages(mut p: Proc, i: u64) -> u64 needs { Hw, std.Unsafe } {
+    let now = Hw.info(12)
+    if p.services[i].mem_at != 0 && now < p.services[i].mem_at + 50 { return p.services[i].mem_pages }
+    let seen: Vec<u64> = []
+    let pages = 0u64
+    for t in p.tasks {
+        if !t.used || t.zombie || t.svc != i + 1 || t.space >= p.spaces.len() || seen.contains(t.space) { continue }
+        seen.push(t.space)
+        pages += pages_owned(if t.space == p.space { Hw.info(19) } else { p.spaces[t.space].table }, 0)
+    }
+    p.services[i].mem_pages = pages
+    p.services[i].mem_at = now
+    pages
+}
+
+/// Whether the running process may have `more` bytes of memory. Only a service with a `memory` line is ever told no.
+fn svc_room(mut p: Proc, mut con: Con, more: u64) -> bool needs { Hw, std.Unsafe } {
+    if p.task >= p.tasks.len() || p.tasks[p.task].svc == 0 || p.tasks[p.task].svc > p.services.len() { return true }
+    let i = p.tasks[p.task].svc - 1
+    let most = p.services[i].memory
+    if most == 0 { return true }
+    if svc_pages(mut p, i) * PAGE + more <= most { return true }
+    if !p.services[i].mem_said {
+        p.services[i].mem_said = true
+        paint(mut con, RED, "\n[service] ${p.services[i].name} is at its memory limit of ${most / 1048576} MB. It gets no more.\n")
+    }
+    false
+}
+
+/// When service `i` runs next after `now` (milliseconds since the start).
+fn svc_next(p: Proc, i: u64, now: u64) -> u64 {
+    if p.services[i].every != 0 { return (now / p.services[i].every + 1) * p.services[i].every }
+    // At a minute of the day: so many seconds from the clock's now, a whole day if it is that minute already.
+    let clock = p.disk.boot + now / 1000
+    let want = (p.services[i].at - 1) * 60
+    let today = clock % 86400
+    let wait = if want > today { want - today } else { want + 86400 - today }
+    now + wait * 1000
+}
+
+/// A line from the kernel in a service's log, if the log is there and has room.
+fn svc_note(mut p: Proc, i: u64, line: str) needs { Hw, std.Unsafe } {
+    let n = svc_log(mut p, p.services[i].name.clone())
+    if n == NONE { return }
+    let size = p.disk.nodes[n].size
+    if size + line.len() > LOG_MOST || disk_resize(mut p.disk, n, size + line.len()) != 0 { return }
+    for j in 0..line.len() { poke8(p.disk.nodes[n].data + size + j, line.byte(j)) }
 }

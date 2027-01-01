@@ -99,6 +99,20 @@ already true of anything here.
 3. Is "a listed service may take a low port" acceptable, or should the kernel bind the port and hand it over?
 4. Should `halt` and `reboot` send SIGTERM and wait a few seconds first?
 
+## From inside: /proc/services
+
+The prompt's `services` and `service` are the kernel's own. Someone signed in over ssh has a shell, not the prompt.
+For them there is one file, root's alone:
+
+- Opened for reading, `/proc/services` is the list, as `services` prints it.
+- Opened for reading and writing, one line written to it, `NAME stop`, `NAME start` or `NAME restart`, is carried out
+  at once, and the answer the prompt would have given can be read from the same open file. An empty line gives the list.
+- The line is at most 256 bytes of plain text; anything else is EINVAL. Not root: EACCES at open, and again at every
+  write, so an open file handed to a process that gave up root is of no use to it.
+- `/bin/services` and `/bin/service` are two small shell scripts over this file. Same words, same answers.
+
+A service may ask for itself to be stopped: the answer comes back, and it is ended like any other.
+
 ## As built
 
 Central's answers: the kernel is the right place; keep retrying once a minute and say "failing" once; no low ports
@@ -128,4 +142,12 @@ What differs from the proposal above:
   digits, `-` and `_`; it is not a plain file of root's alone to write; it is empty or over 4,096 bytes; a line is over
   512 letters; it holds bytes that are not plain text; it has more than 32 lines; a line it does not know; no `run`; a
   program that is not there. At most 64 files are read.
-- Not built: a limit on how much memory or processor a service may take.
+- **`memory 200M`** (K, M or G; 1M to 64G): the most memory of their own that all processes of the service may have
+  together. Asking for more (mmap of usable memory, brk) is ENOMEM, and a page that would go past it is not handed
+  out, so the program faults there. Counted through the page tables at most every 50 ms and kept up in between.
+  Pages borrowed from the disk image or shared with a file do not count.
+- **`every 30m`** (s, m, h or d; 1s to 30d) or **`at 04:10`** (UTC, every day) makes it a service that runs at times.
+  It is not started at the machine's start, and not started again when it ends; its next time does that. `every`
+  counts from the machine's start. When its time comes and its last run is still going, a line in its log says so
+  and that time is left out: never two at once. `service NAME start` runs it now.
+- Not built: a limit on processor time; times in anything but UTC; catching up on times missed while the machine was off.

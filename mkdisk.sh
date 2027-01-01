@@ -75,6 +75,12 @@ if is_elf "$NODE"; then
     set -- "$@" /bin/npm=$W/npm /bin/npx=$W/npx
   fi
 fi
+# `services` and `service NAME stop|start|restart` from a shell, for root: they ask the kernel through /proc/services
+# and say what the prompt's own would.
+printf '%s\n' '#!/bin/bash' 'exec cat /proc/services' > $W/services
+printf '%s\n' '#!/bin/bash' 'if [ $# -ne 2 ]; then echo "usage: service NAME stop, start or restart"; exit 2; fi' \
+  'exec 3<>/proc/services || { echo "service: only root may do this"; exit 1; }' 'echo "$1 $2" >&3 || exit 1' 'exec cat <&3' > $W/service
+set -- "$@" /bin/services=$W/services /bin/service=$W/service
 # Python: the system's interpreter and its standard library, without tests, caches and the graphical parts.
 PY=$(readlink -f /usr/bin/python3 2>/dev/null || true)
 if is_elf "$PY"; then

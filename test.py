@@ -159,7 +159,8 @@ if len(specs) == len(PROGS):
     # Programs that start by themselves (docs/services.md): good ones, one that keeps ending, one that floods its log, one that is
     # not root on a port of its own, and files a hostile hand might leave in /etc/services. None of it may trap, and the prompt answers.
     os.makedirs("build/t/services", exist_ok=True)
-    files = {"stay": "run /bin/svc stay\n", "quit": "run /bin/svc quit\n", "flood": "run /bin/svc flood\n", "big": "run /bin/svc big\n", "deaf": "run /bin/svc deaf\n", "left": "run /bin/svc left\n", "linked": "run /bin/svc stay\n",
+    files = {"self": "run /bin/svc stopself\n", "often": "run /bin/svc quit\nevery 2s\n", "slow": "run /bin/svc wait 7\nevery 2s\n", "nightly": "run /bin/svc quit\nat 04:10\n",
+             "when": "run /bin/svc quit\nat 25:00\n", "both": "run /bin/svc quit\nat 04:10\nevery 5m\n", "eater": "run /bin/svc eat\nmemory 20M\n", "eats": "run /bin/svc eat\nmemory lots\n", "stay": "run /bin/svc stay\n", "quit": "run /bin/svc quit\n", "flood": "run /bin/svc flood\n", "big": "run /bin/svc big\n", "deaf": "run /bin/svc deaf\n", "left": "run /bin/svc left\n", "linked": "run /bin/svc stay\n",
              "web": "# not root, one low port\nrun /bin/svc port 80\nuser nobody\nport 80\ndir /tmp\n", "norun": "user root\n", "gone": "run /bin/nothere\n",
              "long": "run /bin/svc stay " + "x" * 100000 + "\n", "who": "run /bin/svc stay\nuser whoever\n", "key": "run /bin/svc stay\nnice 5\n",
              "bytes": "run /bin/svc stay\n\x01\n", "UPPER": "run /bin/svc stay\n"}
@@ -177,6 +178,16 @@ if len(specs) == len(PROGS):
                   ("service stay stop", b"stay: told to end"), ("svc wait 1", b"svc: waited"), ("services", b"stay: stopped by hand"), ("service stay start", b"stay: started"),
                   ("service stay restart", b"told to end"), ("svc wait 2", b"svc: waited"), ("cat /var/log/stay.log", b"svc: asked to end"), ("services", b"stay: running"),
                   ("service nobody stop", b"no such service"),
+                  # The same from inside, through /proc/services, as someone signed in would: the list, a stop and a start, and what must be refused.
+                  ("svc ask", b"web: running"), ("svc ask flood stop", b"flood: "), ("svc wait 1", b"svc: waited"), ("svc ask", b"flood: stopped by hand"), ("svc ask flood start", b"flood: started, pid"),
+                  ("svc ask flood dance", b"usage: service"), ("svc ask2", b"svc: two asked, both answered"), ("svc wait 7", b"svc: waited"), ("services", b"stay: running"),
+                  ("svc attack", b"svc: a long line refused, odd bytes refused, a name that is none: no such service, root given up refused, not root refused, not even the list refused"),
+                  ("services", b"self: stopped by hand"),
+                  # Services that run at times: every two seconds, one whose runs would overlap (left out, and said so in its log), one at a time of day.
+                  ("svc count often quitting", b"svc: quitting in often's log: many"), ("svc count slow left", b"svc: left in slow's log: many"), ("svc count slow waited", b"svc: waited in slow's log: "),
+                  ("services", b"nightly: not started; its next time is in "), ("services", b"when: REFUSED: at is a time of day"), ("services", b"both: REFUSED: every is a time"),
+                  # A service with a memory limit gets that much and no more, and the rest of the machine is not its to take.
+                  ("cat /var/log/eater.log", b" MB, then was told no"), ("services", b"eats: REFUSED: memory is a size"), ("services", b"eater: running"),
                   ("svc logs big", b"svc: log short, the one before kept"), ("cat /var/log/big.log", b"svc: longer refused"),
                   # Stop means stopped, also for one that does not hear it; and what one leaves behind does not keep the next from starting.
                   ("service deaf stop", b"deaf: told to end"), ("services", b"deaf: stopping, 1 still there"), ("svc wait 7", b"svc: waited"), ("services", b"deaf: stopped by hand"), ("service deaf start", b"deaf: started"),
@@ -582,6 +593,10 @@ if b"/bin/claude" in head:
                    b"df-right 1 1 1 stopped=143\r\n")]
     # /proc/PID: exe, fd and maps for the same user and root; for anyone else only what ps needs.
     if b"/bin/python3" in head: daily += [('bash -c \'sleep 30 & p=$!; sleep 1; readlink /proc/$p/exe; ls /proc/$p/fd | tr "\\n" " "; python3 -c "exec(\\"import os\\\\nos.setuid(65534)\\\\nr = []\\\\nfor f in [\\\\\\"exe\\\\\\", \\\\\\"fd\\\\\\", \\\\\\"maps\\\\\\", \\\\\\"stat\\\\\\"]:\\\\n  try:\\\\n    (os.readlink if f == \\\\\\"exe\\\\\\" else os.listdir if f == \\\\\\"fd\\\\\\" else lambda x: open(x).read(9))(\\\\\\"/proc/$p/\\\\\\" + f); r.append(f + \\\\\\":open\\\\\\")\\\\n  except OSError as e: r.append(f + \\\\\\":no\\\\\\")\\\\nprint(\\\\\\"others:\\\\\\", \\\\\\" \\\\\\".join(r))\\")"; kill $p\'', b"/bin/busybox\r\n0 1 2 others: exe:no fd:no maps:no stat:open\r\n")]
+    # `services` and `service` from a shell, as someone signed in over ssh has them: the same answers as at the prompt, and only for root.
+    if b"/bin/service" in head and b"/bin/python3" in head:
+        daily += [("bash -c 'service nothere stop; service sshd dance; services | grep -c sshd; python3 -c \"import os; os.setuid(65534); os.system(\\\"service sshd stop\\\")\" 2>/dev/null'",
+                   b"no such service: nothere (services lists them)\r\nusage: service NAME stop, start or restart\r\n1\r\nservice: only root may do this\r\n")]
     # Every folder lists itself and the one above it first.
     daily += [("bash -c 'mkdir /tmp/dots && cd /tmp/dots && touch x && echo $(ls -a | tr \"\\n\" \" \")'", b". .. x\r\n")]
     if b"/usr/lib/git-core/git-remote-http" in head and shutil.which("git"):

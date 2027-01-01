@@ -450,7 +450,7 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
     }
     // `sync` here is the prompt's own even with a /bin/sync on the disk: only ours can say whether it was saved. So are
     // `ps`, `kill` and `df`: they are about the whole machine. A shell started here gets the ones on the disk.
-    if !cmd.contains("/") && cmd != "sync" && cmd != "ps" && cmd != "kill" && cmd != "df" && sh.p.disk.index.contains("/bin/$cmd") {
+    if !cmd.contains("/") && cmd != "sync" && cmd != "ps" && cmd != "kill" && cmd != "df" && cmd != "services" && cmd != "service" && sh.p.disk.index.contains("/bin/$cmd") {
         let words = split_words(line)
         if Hw.info(20) == 0 { return print(mut con, "this CPU is too old to run Linux programs\n") }
         let _ = run_linux(mut con, mut keys, mut sh.p, sh.env, words, 0, [])
@@ -763,7 +763,7 @@ pub fn kmain() {
             }
             for i in 0..sh.p.services.len() {
                 if sh.p.services[i].state == 3 { paint(mut con, RED, "[service] ${sh.p.services[i].name} refused: ${sh.p.services[i].why}\n") }
-                else if !sh.p.services_off { service_start(mut sh.p, mut con, i) }
+                else if !sh.p.services_off && sh.p.services[i].every == 0 && sh.p.services[i].at == 0 { service_start(mut sh.p, mut con, i) }
             }
             // One that is meant to run once and end (`again no`) is given its time before the first prompt.
             let until = Hw.info(12) + 30000
