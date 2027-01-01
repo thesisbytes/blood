@@ -41,6 +41,9 @@ struct Task {
     egid: u64
     sgid: u64
     root: str
+    /// The most open files it may have: the limit now, and how far it may raise it.
+    nofile: u64
+    nofile_max: u64
 }
 
 fn closed_fd() -> Fd { Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "", cell: NONE, cloexec: false } }
@@ -221,7 +224,7 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     for a in p.acts { acts.push(a) }
     let child = Task {
         used: true, pid, ppid: p.tasks[me].pid, pgid: p.tasks[me].pgid, sid: p.tasks[me].sid, space: s, fds: move fds,
-        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0, ctty: p.tasks[me].ctty, ruid: p.tasks[me].ruid, euid: p.tasks[me].euid, suid: p.tasks[me].suid, rgid: p.tasks[me].rgid, egid: p.tasks[me].egid, sgid: p.tasks[me].sgid, root: p.tasks[me].root.clone(),
+        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0, ctty: p.tasks[me].ctty, ruid: p.tasks[me].ruid, euid: p.tasks[me].euid, suid: p.tasks[me].suid, rgid: p.tasks[me].rgid, egid: p.tasks[me].egid, sgid: p.tasks[me].sgid, root: p.tasks[me].root.clone(), nofile: p.tasks[me].nofile, nofile_max: p.tasks[me].nofile_max,
     }
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && k == NONE { k = i } }
@@ -237,7 +240,7 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     if how & 0x80000 != 0 { poke64(ctx + 144, tls) }
     let t = Thread {
         ctx, tid: pid, state: 0, addr: 0, until: 0, clear_tid: if how & 0x200000 != 0 { child_tid } else { 0 },
-        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, lent: false, carry: 0, alt_sp: if share { 0 } else { p.threads[p.cur].alt_sp }, alt_size: if share { 0 } else { p.threads[p.cur].alt_size }, task: k,
+        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, lent: false, carry: 0, vdone: 0, alt_sp: if share { 0 } else { p.threads[p.cur].alt_sp }, alt_size: if share { 0 } else { p.threads[p.cur].alt_size }, task: k,
     }
     let slot = NONE
     for i in 0..p.threads.len() { if p.threads[i].state == 3 && slot == NONE { slot = i } }

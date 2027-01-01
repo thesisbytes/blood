@@ -287,6 +287,8 @@ fn ip_out(mut n: Net, dst: u64, proto: u64, body: Vec<u8>) needs { Hw, std.Unsaf
         if n.looped.len() < 256 { n.looped.push(move h) }
         return
     }
+    // Without a card nothing leaves.
+    if !n.on { return }
     let local = dst == BROADCAST || (dst & n.mask) == (n.ip & n.mask)
     hop_out(mut n, if local { dst } else { n.gw }, 0x0800, h)
 }
@@ -625,11 +627,19 @@ fn ip_in(mut n: Net, f: Vec<u8>) needs { Hw, std.Unsafe } {
 
 /// Takes in whatever the card has received and runs the timers. Called from the scheduler, often.
 fn net_poll(mut n: Net) needs { Hw, std.Unsafe } {
-    if !n.on { return }
     // Packets we sent to ourselves. What they cause to be sent waits for the next round.
     if !n.looped.is_empty() {
         let mine = std.mem.replace(mut n.looped, [])
         for f in mine { ip_in(mut n, f) }
+    }
+    if !n.on {
+        // No card: the machine still talks to itself, so the timers run all the same.
+        let now = Hw.info(12)
+        if now >= n.ticked + 10 {
+            n.ticked = now
+            tcp_timers(mut n)
+        }
+        return
     }
     let used = used_ring(n.rx_ring, n.rx_size)
     let avail = n.rx_ring + n.rx_size * 16
@@ -661,7 +671,6 @@ fn net_poll(mut n: Net) needs { Hw, std.Unsafe } {
 // ---- Sockets, as programs see them ----
 
 fn sock_new(mut n: Net, tcp: bool) -> u64 {
-    if !n.on { return NONE }
     let i = NONE
     for k in 0..n.socks.len() { if !n.socks[k].used && i == NONE { i = k } }
     if i == NONE {
@@ -715,7 +724,12 @@ fn sock_connect(mut n: Net, i: u64, ip: u64, port: u64, wait: bool) -> u64 needs
     if port == 0 { return fault_code(ECONNREFUSED) }
     // 0.0.0.0 means this machine, as on Linux.
     let ip = if ip == 0 { 0x7F000001 } else { ip }
+    let own = ip >> 24 == 127 || ip == n.ip
+    // Without a card only this machine itself can be reached.
+    if !n.on && !own { return fault_code(101) }
     sock_port(mut n, i)
+    // A socket cannot call itself: both ends of the conversation would be the same socket.
+    if own && port == n.socks[i].lport { return fault_code(ECONNREFUSED) }
     n.socks[i].rip = ip
     n.socks[i].rport = port
     n.socks[i].una = Hw.random() & 0xFFFFFFFF

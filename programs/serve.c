@@ -48,6 +48,10 @@ static int self(void) {
     int two = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = at("127.0.0.1", 7100);
     check("a port is bound once", bind(two, (struct sockaddr *)&a, sizeof a) == -1 && errno == EADDRINUSE); close(two);
     check("nobody on the next port: refused", dial("127.0.0.1", 7101) == -1 && errno == ECONNREFUSED);
+    // A socket calling its own port: Linux connects it to itself, BloodOS refuses. Either way it answers at once.
+    int own = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in oa = at("127.0.0.1", 7105); int one = 1; setsockopt(own, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    alarm(5); int ob = bind(own, (struct sockaddr *)&oa, sizeof oa), oc = connect(own, (struct sockaddr *)&oa, sizeof oa); alarm(0);
+    check("a socket calling its own port gets an answer", ob == 0 && (oc == 0 || errno == ECONNREFUSED)); close(own);
 
     pid_t c = fork();
     if (c == 0) { int s = dial("127.0.0.1", 7100); if (s < 0) _exit(1); write(s, "ping", 4); int ok = read_all(s, b, 4) == 4 && !memcmp(b, "PING", 4); _exit(ok ? 0 : 2); }
@@ -103,6 +107,11 @@ int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (argc > 2 && !strcmp(argv[1], "udp")) return udp(atoi(argv[2]));
     if (argc > 1 && !strcmp(argv[1], "self")) return self();
+    if (argc > 1 && !strcmp(argv[1], "nocard")) {   // only for a machine without a network card: nothing outside can be reached, and it says so
+        int o = dial("10.0.2.2", 80), e1 = errno; struct sockaddr_in to = at("10.0.2.2", 9); int u = socket(AF_INET, SOCK_DGRAM, 0);
+        long sent = sendto(u, "x", 1, 0, (struct sockaddr *)&to, sizeof to); int e2 = errno;
+        printf("serve: no card: connect %s, datagram %s\n", o == -1 && e1 == ENETUNREACH ? "unreachable" : "WRONG", u >= 0 && (sent == 1 || e2 == ENETUNREACH) ? "harmless" : "WRONG"); return 0;
+    }
     if (argc < 2) { puts("usage: serve PORT [ADDRESS] | serve self"); return 2; }
     int ls = listener(argc > 2 ? argv[2] : "0.0.0.0", atoi(argv[1]), 8);
     if (ls < 0) { printf("serve: cannot listen (errno %d)\n", errno); return 1; }

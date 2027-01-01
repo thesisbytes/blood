@@ -60,6 +60,8 @@ struct Thread {
     task: u64
     /// Bytes a long write to the console has already put out, while it waits to put out the rest.
     carry: u64
+    /// The same for a write of several pieces (writev): how many bytes of it are out.
+    vdone: u64
 }
 
 struct Proc {
@@ -823,7 +825,7 @@ fn fd_ok(p: Proc, fd: u64) -> bool {
 fn new_fd(mut p: Proc, from: u64, move f: Fd) -> u64 {
     let i = from
     while fd_ok(p, i) { i += 1 }
-    if i >= 4096 { return fault_code(24) }
+    if i >= (if p.task < p.tasks.len() { p.tasks[p.task].nofile } else { 20000 }) { return fault_code(24) }
     while p.fds.len() <= i { p.fds.push(Fd { kind: .Closed, node: 0, pos: 0, flags: 0, text: "", cell: NONE, cloexec: false }) }
     let seeks = match f.kind { .File | .Dir | .Text => f.cell == NONE, _ => false }
     p.fds[i] = move f
@@ -1365,7 +1367,7 @@ fn spawn_thread(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u
     if how & 0x1000000 != 0 { let _ = store32(mut p, child_tid, tid) }
     let t = Thread {
         ctx, tid, state: 0, addr: 0, until: 0, clear_tid: if how & 0x200000 != 0 { child_tid } else { 0 },
-        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, lent: false, carry: 0, alt_sp: 0, alt_size: 0, task: p.task,
+        mask: p.threads[p.cur].mask, pending: 0, saved_mask: 0, lent: false, carry: 0, vdone: 0, alt_sp: 0, alt_size: 0, task: p.task,
     }
     for i in 0..p.threads.len() {
         if p.threads[i].state == 3 {
@@ -1614,6 +1616,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         8 => {
             if !fd_ok(p, a) { return fault_code(EBADF) }
+            // Seeking in /dev/null and its kind always lands at 0, as on Linux.
+            match p.fds[a].kind { .Sink => return 0, _ => {} }
             let base = match p.fds[a].kind {
                 .File => if c == 0 { 0 } else if c == 1 { p.cells[p.fds[a].cell] } else { p.disk.nodes[p.fds[a].node].size },
                 .Dir | .Text => if c == 1 { p.cells[p.fds[a].cell] } else { 0 },
@@ -1626,6 +1630,39 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             } else { base + b }
             if to >> 63 == 1 { return fault_code(EINVAL) }
             p.cells[p.fds[a].cell] = to
+            to
+        },
+        25 => {
+            // mremap, for private anonymous memory: make a mapping smaller in place, or bigger by moving it.
+            if a % PAGE != 0 || b == 0 || c == 0 || a >= KBASE || b > KBASE - a || c > KBASE { return fault_code(EINVAL) }
+            let old = page_up(b)
+            let new = page_up(c)
+            let prot = NONE
+            for v in p.vmas { if v.start <= a && v.end >= a + old && v.node == NONE && !v.shared { prot = v.prot } }
+            if prot == NONE { return fault_code(EFAULT) }
+            if new <= old {
+                if new < old { unmap(mut p, a + new, a + old) }
+                return a
+            }
+            // Growing means moving: only if the caller allows that (MREMAP_MAYMOVE), and not to a fixed place.
+            if d & 1 == 0 || d & 2 != 0 { return fault_code(ENOMEM) }
+            let to = map(mut p, 0, new, prot | 3, 0x22, NONE, 0)
+            if to >> 63 == 1 { return to }
+            let done = 0u64
+            while done < old {
+                // Page by page, and only pages the program has touched: the rest read as zeros in both places.
+                let at = slot(a + done, false)
+                if at != 0 && peek64(at) & 1 != 0 {
+                    if !ready(mut p, to + done, PAGE, true) || !ready(mut p, a + done, PAGE, false) {
+                        unmap(mut p, to, to + new)
+                        return fault_code(ENOMEM)
+                    }
+                    Hw.copy(to + done, a + done, PAGE)
+                }
+                done += PAGE
+            }
+            if prot != prot | 3 { protect(mut p, to, to + new, prot) }
+            unmap(mut p, a, a + old)
             to
         },
         9 => {
@@ -1680,6 +1717,30 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         19 | 20 | 295 | 296 | 327 | 328 => {
             let writing = n == 20 || n == 296 || n == 328
             let pos = if n == 19 || n == 20 || d == NONE { NONE } else { d }
+            if n == 20 && fd_ok(p, a) && (match p.fds[a].kind { .Console => true, _ => false }) && p.fds[a].flags & 0x800 == 0 {
+                // To the console, every piece goes out before the call returns, as for a plain write. The call is
+                // asked again while the line is full; what is out already is skipped each time.
+                let me = p.cur
+                let skip = p.threads[me].vdone
+                for i in 0..least(c, 1024) {
+                    if !ready(mut p, b + i * 16, 16, false) { break }
+                    let at = peek64(b + i * 16)
+                    let len = peek64(b + i * 16 + 8)
+                    if skip >= len {
+                        skip -= len
+                        continue
+                    }
+                    let got = write_fd(mut p, mut con, a, at + skip, len - skip, NONE)
+                    if got == BLOCK { return BLOCK }
+                    if got >> 63 == 1 { break }
+                    p.threads[me].vdone += got
+                    if got < len - skip { return BLOCK }
+                    skip = 0
+                }
+                let out = p.threads[me].vdone
+                p.threads[me].vdone = 0
+                return out
+            }
             let total = 0u64
             for i in 0..c {
                 if !ready(mut p, b + i * 16, 16, false) { return fault_code(EFAULT) }
@@ -1730,7 +1791,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         32 | 33 | 292 => {
             if !fd_ok(p, a) { return fault_code(EBADF) }
             if n == 32 { return dup_fd(mut p, a, 0) }
-            if b >= 4096 { return fault_code(EBADF) }
+            if b >= p.tasks[p.task].nofile { return fault_code(EBADF) }
             if a == b { return if n == 33 { b } else { fault_code(EINVAL) } }
             if fd_ok(p, b) { close_fd(mut p, b) }
             let made = dup_fd(mut p, a, b)
@@ -2076,8 +2137,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         // sendfile: refused the way Linux refuses a file it can't send from, so programs fall back to read and write.
         40 => fault_code(EINVAL),
         97 => {
-            let cur = match a { 3 => STACK_SIZE, 7 => 20000, _ => NONE }
-            if store(mut p, b, cur) && store(mut p, b + 8, if a == 7 { 20000 } else { NONE }) { 0 } else { fault_code(EFAULT) }
+            let cur = match a { 3 => STACK_SIZE, 7 => p.tasks[p.task].nofile, _ => NONE }
+            if store(mut p, b, cur) && store(mut p, b + 8, if a == 7 { p.tasks[p.task].nofile_max } else { NONE }) { 0 } else { fault_code(EFAULT) }
         },
         158 => {
             if a != 0x1002 { return fault_code(EINVAL) }
@@ -2270,9 +2331,26 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
                 if k == NONE { return fault_code(ESRCH) }
                 if euid(p) != 0 && p.tasks[k].ruid != p.tasks[p.task].ruid { return fault_code(EPERM) }
             }
+            let k = p.task
+            if who != 0 { for i in 0..p.tasks.len() { if p.tasks[i].used && p.tasks[i].pid == who { k = i } } }
+            let was = p.tasks[k].nofile
+            let was_max = p.tasks[k].nofile_max
+            if c != 0 {
+                // A new limit. Only the one on open files is kept and enforced; the others are fixed, so one that
+                // fits is accepted and changes nothing. Raising the ceiling is root's, and only up to what there can be.
+                if !ready(mut p, c, 16, false) { return fault_code(EFAULT) }
+                let soft = peek64(c)
+                let hard = peek64(c + 8)
+                if soft > hard { return fault_code(EINVAL) }
+                if b == 7 {
+                    if hard > 20000 || (hard > was_max && euid(p) != 0) { return fault_code(EPERM) }
+                    p.tasks[k].nofile = soft
+                    p.tasks[k].nofile_max = hard
+                }
+            }
             if d == 0 { return 0 }
-            let cur = match b { 3 => STACK_SIZE, 7 => 20000, _ => NONE }
-            if store(mut p, d, cur) && store(mut p, d + 8, if b == 7 { 20000 } else { NONE }) { 0 } else { fault_code(EFAULT) }
+            let cur = match b { 3 => STACK_SIZE, 7 => was, _ => NONE }
+            if store(mut p, d, cur) && store(mut p, d + 8, if b == 7 { was_max } else { NONE }) { 0 } else { fault_code(EFAULT) }
         },
         318 => {
             // Like Linux, a huge request gets a short answer.
@@ -2475,7 +2553,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     }
     let pid = p.next_tid
     p.next_tid += 1
-    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "" }
+    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "", nofile: 20000, nofile_max: 20000 }
     // Any free place but the one whose things are loaded right now: switching away must put those back there.
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && i != p.task && k == NONE { k = i } }
@@ -2496,7 +2574,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     p.main = k
     p.fg = pid
     let bad = exec(mut p, path, argv, env)
-    let t = Thread { ctx, tid: pid, state: 0, addr: 0, until: 0, clear_tid: 0, mask: 0, pending: 0, saved_mask: 0, lent: false, carry: 0, alt_sp: 0, alt_size: 0, task: k }
+    let t = Thread { ctx, tid: pid, state: 0, addr: 0, until: 0, clear_tid: 0, mask: 0, pending: 0, saved_mask: 0, lent: false, carry: 0, vdone: 0, alt_sp: 0, alt_size: 0, task: k }
     let slot = NONE
     for i in 0..p.threads.len() { if p.threads[i].state == 3 && slot == NONE { slot = i } }
     if slot == NONE {

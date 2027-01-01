@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots BloodOS in QEMU three ways (BIOS, UEFI, with a disk of Linux programs), types at the shell, checks the answers."""
-import re, subprocess, sys, time, os, socket, tempfile
+import shutil, re, subprocess, sys, time, os, socket, tempfile
 PROMPT = b"blood> \x1b[0m"
 # A sign-in code the length of a real one, pasted with the markers a terminal wraps a paste in.
 PASTE = b"abcDEF0123456789-_" * 12
@@ -86,8 +86,8 @@ if len(specs) == 15:
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
                   ("hostile storm", b"hostile: storm survived"), ("hello", b"hello from a Linux program!"),
-                  ("procs", b"procs: 26/26 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("ptys careless", b""), ("users", b"users: 38/38 passed"), ("ptys bigwrite", b"bigwrite: wrote 100000 of 100000"), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
-                  ("procs", b"procs: 26/26 passed"), ("hello", b"hello from a Linux program!"),
+                  ("procs", b"procs: 28/28 passed"), ("procs after9", b"stopped by signal 9\r\n\x1b[0m\x1b[91m"), ("procs strangers", b"procs: strangers refused"), ("ptys careless", b""), ("users", b"users: 38/38 passed"), ("ptys bigwrite", b"bigwrite: wrote 100000 of 100000"), ("ptys bigwritev", b"bigwritev: wrote 100000 of 100000"), ("serve self", b"serve: 20/20 passed"), ("serve nocard", b"connect unreachable, datagram harmless"), ("ptys timing", b"timing: 4 of 4 right"), ("procs junk", b"procs: junk 6/6 refused"), ("procs2", b"procs2: 22 of 22 right"), ("ptys", b"ptys: 32/32 passed"), ("ptys console", b"console: 4 of 4 right", b"tmu", b"type:flush", b"type:now", b"type:drain"), ("procs2 edges", b"procs2: edges 12 of 12 right"),
+                  ("procs", b"procs: 28/28 passed"), ("hello", b"hello from a Linux program!"),
                   ("files make", b"files: made"), ("files check", b"files: persisted and removed"), ("df", b"disk: 0 KiB used of"),
                   ("write n.txt shared", b""), ("files read /root/n.txt", b"holds [shared]"),
                   ("trap", b"clotted, and restarted"), ("df", b"disk: 0 KiB used of"), ("files make", b"files: made"), ("files check", b"files: persisted and removed"),
@@ -147,7 +147,7 @@ if len(specs) == 15:
         for p in (in3, in4): u.sendto(b"hello", ("127.0.0.1", p)); time.sleep(.3)
         u.close(); return True
     in3, in4 = free_port(), free_port()
-    steps += [("serve udp 7002", b"heard it, the inside one nothing", datagrams, b"udp: waiting"), ("serve self", b"serve: 19/19 passed"), ("serve 7000", b"told to quit", outside, b"listening on 7000"),
+    steps += [("serve udp 7002", b"heard it, the inside one nothing", datagrams, b"udp: waiting"), ("serve self", b"serve: 20/20 passed"), ("serve 7000", b"told to quit", outside, b"listening on 7000"),
               ("serve 7001 127.0.0.1", b"^C", inside_only, b"listening on 7001"), ("net", b"net: virtio card")]
     subprocess.run(["./mkimage.py", "build/test-net.img", *specs], check=True, stdout=subprocess.DEVNULL)
     good &= boot("NET", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-net.img", "-nic",
@@ -301,7 +301,7 @@ if os.path.exists("build/test-disk.img"):
 if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(1 << 16):
     # Real OpenSSH from this machine, when the disk has sshd and this machine has ssh: a key made for this run only
     # (in build/, never in the repository), a port forwarded on 127.0.0.1, and a second key that must be refused.
-    import shutil, socket as so3
+    import socket as so3
     ssh_steps, ssh_args = [], []
     if b"/usr/sbin/sshd" in open("disk.img", "rb").read(1 << 16) and shutil.which("ssh") and shutil.which("ssh-keygen"):
         os.makedirs("build/t/ssh", exist_ok=True)
@@ -330,7 +330,22 @@ if os.path.exists("disk.img") and b"/bin/claude" in open("disk.img", "rb").read(
             if not good: print("     ssh said:", a, b, d)
             c.sendall(b"ps\r"); return good
         ssh_steps = [("ps", b"/usr/sbin/sshd"), ("start-sshd", b"/usr/sbin/sshd", over_ssh, b"already running"), ("kill all", b""), ("hello", b"hello from a Linux program"), ("ps", b"nothing is running")]
-    good &= boot("CLAUDE", ["-kernel", "build/bloodos.bin", "-initrd", "disk.img", *ssh_args], "2G", ssh_steps +
+    # The everyday tools, when the disk has them: Python, and git cloning over http from a repository made for this
+    # run and served from this machine (only on 127.0.0.1, only while the suite runs).
+    head = open("disk.img", "rb").read(1 << 18); daily = []
+    if b"/bin/python3" in head: daily += [("python3 -c 'import json, hashlib, subprocess; print(json.dumps([hashlib.sha256(b\"x\").hexdigest()[:8], subprocess.run([\"echo\", \"sub\"], capture_output=True).stdout.decode().strip()]))'", b'["2d711642", "sub"]')]
+    if b"/usr/lib/git-core/git-remote-http" in head and shutil.which("git"):
+        import http.server, functools
+        shutil.rmtree("build/t/daily", ignore_errors=True); os.makedirs("build/t/daily/www")
+        for cmd in (["git", "init", "-q", "build/t/daily/work"], ["git", "-C", "build/t/daily/work", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "served-over-http"],
+                    ["git", "clone", "-q", "--bare", "build/t/daily/work", "build/t/daily/www/repo.git"], ["git", "-C", "build/t/daily/www/repo.git", "update-server-info"]):
+            subprocess.run(cmd, check=True, capture_output=True)
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *a): pass
+        web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory="build/t/daily/www")); threading.Thread(target=web.serve_forever, daemon=True).start()
+        daily += [("bash -c 'cd /tmp && git clone -q http://10.0.2.2:%d/repo.git cloned && git -C cloned log --oneline | cat'" % web.server_address[1], b" served-over-http\r\n")]
+        if not ssh_args: ssh_args = ["-nic", "user,model=virtio-net-pci"]
+    good &= boot("CLAUDE", ["-kernel", "build/bloodos.bin", "-initrd", "disk.img", *ssh_args], "2G", ssh_steps + daily +
                  [("bash -c 'for w in a b c; do echo $w; done | wc -l'", b"3\r\n"),
                   ("bash -c 'echo %s | wc -c'" % ("x" * 150), b"151\r\n"), ("A=1 B=2 bash -c 'echo $A$B'", b"12\r\n"),
                   ("write s.sh #!/bin/echo scripted", b""), ("/root/s.sh", b"scripted /root/s.sh"), ("rm s.sh", b""), ("bash -c 'cd /tmp; git init -q r; cd r; echo hi >a; git add a'", b""),

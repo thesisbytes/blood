@@ -101,6 +101,12 @@ the one public key the machine is started with; no key of any kind is on `disk.i
 A machine started with a key starts sshd by itself before the first prompt; `start-sshd` is only needed by
 hand after `kill all`. `scp` and `sftp` work. The host key is made on first start and kept by the keep drive. The forwarded port is open on 127.0.0.1 of the machine running QEMU only.
 
+**Everyday tools.** `mkdisk.sh` also takes, when your machine has them: Python with its standard library
+(no pip packages), git's helper for http and https, and `ssh` and `scp` for going out. Checked against servers on the machine
+running QEMU: `git clone` over http and over https with a verified certificate, clone, commit and push over ssh,
+`scp`, and Python with subprocesses, sqlite and https. A key made inside BloodOS with `ssh-keygen` lives in
+`/root/.ssh`, so it is kept only if there is a keep drive.
+
 Not yet: IPv6, sendfile (refused, so programs fall back to read and write). The `blood>`
 prompt takes lines up to 4000 characters, several `NAME=value` in front, and `#!` scripts by path.
 `errors PROGRAM` shows the system calls that failed, and every socket call.

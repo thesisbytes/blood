@@ -49,6 +49,23 @@ done
 if [ -d /usr/lib/locale/C.utf8 ]; then
   for f in $(find /usr/lib/locale/C.utf8 -type f); do set -- "$@" "$f=$f"; done
 fi
+# What gets used every day besides Claude: git over https, Python, and ssh going out.
+# git's helper for http and https (one program under two names; a wrapper script does not count).
+if is_elf /usr/lib/git-core/git-remote-http; then
+  set -- "$@" /usr/lib/git-core/git-remote-http=/usr/lib/git-core/git-remote-http /usr/lib/git-core/git-remote-https=/usr/lib/git-core/git-remote-http
+fi
+if is_elf "$(readlink -f "$(command -v ssh || echo /nonexistent)")"; then set -- "$@" /bin/ssh="$(readlink -f "$(command -v ssh)")" /usr/bin/ssh="$(readlink -f "$(command -v ssh)")"; fi   # scp looks for /usr/bin/ssh
+# Python: the system's interpreter and its standard library, without tests, caches and the graphical parts.
+PY=$(readlink -f /usr/bin/python3 2>/dev/null || true)
+if is_elf "$PY"; then
+  LIB=$("$PY" -c 'import sysconfig; print(sysconfig.get_path("stdlib"))' 2>/dev/null || true)
+  if [ -d "$LIB" ]; then
+    set -- "$@" /bin/python3="$PY" "$PY=$PY"
+    for f in $(find "$LIB" -type f ! -name '* *' ! -path '*/test/*' ! -path '*/tests/*' ! -path '*/__pycache__/*' ! -path '*/idlelib/*' \
+               ! -path '*/tkinter/*' ! -path '*/turtledemo/*' ! -path '*/lib2to3/*' ! -path '*/ensurepip/*' ! -path '*/config-*' \
+               ! -path '*/dist-packages/*' ! -path '*/site-packages/*'); do set -- "$@" "$f=$f"; done
+  fi
+fi
 # An SSH server: OpenSSH's own sshd and ssh-keygen, a configuration that takes keys only, and a script that
 # starts it. No key of any kind is put on this disk: the host key is made on first start (and kept by the keep
 # drive), and the public key that may sign in is named by whoever starts the machine (see remote/blood-vm).
@@ -99,5 +116,7 @@ EOF
 fi
 # The certificate authorities this machine trusts, in case a program wants them for TLS.
 [ -f /etc/ssl/certs/ca-certificates.crt ] && set -- "$@" /etc/ssl/certs/ca-certificates.crt=/etc/ssl/certs/ca-certificates.crt
+# OpenSSL (Python, ssh's helpers) looks for the same list under these names.
+[ -f /etc/ssl/certs/ca-certificates.crt ] && set -- "$@" /etc/ssl/cert.pem=/etc/ssl/certs/ca-certificates.crt /usr/lib/ssl/cert.pem=/etc/ssl/certs/ca-certificates.crt
 if [ -n "$CL" ] && is_elf "$CL"; then set -- "$@" /bin/claude="$CL"; else echo "no Claude Code binary found, skipping it"; fi
 ./mkimage.py disk.img "$@"

@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/epoll.h>
 #include <sys/utsname.h>
@@ -191,6 +192,25 @@ int main(int argc, char **argv) {
     waitpid(c, &st, 0); int rules = WEXITSTATUS(st) == 0;
     c = fork(); if (c == 0) _exit(setpgid(0, 54321) == -1 && errno == EPERM ? 0 : 1);
     waitpid(c, &st, 0); check("session and group rules", rules && WEXITSTATUS(st) == 0);
+
+    // mremap: memory that grows by moving keeps what was in it; the new part is zeros; shrinking stays put.
+    unsigned char *mm = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); for (int i = 0; i < 8192; i++) mm[i] = (unsigned char)(i * 3);
+    unsigned char *m2 = mremap(mm, 8192, 64 * 4096, MREMAP_MAYMOVE); int kept = m2 != MAP_FAILED;
+    for (int i = 0; kept && i < 8192; i++) if (m2[i] != (unsigned char)(i * 3)) kept = 0;
+    for (int i = 8192; kept && i < 64 * 4096; i += 997) if (m2[i] != 0) kept = 0;
+    check("mremap grows, keeps and shrinks", kept && mremap(m2, 64 * 4096, 4096, 0) == m2 && m2[100] == (unsigned char)300);
+
+    // The limit on open files is a real one: lowered, it stops open() and dup2(); the ceiling cannot be raised past what there is.
+    struct rlimit lim, low, ask; getrlimit(RLIMIT_NOFILE, &lim); low = lim; low.rlim_cur = 40;
+    int lowered = setrlimit(RLIMIT_NOFILE, &low) == 0, top = -1, held[64], ng = 0;
+    while (ng < 64 && (held[ng] = open("/dev/null", O_RDONLY)) >= 0) { top = held[ng]; ng++; }
+    int full = errno == EMFILE, far = dup2(0, 50) == -1 && errno == EBADF;
+    for (int i = 0; i < ng; i++) close(held[i]);
+    getrlimit(RLIMIT_NOFILE, &ask); int seen = ask.rlim_cur == 40 && ask.rlim_max == lim.rlim_max;
+    ask.rlim_cur = 50; ask.rlim_max = 40; int upside = setrlimit(RLIMIT_NOFILE, &ask) == -1 && errno == EINVAL;
+    ask.rlim_cur = 40; ask.rlim_max = 2000000; int beyond = setrlimit(RLIMIT_NOFILE, &ask) == -1 && errno == EPERM;
+    setrlimit(RLIMIT_NOFILE, &lim);
+    check("the open-file limit is kept and enforced", lowered && full && top == 39 && far && seen && upside && beyond);
 
     // Many short-lived children, to catch leaks: 300 by vfork and exec.
     int okc = 0;
