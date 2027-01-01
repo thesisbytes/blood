@@ -62,7 +62,7 @@ if is_elf "$PY"; then
   if [ -d "$LIB" ]; then
     set -- "$@" /bin/python3="$PY" "$PY=$PY"
     for f in $(find "$LIB" -type f ! -name '* *' ! -path '*/test/*' ! -path '*/tests/*' ! -path '*/__pycache__/*' ! -path '*/idlelib/*' \
-               ! -path '*/tkinter/*' ! -path '*/turtledemo/*' ! -path '*/lib2to3/*' ! -path '*/ensurepip/*' ! -path '*/config-*' \
+               ! -path '*/tkinter/*' ! -path '*/turtledemo/*' ! -path '*/lib2to3/*' ! -path '*/config-*' \
                ! -path '*/dist-packages/*' ! -path '*/site-packages/*'); do set -- "$@" "$f=$f"; done
   fi
 fi

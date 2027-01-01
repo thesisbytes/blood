@@ -452,8 +452,10 @@ fn in_use(p: Proc, n: u64) -> bool {
 /// Frees deleted files that nothing refers to any more.
 fn reap_gone(mut p: Proc) needs { Hw, std.Unsafe } {
     if p.disk.gone == 0 { return }
-    for n in 0..p.disk.nodes.len() {
-        if p.disk.nodes[n].gone && !in_use(p, n) { disk_reap(mut p.disk, n) }
+    let waiting = std.mem.replace(mut p.disk.dead, [])
+    for n in waiting {
+        if !p.disk.nodes[n].gone { continue }
+        if in_use(p, n) { p.disk.dead.push(n) } else { disk_reap(mut p.disk, n) }
     }
 }
 
@@ -535,6 +537,7 @@ fn map(mut p: Proc, hint: u64, len: u64, prot: u64, how: u64, node: u64, off: u6
             p.disk.nodes[back] = move hidden
         }
         p.disk.gone += 1
+        p.disk.dead.push(back)
         if disk_resize(mut p.disk, back, size) != 0 {
             disk_reap(mut p.disk, back)
             return fault_code(ENOMEM)
@@ -1122,14 +1125,16 @@ fn list_dir(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Unsa
     if !fd_ok(p, fd) || !can_read(p, fd) { return fault_code(EBADF) }
     let dir = p.disk.nodes[p.fds[fd].node].path.clone()
     if dir.is_empty() { return 0 }
-    let under = if dir == "/" { "/" } else { "$dir/" }
     let used = 0u64
     let cell = p.fds[fd].cell
-    while p.cells[cell] < p.disk.nodes.len() {
-        let i = p.cells[cell]
-        let path = p.disk.nodes[i].path.clone()
-        let name = if path.len() > under.len() && path.starts_with(under) { path[under.len()..path.len()].clone() } else { "" }
-        if !name.is_empty() && !name.contains("/") {
+    let folder = p.fds[fd].node
+    // The place in the listing is a node number: everything below it has been told already.
+    let k = kid_at(p.disk, folder, p.cells[cell])
+    while folder < p.disk.kids.len() && k < p.disk.kids[folder].len() {
+        let i = p.disk.kids[folder][k]
+        k += 1
+        let name = base_of(p.disk.nodes[i].path)
+        if !name.is_empty() {
             let size = (19 + name.len() + 1 + 7) / 8 * 8
             if used + size > len { break }
             if !zero(mut p, at + used, size) { return fault_code(EFAULT) }
@@ -2378,6 +2383,11 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             }
             len
         },
+        // Extended attributes: no file has any. Listing gives an empty list, asking for one says "no such
+        // attribute", setting or removing one says "not supported", which is what programs copying files expect.
+        194 | 195 | 196 => 0,
+        191 | 192 | 193 => fault_code(61),
+        188 | 189 | 190 | 197 | 198 | 199 => fault_code(95),
         _ => fault_code(ENOSYS),
     }
 }

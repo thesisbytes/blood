@@ -514,7 +514,11 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
                 print(mut con, "net: no network card found (BloodOS knows virtio-net only)\n")
             }
         },
-        "df" => print(mut con, "disk: ${sh.p.disk.used / 1024} KiB used of ${sh.p.disk.limit / 1048576} MiB, ${sh.p.disk.made} files made\n"),
+        "df" => {
+            // What memory allows (half of it), and next to it what the keep drive can hold: the smaller one counts for what survives.
+            print(mut con, "disk: ${sh.p.disk.used / 1024} KiB used of ${sh.p.disk.limit / 1048576} MiB (half of memory), ${sh.p.disk.made} files made of at most $MAX_FILES\n")
+            print(mut con, keep_text(sh.p.keep))
+        },
         "ps" => {
             if tasks_left(sh.p) == 0 { print(mut con, "nothing is running\n") }
             for i in 0..sh.p.tasks.len() {

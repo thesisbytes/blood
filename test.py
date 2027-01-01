@@ -342,6 +342,10 @@ if b"/bin/claude" in head:
     daily = []
     if not ssh_steps: print("   skipped: ssh into it (no sshd on the disk, or no ssh here)")
     if b"/bin/python3" in head: daily += [("python3 -c 'import json, hashlib, subprocess; print(json.dumps([hashlib.sha256(b\"x\").hexdigest()[:8], subprocess.run([\"echo\", \"sub\"], capture_output=True).stdout.decode().strip()]))'", b'["2d711642", "sub"]')]
+    if b"/bin/python3" in head:
+        # Folders keep a list of what is in them: many files, a folder moved with all inside it, names freed and used again.
+        daily += [("python3 -c 'import os, shutil; r = \"/root/many\"; [os.makedirs(f\"{r}/a/d{i}\") for i in range(30)]; [open(f\"{r}/a/d{i % 30}/f{i}\", \"w\").close() for i in range(3000)]; [os.remove(f\"{r}/a/d{i % 30}/f{i}\") for i in range(0, 3000, 3)]; [open(f\"{r}/a/d{i % 30}/g{i}\", \"w\").close() for i in range(500)]; os.rename(r + \"/a\", r + \"/b\"); n = sum(len(f) for _, _, f in os.walk(r)); one = len(os.listdir(r + \"/b/d7\")); ok = os.path.exists(r + \"/b/d7/g7\") and not os.path.exists(r + \"/a\"); shutil.rmtree(r); print(\"many:\", n, one, ok, os.path.exists(r))'", b"many: 2500 117 True False")]
+    if any(n.endswith(b"/ensurepip/__init__.py") for n in head): daily += [("bash -c 'python3 -m venv /tmp/v && /tmp/v/bin/pip --version'", b"from /tmp/v/lib/python3")]
     if b"/usr/lib/git-core/git-remote-http" in head and shutil.which("git"):
         import http.server, functools
         shutil.rmtree("build/t/daily", ignore_errors=True); os.makedirs("build/t/daily/www")

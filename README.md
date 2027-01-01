@@ -102,7 +102,7 @@ A machine started with a key starts sshd by itself before the first prompt; `sta
 hand after `kill all`. `scp` and `sftp` work. The host key is made on first start and kept by the keep drive. The forwarded port is open on 127.0.0.1 of the machine running QEMU only.
 
 **Everyday tools.** `mkdisk.sh` also takes, when your machine has them: Python with its standard library
-(no pip packages), git's helper for http and https, and `ssh` and `scp` for going out. Checked against servers on the machine
+and pip's bootstrap, so `python3 -m venv` works, git's helper for http and https, and `ssh` and `scp` for going out. Checked against servers on the machine
 running QEMU: `git clone` over http and over https with a verified certificate, clone, commit and push over ssh,
 `scp`, and Python with subprocesses, sqlite and https. A key made inside BloodOS with `ssh-keygen` lives in
 `/root/.ssh`, so it is kept only if there is a keep drive.
@@ -149,8 +149,9 @@ reboot or a kernel trap. With one (next section), they come back.
 
 - Files outlive the program that wrote them. Every program and the shell's own `write`, `cat`, `ls` and
   `rm` see the same files.
-- Written data is capped at a quarter of memory, 256 MiB at most, and 16384 files. Past that, writes fail
-  with ENOSPC. `df` shows the use.
+- Written data may take up to half of memory. Past that, writes fail with ENOSPC. `df` shows the use, the
+  limit, and how full the keep drive is. The keep drive warns from four fifths full; what no longer fits on it
+  stays in memory only, and it says so.
 - Files from `disk.img` are never changed in place: the first write to one copies it.
 - A deleted file stays readable by whatever still has it open or mapped.
 - Not supported: hard links, and writing to a file through a shared memory mapping (asking for one is

@@ -10,7 +10,7 @@ const EFBIG: u64 = 27
 const ENOSPC: u64 = 28
 const ENAMETOOLONG: u64 = 36
 const ENOTEMPTY: u64 = 39
-const MAX_FILES: u64 = 16384
+const MAX_FILES: u64 = 1000000
 const MAX_PATH: u64 = 1024
 /// Sizes and offsets past this are refused as too big (EFBIG). Below it, not fitting means the disk is full (ENOSPC).
 const MAX_SIZE: u64 = 0x10000000000
@@ -21,16 +21,75 @@ struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, r
 
 /// `used` is every byte charged against `limit`: each written file's pages, plus one page per created node.
 /// `changes` counts everything that alters what a save would hold; the keep drive saves when it has moved.
-struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64 }
+/// `kids[n]`: the nodes directly inside folder `n`, in rising order, so that listing a folder, asking whether it
+/// is empty and moving it cost as much as the folder is big, not as much as the whole disk. `dead`: the deleted
+/// nodes still waiting for their last user.
+struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, dead: Vec<u64> }
 
-fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0 } }
+fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], dead: [] } }
+
+/// What a file or folder costs besides its bytes: its name, its entry, its place in the index.
+const NODE_COST: u64 = 512
+
+/// Where in folder `up`'s list the first node numbered `from` or higher is.
+fn kid_at(d: Disk, up: u64, from: u64) -> u64 {
+    if up >= d.kids.len() { return 0 }
+    let lo = 0u64
+    let hi = d.kids[up].len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if d.kids[up][mid] < from { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn kid_add(mut d: Disk, up: u64, n: u64) {
+    while d.kids.len() <= up { d.kids.push([]) }
+    d.kids[up].push(n)
+    // A new node usually has the highest number and stays last; one that reuses a freed number walks down to its place.
+    let i = d.kids[up].len() - 1
+    while i > 0 && d.kids[up][i - 1] > d.kids[up][i] {
+        let t = d.kids[up][i - 1]
+        d.kids[up][i - 1] = d.kids[up][i]
+        d.kids[up][i] = t
+        i -= 1
+    }
+}
+
+fn kid_del(mut d: Disk, up: u64, n: u64) {
+    let i = kid_at(d, up, n)
+    if up < d.kids.len() && i < d.kids[up].len() && d.kids[up][i] == n { let _ = d.kids[up].remove(i) ?? NONE }
+}
+
+fn base_of(path: str) -> str {
+    let cut = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = i } }
+    path[cut + 1..path.len()].clone()
+}
+
+/// Everything inside folder `n`, at any depth, each folder before what is in it.
+fn inside(d: Disk, n: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let todo: Vec<u64> = [n]
+    let at = 0u64
+    while at < todo.len() {
+        let f = todo[at]
+        at += 1
+        if f >= d.kids.len() { continue }
+        for k in d.kids[f] {
+            all.push(k)
+            if is_dir(d, k) { todo.push(k) }
+        }
+    }
+    all
+}
 
 fn is_dir(d: Disk, n: u64) -> bool { d.nodes[n].mode & 0xF000 == 0x4000 }
 
 fn new_disk() -> Disk needs { Hw, std.Unsafe } {
     let d = empty_disk()
     d.boot = wall_clock() - Hw.info(12) / 1000
-    d.limit = least(Hw.info(6) / 4, 268435456)
+    d.limit = Hw.info(6) / 2
     d.nodes = read_image()
     for i in 0..d.nodes.len() {
         d.nodes[i].mtime = d.boot
@@ -46,6 +105,10 @@ fn new_disk() -> Disk needs { Hw, std.Unsafe } {
         }
         d.index.insert(dir.clone(), d.nodes.len())
         d.nodes.push(Node { path: dir.clone(), data: 0, size: 0, cap: 0, mode, link: "", ram: true, made: false, gone: false, mtime: d.boot, uid: 0, gid: 0 })
+    }
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].path == "/" || d.nodes[i].path.is_empty() { continue }
+        if d.index.lookup(parent_of(d.nodes[i].path)) is .Some(up) { kid_add(mut d, up, i) }
     }
     d
 }
@@ -64,7 +127,7 @@ fn disk_create(mut d: Disk, path: str, mode: u64, link: str) -> u64 needs { Hw }
     if d.index.contains(path) { return fault_code(EEXIST) }
     let .Some(up) = d.index.lookup(parent_of(path)) else { return fault_code(ENOENT) }
     if !is_dir(d, up) { return fault_code(ENOTDIR) }
-    if d.made >= MAX_FILES || d.used + PAGE > d.limit { return fault_code(ENOSPC) }
+    if d.made >= MAX_FILES || d.used + NODE_COST > d.limit { return fault_code(ENOSPC) }
     let node = Node { path: path.clone(), data: 0, size: 0, cap: 0, mode, link: link.clone(), ram: true, made: true, gone: false, mtime: now_secs(d), uid: 0, gid: 0 }
     let n = d.free.pop() ?? NONE
     if n == NONE {
@@ -74,9 +137,11 @@ fn disk_create(mut d: Disk, path: str, mode: u64, link: str) -> u64 needs { Hw }
         d.nodes[n] = move node
     }
     d.index.insert(path.clone(), n)
+    if n < d.kids.len() && !d.kids[n].is_empty() { d.kids[n] = [] }
+    kid_add(mut d, up, n)
     d.changes += 1
     d.made += 1
-    d.used += PAGE
+    d.used += NODE_COST
     n
 }
 
@@ -162,10 +227,12 @@ fn disk_put(mut d: Disk, n: u64, text: str) -> u64 needs { Hw, std.Unsafe } {
 /// Takes a name out of the tree. Its bytes stay until nothing has it open or mapped; then `disk_reap`.
 fn disk_drop(mut d: Disk, n: u64) {
     let _ = d.index.remove(d.nodes[n].path.clone())
+    if d.index.lookup(parent_of(d.nodes[n].path)) is .Some(up) { kid_del(mut d, up, n) }
     d.changes += 1
     d.nodes[n].path = ""
     d.nodes[n].gone = true
     d.gone += 1
+    d.dead.push(n)
 }
 
 fn disk_reap(mut d: Disk, n: u64) needs { Hw } {
@@ -174,7 +241,7 @@ fn disk_reap(mut d: Disk, n: u64) needs { Hw } {
         d.used -= d.nodes[n].cap
     }
     if d.nodes[n].made {
-        d.used -= PAGE
+        d.used -= NODE_COST
         d.made -= 1
     }
     d.nodes[n] = Node { path: "", data: 0, size: 0, cap: 0, mode: 0, link: "", ram: true, made: false, gone: false, mtime: 0, uid: 0, gid: 0 }
@@ -183,9 +250,8 @@ fn disk_reap(mut d: Disk, n: u64) needs { Hw } {
 }
 
 fn disk_empty(d: Disk, dir: str) -> bool {
-    let under = if dir == "/" { "/" } else { "$dir/" }
-    for i in 0..d.nodes.len() { if d.nodes[i].path.len() > under.len() && d.nodes[i].path.starts_with(under) { return false } }
-    true
+    let .Some(n) = d.index.lookup(dir) else { return true }
+    n >= d.kids.len() || d.kids[n].is_empty()
 }
 
 /// Renames a file or a whole folder. Anything it replaces is dropped and reported in `victim`.
@@ -203,10 +269,7 @@ fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 {
         // Everything inside moves too. Refuse if any path would get too long, before changing anything:
         // otherwise nesting a folder over and over grows paths without limit and eats the kernel's memory.
         let grows = if new.len() > old.len() { new.len() - old.len() } else { 0 }
-        let under = "$old/"
-        for i in 0..d.nodes.len() {
-            if d.nodes[i].path.len() + grows > MAX_PATH && d.nodes[i].path.starts_with(under) { return fault_code(ENAMETOOLONG) }
-        }
+        for i in inside(d, n) { if d.nodes[i].path.len() + grows > MAX_PATH { return fault_code(ENAMETOOLONG) } }
     }
     if d.index.lookup(new) is .Some(t) {
         if folder && !is_dir(d, t) { return fault_code(ENOTDIR) }
@@ -216,16 +279,16 @@ fn disk_rename(mut d: Disk, old: str, new: str, mut victim: u64) -> u64 {
         victim = t
     }
     if folder {
-        let under = "$old/"
-        for i in 0..d.nodes.len() {
+        for i in inside(d, n) {
             let path = d.nodes[i].path.clone()
-            if !path.starts_with(under) { continue }
-            let moved = "$new/${path[under.len()..path.len()]}"
+            let moved = "$new/${path[old.len() + 1..path.len()]}"
             let _ = d.index.remove(path)
             d.index.insert(moved.clone(), i)
             d.nodes[i].path = moved
         }
     }
+    if d.index.lookup(parent_of(old)) is .Some(was) { kid_del(mut d, was, n) }
+    kid_add(mut d, up, n)
     let _ = d.index.remove(old)
     d.index.insert(new.clone(), n)
     d.nodes[n].path = new.clone()

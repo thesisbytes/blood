@@ -1,5 +1,6 @@
 // Things a misbehaving program might try. BloodOS should refuse each one and keep running.
 #define _GNU_SOURCE
+#include <sys/vfs.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -191,14 +192,18 @@ int main(int argc, char **argv) {
     check("full disk says ENOSPC and recovers", wrote > 0 && r == -1 && full == ENOSPC && after == sizeof chunk);
 
     // Make files until the kernel says stop, then delete them all.
-    char name[64]; int made = 0, last = 0;
+    // The room for files grows with memory, so first take all of it but a megabyte: then names alone must run out.
+    char name[64]; int made = 0, last = 0; struct statfs room; statfs("/tmp", &room);
+    int bulk = open("/tmp/hostile.bulk", O_CREAT | O_WRONLY, 0644); long most = (long)room.f_bavail * room.f_bsize - (1 << 20);
+    if (bulk < 0 || most < 0 || ftruncate(bulk, most) != 0) { puts("hostile: could not fill the disk"); }
+    close(bulk);
     for (; made < 20000; made++) {
         sprintf(name, "/tmp/hostile.%d", made);
         int one = open(name, O_CREAT | O_WRONLY, 0644);
         if (one < 0) { last = errno; break; }
         close(one);
     }
-    for (int i = 0; i < made; i++) { sprintf(name, "/tmp/hostile.%d", i); unlink(name); }
+    for (int i = 0; i < made; i++) { sprintf(name, "/tmp/hostile.%d", i); unlink(name); } unlink("/tmp/hostile.bulk");
     check("too many files says ENOSPC", made > 1000 && made < 20000 && last == ENOSPC && access("/tmp/hostile.0", F_OK) == -1);
 
     // Nesting a folder inside a long-named folder, over and over, made every path inside it longer each

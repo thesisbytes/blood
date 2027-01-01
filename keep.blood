@@ -44,11 +44,14 @@ struct Keep {
     /// Saves that failed since boot, and why the last one did.
     fails: u64
     last_fail: str
+    /// Bytes the last save needed, whether it fitted or not, and whether the "nearly full" warning has been given.
+    full: u64
+    warned: bool
 }
 
 fn empty_keep() -> Keep {
     Keep { on: false, io: 0, ring: 0, size: 0, seen: 0, req: 0, buf: 0, flush: false, sectors: 0, slot: 0, active: NONE, seq: 0,
-           why: "", note: "", saved: 0, last: 0, took: 0, files: 0, bytes: 0, told: false, fails: 0, last_fail: "" }
+           why: "", note: "", saved: 0, last: 0, took: 0, files: 0, bytes: 0, told: false, fails: 0, last_fail: "", full: 0, warned: false }
 }
 
 // ---- The drive: legacy virtio-blk over PCI port I/O, polled ----
@@ -274,6 +277,7 @@ fn keep_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     }
     let meta_room = page_up(meta_len + 8)
     let total = PAGE + meta_room + data_len
+    k.full = total
     if total / 512 > k.slot {
         return fault_code(ENOSPC)
     }
@@ -502,17 +506,24 @@ fn keep_sync(mut k: Keep, d: Disk, mut con: Con, must: bool) -> u64 needs { Hw, 
     if d.changes == k.saved { return 0 }
     if !must && Hw.info(12) < k.last + 1000 + k.took * 10 { return 0 }
     let r = keep_save(mut k, d)
+    let room = k.slot * 512
     if r == 0 {
         k.told = false
+        // Said early: from four fifths full, once, and again only after it has been well below.
+        if k.full * 5 >= room * 4 && !k.warned {
+            k.warned = true
+            paint(mut con, RED, "\n[keep] the kept files fill ${k.full * 100 / room}% of the drive (${k.full / 1048576} of ${room / 1048576} MiB). Past 100% nothing more is saved.\n")
+        }
+        if k.full * 10 < room * 7 { k.warned = false }
         return 0
     }
     k.fails += 1
-    k.last_fail = if r == fault_code(ENOSPC) { "the kept files did not fit on the drive" } else if r == fault_code(ENOMEM) { "out of memory" } else { "the drive failed" }
+    k.last_fail = if r == fault_code(ENOSPC) { "the kept files (${k.full / 1048576} MiB) did not fit on the drive" } else if r == fault_code(ENOMEM) { "out of memory" } else { "the drive failed" }
     // Try again later, not at once.
     k.last = Hw.info(12)
     if !k.told {
         k.told = true
-        let why = if r == fault_code(ENOSPC) { "the kept files no longer fit on the drive" } else if r == fault_code(ENOMEM) { "out of memory" } else { "the drive failed" }
+        let why = if r == fault_code(ENOSPC) { "the kept files need ${k.full / 1048576} MiB and the drive has room for ${room / 1048576}. Files stay in memory only, until some are removed" } else if r == fault_code(ENOMEM) { "out of memory" } else { "the drive failed" }
         paint(mut con, RED, "\n[keep] not saved: $why\n")
     }
     r
@@ -521,7 +532,8 @@ fn keep_sync(mut k: Keep, d: Disk, mut con: Con, must: bool) -> u64 needs { Hw, 
 fn keep_text(k: Keep) -> str {
     if !k.on && k.why.is_empty() { return "keep: no drive. Files are gone when the machine restarts.\n" }
     let room = k.slot * 512 / 1048576
-    let state = if !k.why.is_empty() { "NOT SAVING: ${k.why}" } else if k.seq == 0 { "nothing saved yet" } else { "save ${k.seq}: ${k.files} files, ${k.bytes / 1024} KiB" }
+    let fill = if k.slot == 0 { 0 } else { k.full * 100 / (k.slot * 512) }
+    let state = if !k.why.is_empty() { "NOT SAVING: ${k.why}" } else if k.seq == 0 { "nothing saved yet" } else { "save ${k.seq}: ${k.files} files, ${k.bytes / 1024} KiB, $fill% full, ${k.took} ms." }
     let extra = if k.note.is_empty() || k.note == "new" { "" } else { " (${k.note})" }
     let failed = if k.fails == 0 { "" } else { " ${k.fails} saves failed since boot, the last because ${k.last_fail}." }
     "keep: ${k.sectors / 2048} MiB drive, room for $room MiB of files. $state$extra$failed\n"
