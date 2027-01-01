@@ -20,7 +20,24 @@ static int listed(const char *dir, const char *want) { DIR *d = opendir(at(dir))
 static void put(const char *name, const char *text) { int f = open(at(name), O_CREAT | O_WRONLY | O_TRUNC, 0644); write(f, text, strlen(text)); close(f); }
 static int holds(const char *name, const char *text) { char b[64] = ""; int f = open(at(name), O_RDONLY); if (f < 0) return 0; read(f, b, 63); close(f); return !strcmp(b, text); }
 static long number(const char *dir, const char *name) { DIR *d = opendir(at(dir)); struct dirent *e; long r = -1; while (d && (e = readdir(d))) if (!strcmp(e->d_name, name)) r = e->d_ino; if (d) closedir(d); return r; }
+// Random work with files and symbolic links that lead to each other, to a folder and to nothing; every answer and what
+// every name is afterwards, in one number. As root, Linux gives the same one.
+static int sym(long seed, long N) {unsigned long s=88172645463325252ul^(seed*2654435761ul),h=1469598103934665603ul;char n[8][16],b[300];
+ mkdir("/tmp/lsr",0755);chdir("/tmp/lsr");mkdir("d",0755);mkdir("e",0755);for(int i=0;i<8;i++)sprintf(n[i],"%s/%c",i<4?"d":"e",'a'+i%4);
+ for(long i=0;i<N;i++){s^=s<<13;s^=s>>7;s^=s<<17;int x=(s>>8)%8,y=(s>>16)%8,w=(s>>24)%12;long r=0;errno=0;
+  if(w<2){int f=open(n[x],O_CREAT|O_WRONLY,0644);r=f<0?-1:1;if(f>=0){char k='A'+i%26;pwrite(f,&k,1,i%3);close(f);}}
+  else if(w<4){sprintf(b,(s>>40)%3==0?"../%s":(s>>40)%3==1?"/tmp/lsr/%s":"%s",n[y]);if((s>>44)%9==0)strcpy(b,"../d");if((s>>44)%9==1)strcpy(b,"gone");r=symlink(b,n[x])?-1:1;}
+  else if(w<7)r=link(n[x],n[y])?-1:1;else if(w==7)r=linkat(AT_FDCWD,n[x],AT_FDCWD,n[y],AT_SYMLINK_FOLLOW)?-1:1;
+  else if(w<10)r=unlink(n[x])?-1:1;else if(w==10)r=rename(n[x],n[y])?-1:1;
+  else{memset(b,0,300);r=readlink(n[x],b,299);if(r<0)r=-1;for(char*q=b;*q;q++)r=r*31+*q;}
+  h=(h^(unsigned long)r)*1099511628211ul;
+  for(int j=0;j<8;j++){struct stat t;long q=lstat(n[j],&t)?-1:(long)t.st_nlink*100000+(t.st_mode>>12)*1000+t.st_size;h=(h^(unsigned long)q)*1099511628211ul;q=stat(n[j],&t)?-1:S_ISDIR(t.st_mode)?5:(long)t.st_nlink*1000+t.st_size;h=(h^(unsigned long)q)*1099511628211ul;}}
+ for(int j=0;j<8;j++)unlink(n[j]);unlink("d/gone");unlink("e/gone");rmdir("d");rmdir("e");chdir("/");printf("links: sym %ld %ld %016lx%s\n",seed,N,h,rmdir("/tmp/lsr")?" LEFT":"");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 3 && !strcmp(argv[1], "sym")) return sym(atol(argv[2]), atol(argv[3]));
     setvbuf(stdout, 0, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "pair")) { int f = open("/tmp/pair1", O_CREAT | O_WRONLY, 0644); write(f, "p", 1); close(f); printf("links: pair %d\n", link("/tmp/pair1", "/tmp/pair2")); return 0; }
     if (argc > 1 && !strcmp(argv[1], "single")) {   // after the kernel prompt's own rm took /tmp/pair1
@@ -71,7 +88,11 @@ int main(int argc, char **argv) {
             int through = linkat(AT_FDCWD, at("d/sym"), AT_FDCWD, at("d/s3"), AT_SYMLINK_FOLLOW) == 0 && !stat(at("d/f"), &f1) && !lstat(at("d/s3"), &f3) && f1.st_ino == f3.st_ino && S_ISREG(f3.st_mode);
             chmod(top, 0777); chmod(at("d"), 0777); fflush(stdout); pid_t who = fork(); if (who == 0) { setgid(1000); setuid(1000); _exit(link(at("d/sym"), at("d/stolen")) == -1 && errno == EPERM); }
             int how; waitpid(who, &how, 0); chmod(at("d"), 0755);
-            right += own && through && WEXITSTATUS(how) == 1 && unlink(at("d/s2")) == 0 && unlink(at("d/s3")) == 0 && !lstat(at("d/sym"), &l1) && l1.st_nlink == 1;
+            // A link to itself leads nowhere, and nothing is made there; a path may go through forty links and no more.
+            char c[300], nm[32], was[300]; int chain = 0; unlink(at("d/self")); int nowhere = symlink("self", at("d/self")) == 0 && open(at("d/self"), O_CREAT | O_WRONLY, 0644) == -1 && stat(at("d/self"), &f1) == -1 && mkdir(at("d/self/x"), 0755) == -1 && unlink(at("d/self")) == 0;
+            strcpy(was, "f"); for (int i = 0; i < 41; i++) { snprintf(nm, sizeof nm, "d/c%d", i); snprintf(c, sizeof c, "%s", at(nm)); symlink(was, c); chain += stat(c, &f1) == 0; snprintf(was, sizeof was, "c%d", i); }
+            for (int i = 0; i < 41; i++) { snprintf(nm, sizeof nm, "d/c%d", i); unlink(at(nm)); }
+            right += nowhere && chain == 40 && own && through && WEXITSTATUS(how) == 1 && unlink(at("d/s2")) == 0 && unlink(at("d/s3")) == 0 && !lstat(at("d/sym"), &l1) && l1.st_nlink == 1;
         }
         int many = 0; char nm[32]; for (; many < 2000; many++) { snprintf(nm, sizeof nm, "e/m%d", many); if (link(at("d/f"), at(nm))) break; }
         right += many == 999 && errno == EMLINK;                                                                  // a thousand names and no more (one is d/g)

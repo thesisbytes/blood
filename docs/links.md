@@ -58,6 +58,8 @@ Hard links for plain files, where both names are under `/tmp` or `/dev/shm`. Any
   to all and says nothing. On the keep drive it is a name record like any other, but the first save that holds one
   sets feature bit 1 in the superblock, so that a kernel which knows names for plain files only (one day of
   kernels, `48a99e9` to `642b04e`) refuses the drive instead of calling the save damaged. Tried with `642b04e`.
+- **A path goes through forty links and no more**, as on Linux; a link to itself leads nowhere (ENOENT here, ELOOP on Linux)
+  and nothing can be made through it. `links sym` mixes links, files and names at random; Linux gives the same number.
 
 Tested with `programs/links.c`: 17 fixed checks and a random test (three names in two folders, every answer and every
 `st_nlink`, size and listing folded into one number) that gives Linux's number for the same seed, and `links edges`

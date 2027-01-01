@@ -281,7 +281,8 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
     // A process shut into a folder (chroot) names everything from that folder's top.
     let root = jail(p)
     let full = if path.starts_with("/") { "$root$path" } else { "${p.cwd}/$path" }
-    for _ in 0..16 {
+    // Forty links in one path are followed, as on Linux.
+    for _ in 0..41 {
         let out = ""
         let hopped = false
         let parts = full.split("/")
@@ -304,7 +305,7 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
             }
             if !link.is_empty() && (follow || !last) {
                 // A link is read where it lies: in a folder closed to the caller it leads nowhere.
-                if faked.is_empty() && !may_reach(p, next) { return "/proc/closed" }
+                if faked.is_empty() && !may_reach(p, next) { return "/proc/closed/way" }
                 let rest = ""
                 for j in i + 1..parts.len() { rest = "$rest/${parts[j]}" }
                 full = if link.starts_with("/") { "$root$link$rest" } else { "$out/$link$rest" }
@@ -319,7 +320,9 @@ fn resolve(p: Proc, path: str, follow: bool) -> str {
             return if out.is_empty() { "/" } else { out }
         }
     }
-    if root.is_empty() { full } else { root }
+    // Too many, or a link that leads to itself: nowhere. Never the link itself, which would then be opened as a
+    // file. And never a name that could be made: the folder is not there, so O_CREAT finds nowhere either.
+    "/proc/closed/way"
 }
 
 /// Which process a path under /proc is about: "/proc/self" or "/proc/PID", with or without more behind it.
