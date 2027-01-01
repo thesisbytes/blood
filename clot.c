@@ -49,7 +49,11 @@ void hw_ser_drain(void){
   if(!have_serial){ ser_tail=ser_head; return; }
   while(ser_tail!=ser_head && (inb(0x3FD)&0x20)){ for(int i=0;i<16 && ser_tail!=ser_head;i++){ outb(0x3F8,ser_ring[ser_tail&0xFFFF]); ser_tail++; } } }
 u64 hw_ser_put(u64 b){ if(!have_serial&&!vcon_on) return 1; if(hw_ser_room()==0){ hw_ser_drain(); if(hw_ser_room()==0) return 0; }
-  ser_ring[ser_head&0xFFFF]=(u8)b; ser_head++; hw_ser_drain(); return 1; }
+  ser_ring[ser_head&0xFFFF]=(u8)b; ser_head++;
+  // The virtio console is told once per buffer, not per byte: each telling leaves the machine. What is short of a
+  // buffer goes out at the next hw_ser_drain, which every round of the scheduler and of the prompt does.
+  if(!vcon_on || ((ser_head-ser_tail)&0xFFFF)>=2048) hw_ser_drain();
+  return 1; }
 // The trap path: what is waiting goes first if it can, then this byte, with a bounded wait.
 static void ser(u8 c){ if(!have_serial) return; hw_ser_drain(); for(int i=0;i<100000&&!(inb(0x3FD)&0x20);i++); outb(0x3F8,c); }
 static void sputs(const char*s){ while(*s) ser(*s++); }
@@ -181,6 +185,8 @@ u32 hw_inl(u16 p){ u32 v; __asm__ volatile("inl %1,%0":"=a"(v):"Nd"(p)); return 
 // single bytes. Legacy virtio over port I/O, polled, one port: queue 0 brings typing in, queue 1 takes output.
 // If it is not there, or looks wrong, everything stays on the serial port. The trap path always uses serial.
 #define VQ_MAX 128
+// The device reads these rings on its own: the compiler must not move a write past the one that announces it.
+#define VBAR __asm__ volatile("":::"memory")
 static u16 vio, vqn[2], vseen[2];
 static u8 vring[2][3*4096] __attribute__((aligned(4096)));
 static u8 vrx[8][256], vtx[8][2048], vtx_free[8];
@@ -189,7 +195,7 @@ static u64 vphys(void*p){ return (u64)p-KBASE; }
 static u8* vavail(int q){ return vring[q]+16*vqn[q]; }
 static u8* vused(int q){ return vring[q]+4096; }
 static void vdesc(int q,int i,void*buf,u32 len,u16 flags){ u8*d=vring[q]+i*16; *(u64*)d=vphys(buf); *(u32*)(d+8)=len; *(u16*)(d+12)=flags; *(u16*)(d+14)=0; }
-static void vpost(int q,u16 id){ u8*a=vavail(q); u16 idx=*(u16*)(a+2); *(u16*)(a+4+(idx%vqn[q])*2)=id; *(u16*)(a+2)=idx+1; }
+static void vpost(int q,u16 id){ u8*a=vavail(q); u16 idx=*(u16*)(a+2); *(u16*)(a+4+(idx%vqn[q])*2)=id; VBAR; *(volatile u16*)(a+2)=idx+1; VBAR; }
 static void vcon_init(void){
   for(u32 dev=0;dev<32;dev++){
     hw_outl(0xCF8,0x80000000|dev<<11); if(hw_inl(0xCFC)!=0x10031AF4) continue;
@@ -200,15 +206,16 @@ static void vcon_init(void){
       vqn[q]=n; for(u32 i=0;i<sizeof vring[q];i++) vring[q][i]=0; *(u16*)vavail(q)=1; vseen[q]=0; hw_outl(vio+8,(u32)(vphys(vring[q])>>12)); }
     for(int i=0;i<8;i++){ vdesc(0,i,vrx[i],256,2); vpost(0,i); vtx_free[i]=1; }
     outb(vio+0x12,7); hw_outw(vio+0x10,0); vcon_on=1; return; } }
-// Typing that arrived: into a small ring, and the buffers go back to the device.
+// Typing that arrived: into a small ring, and the buffers go back to the device. With no room for a whole buffer
+// it stays with the device, and QEMU holds the rest of a long paste back, as the serial port does.
 static void vcon_take(void){ u8*u=vused(0); int any=0;
-  while(vseen[0]!=*(u16*)(u+2)){ u8*e=u+4+(vseen[0]%vqn[0])*8; u32 id=*(u32*)e,len=*(u32*)(e+4);
+  while(vseen[0]!=*(volatile u16*)(u+2) && ((vin_h-vin_t)&1023)<=1023-256){ VBAR; u8*e=u+4+(vseen[0]%vqn[0])*8; u32 id=*(u32*)e,len=*(u32*)(e+4);
     if(id<8){ if(len>256) len=256; for(u32 i=0;i<len;i++) if(((vin_h-vin_t)&1023)<1023){ vin[vin_h&1023]=vrx[id][i]; vin_h++; } vdesc(0,id,vrx[id],256,2); vpost(0,id); any=1; }
     vseen[0]++; }
   if(any) hw_outw(vio+0x10,0); }
 // Output: whatever waits in the ring, as many buffers as the device has given back.
 static void vcon_out(void){ u8*u=vused(1);
-  while(vseen[1]!=*(u16*)(u+2)){ u32 id=*(u32*)(u+4+(vseen[1]%vqn[1])*8); if(id<8) vtx_free[id]=1; vseen[1]++; }
+  while(vseen[1]!=*(volatile u16*)(u+2)){ VBAR; u32 id=*(u32*)(u+4+(vseen[1]%vqn[1])*8); if(id<8) vtx_free[id]=1; vseen[1]++; }
   int any=0;
   while(ser_tail!=ser_head){ int f=-1; for(int i=0;i<8;i++) if(vtx_free[i]){ f=i; break; } if(f<0) break;
     u32 n=(ser_head-ser_tail)&0xFFFF; if(n>2048) n=2048; for(u32 i=0;i<n;i++) vtx[f][i]=ser_ring[(ser_tail+i)&0xFFFF];

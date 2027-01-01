@@ -58,7 +58,11 @@ struct Con {
     x: u64
     y: u64
     attr: u64
+    /// What should be on the screen, and what is: see `show`. `painted`: when it was last brought up to date.
     cells: Vec<u64>
+    drawn: Vec<u64>
+    dirty: bool
+    painted: u64
 }
 
 fn open_console() -> Con needs { Hw, std.Unsafe } {
@@ -72,7 +76,7 @@ fn open_console() -> Con needs { Hw, std.Unsafe } {
     let font = if peek8(psf) == 0x72 { psf + peek32(psf + 8) } else { psf + 4 }
     Con {
         base: Hw.info(0), pitch: Hw.info(1), pixels, cols, rows, scale, font,
-        x: 0, y: 1, attr: TEXT, cells: Vec.filled(cols * rows, 0xFFFF),
+        x: 0, y: 1, attr: TEXT, cells: Vec.filled(cols * rows, 0xFFFF), drawn: Vec.filled(cols * rows, 0xFFFF), dirty: false, painted: 0,
     }
 }
 
@@ -85,12 +89,31 @@ fn rgb(c: u64) -> u32 {
     }
 }
 
-/// Draws one cell if it changed. Every visible byte on screen goes through here.
-fn cell(mut con: Con, x: u64, y: u64, ch: u64, attr: u64) needs { std.Unsafe } {
-    let want = attr * 256 + ch
+/// Changes one cell. Every visible byte on screen goes through here, and appears at the next `show`.
+fn cell(mut con: Con, x: u64, y: u64, ch: u64, attr: u64) {
+    con.cells[y * con.cols + x] = attr * 256 + ch
+    con.dirty = true
+}
+
+/// Brings the screen up to date, at most 20 times a second unless `now`. Screen memory is slow: in a virtual
+/// machine each cell written in text mode is a trip out of it, and every scrolled line used to rewrite them all.
+fn show(mut con: Con, now: bool) needs { Hw, std.Unsafe } {
+    if !con.dirty { return }
+    let ms = Hw.info(12)
+    if !now && ms < con.painted + 50 { return }
+    con.painted = ms
+    con.dirty = false
+    for y in 0..con.rows { for x in 0..con.cols { draw(mut con, x, y) } }
+}
+
+/// Draws one cell if what is on the screen differs.
+fn draw(mut con: Con, x: u64, y: u64) needs { std.Unsafe } {
     let i = y * con.cols + x
-    if con.cells[i] == want { return }
-    con.cells[i] = want
+    let want = con.cells[i]
+    if con.drawn[i] == want { return }
+    con.drawn[i] = want
+    let attr = want / 256
+    let ch = want % 256
     if !con.pixels {
         poke16(con.base + i * 2, want.to_u16())
         return
@@ -108,24 +131,19 @@ fn cell(mut con: Con, x: u64, y: u64, ch: u64, attr: u64) needs { std.Unsafe } {
     }
 }
 
-fn clear(mut con: Con) needs { std.Unsafe } {
+fn clear(mut con: Con) {
     for y in 1..con.rows { for x in 0..con.cols { cell(mut con, x, y, 32, con.attr) } }
     con.x = 0
     con.y = 1
 }
 
-fn newline(mut con: Con) needs { std.Unsafe } {
+fn newline(mut con: Con) {
     con.x = 0
     if con.y + 1 < con.rows {
         con.y += 1
         return
     }
-    for y in 1..con.rows - 1 {
-        for x in 0..con.cols {
-            let below = con.cells[(y + 1) * con.cols + x]
-            cell(mut con, x, y, below % 256, below / 256)
-        }
-    }
+    for i in con.cols..(con.rows - 1) * con.cols { con.cells[i] = con.cells[i + con.cols] }
     for x in 0..con.cols { cell(mut con, x, con.rows - 1, 32, TEXT) }
 }
 
@@ -383,8 +401,12 @@ fn drip(mut con: Con, mut keys: Keys) needs { Hw, std.Unsafe } {
             }
         }
         if poll_key(mut keys) != 0 { break }
+        show(mut con, true)
+        Hw.ser_drain()
         pause_ms(20)
     }
+    show(mut con, true)
+    Hw.ser_drain()
     pause_ms(400)
     clear(mut con)
 }
@@ -426,7 +448,8 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
         let _ = sh.env.pop() ?? ""
         return
     }
-    if !cmd.contains("/") && sh.p.disk.index.contains("/bin/$cmd") {
+    // `sync` here is the prompt's own even with a /bin/sync on the disk: only ours can say whether it was saved.
+    if !cmd.contains("/") && cmd != "sync" && sh.p.disk.index.contains("/bin/$cmd") {
         let words = split_words(line)
         if Hw.info(20) == 0 { return print(mut con, "this CPU is too old to run Linux programs\n") }
         let _ = run_linux(mut con, mut keys, mut sh.p, sh.env, words, 0, [])
@@ -589,9 +612,15 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             print(mut con, "${v[at + rest.len()]}\n")
         },
         "fault" => Hw.fault(),
-        "reboot" => Hw.reboot(),
+        "reboot" => {
+            show(mut con, true)
+            Hw.ser_drain()
+            Hw.reboot()
+        },
         "halt" => {
             print(mut con, "Safe to power off.\n")
+            show(mut con, true)
+            Hw.ser_drain()
             Hw.halt()
         },
         "programs" => {
@@ -674,6 +703,7 @@ pub fn kmain() {
         let shown = 0u64
         while true {
             Hw.ser_drain()
+            show(mut con, false)
             let k = 0u64
             if !sh.p.ahead.is_empty() {
                 // Keys typed ahead, while the last program ran. They go before any typed since.

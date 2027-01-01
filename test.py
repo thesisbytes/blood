@@ -79,9 +79,9 @@ for prog in ("hello", "threads", "hostile", "files", "flood", "events", "fetch",
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
             specs.append(f"/bin/{prog}=build/t/{prog}"); break
 if len(specs) == 15:
-    subprocess.run(["./mkimage.py", "build/test-disk.img", *specs], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["./mkimage.py", "build/test-disk.img", *specs, "/bin/sync=@hello"], check=True, stdout=subprocess.DEVNULL)
     good &= boot("LINUX", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
-                 [("hello", b"hello from a Linux program! kernel=Linux"), ("size", b"size: "), ("missing", b"system call"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
+                 [("hello", b"hello from a Linux program! kernel=Linux"), ("size", b"size: "), ("sync", b"sync: there is no keep drive"), ("missing", b"system call"), ("threads", b"counter=1200000 (want 1200000) joined=15"), ("events", b"events: all good"),
                   ("hostile", b"hostile: 40/40 refused"), ("hostile jump", b"crashed: fault 14"),
                   ("signals", b"signals: all good"), ("hostile badhandler", b"crashed: fault 13"), ("hostile badstack", b"stack is not writable"),
                   ("hostile forged", b"forged frame survived with clean flags"), ("hostile forged-kernel", b"crashed: fault 13"),
@@ -193,7 +193,8 @@ if len(specs) == 15:
     def version(log):
         m = re.findall(rb"keeps: whole, 12 files, version (\d+)", log); return int(m[-1]) if m else -1
     blank(64)
-    out = keep_run(["keep", "keeps write 1", "keeps check", "write note.txt kept words"])
+    out = keep_run(["keep", "keeps write 1", "keeps check", "write note.txt kept words", "sync"])
+    step("sync at the prompt says it is saved, with another sync on the disk", b"sync: saved" in out)
     step("a blank drive is taken into use", b"nothing saved yet" in out and b"keeps: wrote 1" in out and version(out) == 1)
     out = keep_run(["keeps check", "cat note.txt", "trap", "keeps check", "cat note.txt", "keep"])
     step("files are there after a restart, with their modes", out.count(b"keeps: whole, 12 files, version 1") == 2 and b"DAMAGED" not in out)
