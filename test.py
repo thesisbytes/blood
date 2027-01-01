@@ -557,6 +557,10 @@ if len(specs) == len(PROGS):
     step("names made, then the drive wiped into the first format: the save is refused and says why, and so is the upgrade",
          b"links: edges 6 of 6 right" in out and b"lkeep: made" in out and b"has more than one name, and the old format cannot keep that" in out and b"sync: NOT saved" in out and b"not upgraded: some file outside /tmp has more than one name" in out
          and b"nothing saved yet" in out2 and b"trap:" not in out + out2)
+    blank(256); out = keep_run(["hello", "lkeep full", "keep"], secs=LONG); out2 = keep_run(["hello", "lkeep full2", "keep"], secs=LONG)
+    m = re.search(rb"lkeep: full at (\d+) files, (\d+) with two names, fsync 0", out); m2 = re.search(rb"lkeep: back (\d+) files, (\d+) with two names", out2)
+    step("memory full of long names: saved all the same, and all of it back on the same machine",
+         m and m2 and int(m[1]) > 1000 and int(m[2]) > 100 and m.groups() == m2.groups() and b"trap:" not in out + out2 and b"NOT SAVING" not in out2)
     # The model again, where a step may also give a file a second name or take a name away, and some names are under /tmp.
     rounds = 0
     for seed in range(1, 1 + int(os.environ.get("MODELS", "3"))):

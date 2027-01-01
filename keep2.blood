@@ -172,6 +172,12 @@ fn k2_save(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     r
 }
 
+/// Writes a name into the table. Returns how long it is.
+fn put_text(at: u64, text: str) -> u64 needs { std.Unsafe } {
+    for j in 0..text.len() { poke8(at + j, text.byte(j)) }
+    text.len()
+}
+
 /// Saves what changed. Returns 0, or ENOSPC, EIO or ENOMEM; then the drive still holds the last save whole, every
 /// block this save took is free again, and every file still counts as changed.
 fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
@@ -184,41 +190,41 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     }
     // Parents before children, so loading can make each folder before what is in it.
     let order: Vec<u64> = []
-    // The name each is saved under. For a file with several names it need not be the one its node carries.
-    let under: Vec<str> = []
+    // The node with the name each is saved under. For a file with several names it need not be the file's own.
+    let under: Vec<u64> = []
     let deepest = 0u64
     let depths: Vec<u64> = []
     let picked: Vec<u64> = []
-    let picked_as: Vec<str> = []
-    // Every further kept name of a kept file: the name, and the name its file is saved under.
-    let name_path: Vec<str> = []
-    let name_of: Vec<str> = []
+    let picked_as: Vec<u64> = []
+    // Every further kept name of a kept file: the node with the name, and the one with the name its file is saved under.
+    let name_at: Vec<u64> = []
+    let name_of: Vec<u64> = []
     for n in 0..d.nodes.len() {
         if !kept(d, n) { continue }
-        let as_name = if links_of(d, n) > 0 { save_name(d, n) } else { d.nodes[n].path.clone() }
+        let as_node = if links_of(d, n) > 0 { save_node(d, n) } else { n }
         if links_of(d, n) > 0 {
-            if d.nodes[n].path != as_name && kept_path(d.nodes[n].path) {
-                name_path.push(d.nodes[n].path.clone())
-                name_of.push(as_name.clone())
+            if n != as_node && kept_path(d.nodes[n].path) {
+                name_at.push(n)
+                name_of.push(as_node)
             }
             for a in d.names[n] {
-                if d.nodes[a].path != as_name && kept_path(d.nodes[a].path) {
-                    name_path.push(d.nodes[a].path.clone())
-                    name_of.push(as_name.clone())
+                if a != as_node && kept_path(d.nodes[a].path) {
+                    name_at.push(a)
+                    name_of.push(as_node)
                 }
             }
         }
-        let dp = depth_of(as_name)
+        let dp = depth_of(d.nodes[as_node].path)
         if dp > deepest { deepest = dp }
         picked.push(n)
-        picked_as.push(move as_name)
+        picked_as.push(as_node)
         depths.push(dp)
     }
     for dp in 1..deepest + 1 {
         for i in 0..picked.len() {
             if depths[i] == dp {
                 order.push(picked[i])
-                under.push(picked_as[i].clone())
+                under.push(picked_as[i])
             }
         }
     }
@@ -246,11 +252,11 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     for i in 0..order.len() {
         let n = order[i]
         let mine: Vec<u64> = if again[i] { k2_take(mut k, page_up(d.nodes[n].size) / PAGE, mut fresh) } else if n < k.held_runs.len() && d.nodes[n].mode & 0xF000 == 0x8000 && d.nodes[n].size > 0 { k.held_runs[n].clone() } else { [] }
-        table_len += REC + under[i].len() + d.nodes[n].link.len() + mine.len() * 8
+        table_len += REC + d.nodes[under[i]].path.len() + d.nodes[n].link.len() + mine.len() * 8
         runs.push(move mine)
     }
     // The name records come after every file and folder, so whatever they name is there when they are read.
-    for i in 0..name_path.len() { table_len += REC + name_path[i].len() + name_of[i].len() }
+    for i in 0..name_at.len() { table_len += REC + d.nodes[name_at[i]].path.len() + d.nodes[name_of[i]].path.len() }
     let table_room = page_up(table_len)
     // Room for one more table stays free, whatever else is on the drive: removing files is a save too, and on a drive
     // that is full to the last block it could never be made.
@@ -308,12 +314,11 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
         poke64(at + 8, if file { node.size } else { 0 })
         poke64(at + 16, node.mtime)
         poke64(at + 24, sum)
-        poke16(at + 32, under[i].len().to_u16())
+        poke16(at + 32, d.nodes[under[i]].path.len().to_u16())
         poke16(at + 34, node.link.len().to_u16())
         poke32(at + 36, runs[i].len().to_u32())
         at += REC
-        for j in 0..under[i].len() { poke8(at + j, under[i].byte(j)) }
-        at += under[i].len()
+        at += put_text(at, d.nodes[under[i]].path)
         for j in 0..node.link.len() { poke8(at + j, node.link.byte(j)) }
         at += node.link.len()
         for r in runs[i] {
@@ -321,26 +326,24 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
             at += 8
         }
     }
-    for i in 0..name_path.len() {
+    for i in 0..name_at.len() {
         poke64(at, K2_NAME)
         poke64(at + 8, 0)
         poke64(at + 16, 0)
         poke64(at + 24, 0)
-        poke16(at + 32, name_path[i].len().to_u16())
-        poke16(at + 34, name_of[i].len().to_u16())
+        poke16(at + 32, d.nodes[name_at[i]].path.len().to_u16())
+        poke16(at + 34, d.nodes[name_of[i]].path.len().to_u16())
         poke32(at + 36, 0)
         at += REC
-        for j in 0..name_path[i].len() { poke8(at + j, name_path[i].byte(j)) }
-        at += name_path[i].len()
-        for j in 0..name_of[i].len() { poke8(at + j, name_of[i].byte(j)) }
-        at += name_of[i].len()
+        at += put_text(at, d.nodes[name_at[i]].path)
+        at += put_text(at, d.nodes[name_of[i]].path)
     }
     if ok && table_room > 0 { ok = k2_move(mut k, 1, table_runs, table, table_room) }
     ok = ok && keep_flush(mut k)
     // The first save with a name record: a kernel from before them would call this table damaged, fall back to the
     // save before, and write its next save over this one. So the drive is made one such a kernel refuses, durably,
     // before the root that names this table is written. If that write fails, no root follows it.
-    if ok && !name_path.is_empty() && k.feats & FEAT_NAMES == 0 {
+    if ok && !name_at.is_empty() && k.feats & FEAT_NAMES == 0 {
         let was_v3 = k.v3
         let was = k.feats
         k.v3 = true
@@ -358,7 +361,7 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
         poke64(k.buf + 8, k.seq + 1)
         poke64(k.buf + 16, table_len)
         poke64(k.buf + 24, if table_room > 0 { Hw.sum(table, table_room, 0) } else { 0 })
-        poke64(k.buf + 32, order.len() + name_path.len())
+        poke64(k.buf + 32, order.len() + name_at.len())
         let named = if list_runs.is_empty() { table_runs.clone() } else { list_runs.clone() }
         poke64(k.buf + 40, named.len())
         poke64(k.buf + 48, if list_runs.is_empty() { 0 } else { table_runs.len() })
@@ -397,7 +400,7 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     k2_count(mut k)
     k.root = which
     k.seq += 1
-    k.files = order.len() + name_path.len()
+    k.files = order.len() + name_at.len()
     k.bytes = data_len
     k.wrote = wrote
     k.saved = d.changes

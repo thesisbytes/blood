@@ -7,6 +7,8 @@
 //   lkeep whole    whatever is there is consistent: every name that exists leads to the right file with the right
 //                  bytes, and each file counts as many names as it has. For power cuts in the middle of all this.
 //   lkeep try      one link outside /tmp, and what came of it
+//   lkeep full     files with names of 900 letters until no more fit, each tenth with a second name, and a save of them;
+//   lkeep full2    after a restart: how many are there
 //   lkeep big      a file of 1 MB with two names; lkeep big2 removes the one it was made under, and nothing else
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +31,19 @@ static int group(const char **names, int extra) {
 }
 static int sync_all(void) { int d = open(D, O_RDONLY); int e = fsync(d); close(d); return e; }
 int main(int argc, char **argv) {
+    if (argc > 1 && !strncmp(argv[1], "full", 4)) {   // names fill the kernel's memory as far as they may: that must still be saved, and come back on the same machine
+        char part[201], name[200]; memset(part, 'y', 200); part[200] = 0; int made = 0, two = 0; struct stat st; mkdir("/root/full", 0755); if (chdir("/root/full")) return 1;
+        for (int i = 0; i < 4; i++) { mkdir(part, 0755); if (chdir(part)) return 1; }
+        for (;; made++) {
+            snprintf(name, sizeof name, "%090d", made);
+            if (argv[1][4]) { if (stat(name, &st)) break; two += st.st_nlink == 2; continue; }
+            int d = open(name, O_CREAT | O_WRONLY, 0644); if (d < 0) break; close(d);
+            if (made % 10 == 0) { snprintf(name, sizeof name, "%090d.2", made); char old[200]; snprintf(old, sizeof old, "%090d", made); two += !link(old, name); }
+        }
+        if (!argv[1][4]) { int d = open(".", O_RDONLY); int e = fsync(d); printf("lkeep: full at %d files, %d with two names, fsync %d\n", made, two, e); }
+        else printf("lkeep: back %d files, %d with two names\n", made, two);
+        return 0;
+    }
     setvbuf(stdout, 0, _IONBF, 0);
     const char *cmd = argc > 1 ? argv[1] : "";
     if (!strcmp(cmd, "make")) {

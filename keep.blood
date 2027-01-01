@@ -302,12 +302,14 @@ fn kept_path(path: str) -> bool {
     !(path.is_empty() || path == "/" || path == "/tmp" || path.starts_with("/tmp/") || path == "/dev/shm" || path.starts_with("/dev/shm/"))
 }
 
-/// The name file `n` is saved under: its own if that is in a kept folder, else the first of its further names that
-/// is. "" if it has none. Which of a file's names the node itself carries is an accident and must not matter.
-fn save_name(d: Disk, n: u64) -> str {
-    if kept_path(d.nodes[n].path) { return d.nodes[n].path.clone() }
-    if links_of(d, n) > 0 { for a in d.names[n] { if kept_path(d.nodes[a].path) { return d.nodes[a].path.clone() } } }
-    ""
+/// The node that carries the name file `n` is saved under: its own if that is in a kept folder, else the first of its
+/// name nodes that is. NONE if it has none. Which of a file's names the node itself carries is an accident and must
+/// not matter. A node and not the name: the heap may be three quarters full of names, and a save that copied them
+/// would run out of memory.
+fn save_node(d: Disk, n: u64) -> u64 {
+    if kept_path(d.nodes[n].path) { return n }
+    if links_of(d, n) > 0 { for a in d.names[n] { if kept_path(d.nodes[a].path) { return a } } }
+    NONE
 }
 
 fn kept(d: Disk, n: u64) -> bool {
@@ -317,7 +319,7 @@ fn kept(d: Disk, n: u64) -> bool {
     // A socket's name means nothing after a restart.
     if node.mode & 0xF000 == 0xC000 { return false }
     if !(node.made || (node.ram && !is_dir(d, n))) { return false }
-    kept_path(node.path) || (links_of(d, n) > 0 && !save_name(d, n).is_empty())
+    kept_path(node.path) || (links_of(d, n) > 0 && save_node(d, n) != NONE)
 }
 
 /// Whether some file has more than one name and at least one of them in a kept folder. The first format has no

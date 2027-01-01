@@ -730,7 +730,9 @@ pub fn kmain() {
         let drive = keep_find()
         let sh = Shell { p: new_proc(new_disk(), net_start(card), keep_start(drive)), env: [], history: [] }
         if Hw.info(20) != 0 { ask_size(mut sh.p, false) }
+        sh.p.disk.load = true
         keep_load(mut sh.p.keep, mut sh.p.disk)
+        sh.p.disk.load = false
         // For the tests: "keepcut=N" on the kernel's command line switches the machine off at the Nth write to the drive.
         if sh.p.words.contains("keepcut=") {
             let at = 0u64

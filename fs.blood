@@ -16,7 +16,9 @@ fn max_files() -> u64 needs { Hw } { Hw.info(24) / 2048 }
 
 /// Whether the kernel's heap still has room for another name. The last quarter is the kernel's: with names of a
 /// thousand letters the heap is full long before the count is, and a kernel without memory is a dead machine.
-fn room_for_name() -> bool needs { Hw } { Hw.info(25) < Hw.info(24) / 4 * 3 }
+/// Loading the keep drive may go to seven eighths: it holds more at once than making the same files did, and files
+/// that could be made and saved must come back on the same machine.
+fn room_for_name(d: Disk) -> bool needs { Hw } { Hw.info(25) < (if d.load { Hw.info(24) / 8 * 7 } else { Hw.info(24) / 4 * 3 }) }
 
 /// The last twentieth of the room for files, and of the room for names, is root's: when somebody else has filled
 /// the rest, root can still clean up, and the kernel can still save. `boss` says who is asking: true for root and
@@ -40,10 +42,10 @@ struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, r
 /// `kids[n]`: the nodes directly inside folder `n`, in rising order, so that listing a folder, asking whether it
 /// is empty and moving it cost as much as the folder is big, not as much as the whole disk. `dead`: the deleted
 /// nodes still waiting for their last user.
-struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, heads: Vec<u64>, dead: Vec<u64>, vers: Vec<u64>, moved: Vec<u64>, mapped: bool, boss: bool,
+struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, heads: Vec<u64>, dead: Vec<u64>, vers: Vec<u64>, moved: Vec<u64>, mapped: bool, boss: bool, load: bool,
               same: Vec<u64>, links: Vec<u64>, names: Vec<Vec<u64>>, alias: Map<str, u64> }
 
-fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [], vers: [], moved: [], mapped: false, boss: true, same: [], links: [], names: [], alias: Map.new() } }
+fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [], vers: [], moved: [], mapped: false, boss: true, load: false, same: [], links: [], names: [], alias: Map.new() } }
 
 /// Notes that a file's bytes changed: `vers[n]` is the change count at its last change. The keep drive writes a file
 /// again only when this has moved since it was saved.
@@ -194,7 +196,7 @@ fn disk_create(mut d: Disk, path: str, mode: u64, link: str) -> u64 needs { Hw }
     if d.index.contains(path) { return fault_code(EEXIST) }
     let .Some(up) = d.index.lookup(parent_of(path)) else { return fault_code(ENOENT) }
     if !is_dir(d, up) { return fault_code(ENOTDIR) }
-    if d.made >= max_files() || !room_for_name() || !names_for(d) || d.used + NODE_COST > room_for(d) { return fault_code(ENOSPC) }
+    if d.made >= max_files() || !room_for_name(d) || !names_for(d) || d.used + NODE_COST > room_for(d) { return fault_code(ENOSPC) }
     let node = Node { path: path.clone(), data: 0, size: 0, cap: 0, mode, link: link.clone(), ram: true, made: true, gone: false, mtime: now_secs(d), uid: 0, gid: 0, svc: 0 }
     let n = d.free.pop() ?? NONE
     if n == NONE {
@@ -340,7 +342,7 @@ fn disk_link(mut d: Disk, n: u64, new: str) -> u64 needs { Hw } {
     if !is_dir(d, up) { return fault_code(ENOTDIR) }
     if links_of(d, n) >= MOST_LINKS { return fault_code(EMLINK) }
     // A name costs room even when the file does not.
-    if d.made >= max_files() || !room_for_name() || !names_for(d) || d.used + NODE_COST > room_for(d) { return fault_code(ENOSPC) }
+    if d.made >= max_files() || !room_for_name(d) || !names_for(d) || d.used + NODE_COST > room_for(d) { return fault_code(ENOSPC) }
     let node = Node { path: new.clone(), data: 0, size: 0, cap: 0, mode: d.nodes[n].mode, link: "", ram: true, made: true, gone: false, mtime: d.nodes[n].mtime, uid: d.nodes[n].uid, gid: d.nodes[n].gid, svc: 0 }
     let a = d.free.pop() ?? NONE
     if a == NONE {
