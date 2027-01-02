@@ -1,0 +1,49 @@
+# The full suite, four ways at once, on GitHub's machines.
+name: BloodOS
+on:
+  push:
+    branches: [bloodos, bloodos-ci]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: bloodos-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: kvm, vars: "ACCEL=kvm KEEPCHECK=1" }
+          - { name: kvm-8k, vars: "ACCEL=kvm PIECES=8k" }
+          - { name: kvm-both, vars: "ACCEL=kvm KEEPCHECK=1 PIECES=8k" }
+          - { name: plain, vars: "LONG=600" }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with: { persist-credentials: false }
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy clang lld binutils grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools qemu-system-x86 ovmf python3 python3-venv git curl gcc busybox-static tmux openssh-server openssh-client
+          ls -l /dev/kvm && sudo chmod 666 /dev/kvm || echo "no KVM here"
+          nproc; free -m; df -h .
+      - name: Blood
+        run: |
+          V=$(cat BLOOD_VERSION)
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$V/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$V" --no-default
+      - name: Build
+        run: ./build.sh && ./mkdisk.sh
+      - name: Suite
+        run: |
+          set -o pipefail
+          env ${{ matrix.vars }} python3 -u ./test.py 2>&1 | tee suite.log
+      - name: Count
+        if: always()
+        run: |
+          echo "${{ matrix.name }}: $(grep -c '^ *ok' suite.log) ok, $(grep -c '^ *FAIL' suite.log) fail, $(tail -n1 suite.log)" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -i skip suite.log | tee -a "$GITHUB_STEP_SUMMARY" || true
