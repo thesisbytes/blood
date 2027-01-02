@@ -173,6 +173,7 @@ long read(int d,void*b,size_t n){ (void)d;(void)b;(void)n; return nosys(); }
 int fstat(int d,void*s){ (void)d;(void)s; return nosys(); }
 int fcntl(int d,int c,...){ (void)d;(void)c; return nosys(); }
 long syscall(long n,...){ return n==202?0:n==186?1:nosys(); }     // futex, gettid
+int uname(void*u){ memset(u,0,390); memcpy(u,"Linux",6); memcpy((char*)u+260,"x86_64",7); return 0; }   // Blood 0.0.30 asks for the machine (the fifth of six 65-letter names)
 int getpid(void){ return 1; } int getppid(void){ return 0; } int getpagesize(void){ return 4096; }
 unsigned long getauxval(unsigned long t){ return t==6?4096:0; }
 long sysconf(int n){ return n==30?4096:1; }
