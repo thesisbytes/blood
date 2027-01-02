@@ -48,7 +48,7 @@ fn unix_bind(mut p: Proc, fd: u64, at: u64, len: u64) -> u64 needs { Hw, std.Uns
     let path = walk(p, raw, true, mut path_why)
     if path_why != 0 { return fault_code(path_why) }
     if p.disk.index.contains(path) || exists(p, path) == 0 { return fault_code(EADDRINUSE) }
-    if !may_alter(p, path, NONE) { return fault_code(EACCES) }
+    if !may_alter(p, path, NONE) { return no_making(p, path) }
     let made = disk_create(mut p.disk, path, 0xC000 | (0x1FF & ~p.mask), "")
     if made >> 63 == 1 { return made }
     own(mut p, made)

@@ -41,9 +41,11 @@ jobs:
       - name: Suite
         run: |
           set -o pipefail
-          env ${{ matrix.vars }} python3 -u ./test.py 2>&1 | tee suite.log
+          sudo -E env "PATH=$PATH" "HOME=$HOME" ${{ matrix.vars }} python3 -u ./test.py 2>&1 | tee suite.log
       - name: Count
         if: always()
         run: |
           echo "${{ matrix.name }}: $(grep -c '^ *ok' suite.log) ok, $(grep -c '^ *FAIL' suite.log) fail, $(tail -n1 suite.log)" | tee -a "$GITHUB_STEP_SUMMARY"
           grep -i skip suite.log | tee -a "$GITHUB_STEP_SUMMARY" || true
+          # Failed steps as annotations: readable on the run's page and through the API, without opening the log.
+          grep -A3 '^ *FAIL' suite.log | tr -d '\033\r' | cut -c1-300 | head -40 | while IFS= read -r l; do echo "::error title=${{ matrix.name }}::$l"; done || true

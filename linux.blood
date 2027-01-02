@@ -1367,6 +1367,7 @@ fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Uns
     match p.disk.index.lookup(path) {
         .Some(n) => {
             if how & 0xC0 == 0xC0 { return fault_code(EEXIST) }
+            if (writes || how & 0x40 != 0) && !named && is_dir(p.disk, n) { return fault_code(EISDIR) }
             // The file's mode decides, for anyone but root: reading, writing, cutting it short.
             let want = (if how & 3 != 1 { 4 } else { 0 }) | (if writes || how & 0x200 != 0 { 2 } else { 0 })
             if !named && !may(p, n, want) { return fault_code(EACCES) }
@@ -1384,10 +1385,13 @@ fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Uns
         },
         .None => {
             if how & 0x40 == 0 { return fault_code(ENOENT) }
-            if !may_alter(p, path, NONE) { return fault_code(EACCES) }
+            if !may_alter(p, path, NONE) { return no_making(p, path) }
             let n = disk_create(mut p.disk, path, 0x8000 | (mode & 0xFFF & ~p.mask), "")
             if n >> 63 == 1 { return n }
             own(mut p, n)
+            // In a shared folder: a file asked for as one its group may run must not carry the set-group bit if its maker is
+            // not in that group: it would run as that group. What was asked counts, before the umask.
+            if mode & 0x408 == 0x408 && euid(p) != 0 && !in_group(p, p.disk.nodes[n].gid) { p.disk.nodes[n].mode = p.disk.nodes[n].mode & (0xFFFF - 0x400) }
             new_fd(mut p, 0, Fd { kind: .File, node: n, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 })
         },
     }
@@ -2074,12 +2078,12 @@ fn rename(mut p: Proc, old_raw: str, new_raw: str) -> u64 needs { Hw, std.Unsafe
     r
 }
 
-fn create(mut p: Proc, raw: str, mode: u64, link: str) -> u64 needs { Hw } {
+fn create(mut p: Proc, raw: str, mode: u64, link: str) -> u64 needs { Hw, std.Unsafe } {
     if raw.is_empty() { return fault_code(ENOENT) }
     let path_why = 0u64
     let path = walk(p, raw, false, mut path_why)
     if path_why != 0 { return fault_code(path_why) }
-    if !p.disk.index.contains(path) && !may_alter(p, path, NONE) { return fault_code(EACCES) }
+    if !p.disk.index.contains(path) && !may_alter(p, path, NONE) { return no_making(p, path) }
     let n = disk_create(mut p.disk, path, mode, link)
     own(mut p, n)
     if n >> 63 == 1 { n } else { 0 }
@@ -2637,11 +2641,11 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         83 => {
             let path = load_text(mut p, a)
-            create(mut p, path, 0x4000 | (b & 0xFFF & ~p.mask), "")
+            create(mut p, path, 0x4000 | (b & 0x3FF & ~p.mask), "")
         },
         258 => {
             let path = at_path(mut p, a, b)
-            create(mut p, path, 0x4000 | (c & 0xFFF & ~p.mask), "")
+            create(mut p, path, 0x4000 | (c & 0x3FF & ~p.mask), "")
         },
         84 | 87 => {
             let path = load_text(mut p, a)
@@ -2708,13 +2712,18 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             0
         },
         92 | 94 | 260 => {
-            // chown, lchown, fchownat: root gives a file to a user and a group.
+            // chown, lchown, fchownat (which follows a link unless told not to): docs/users.md says who may.
+            // With AT_EMPTY_PATH and no path it is the open file itself.
+            if n == 260 && e & 0x1000 != 0 && fd_ok(p, a) && load_text(mut p, b).is_empty() {
+                return match p.fds[a].kind { .File | .Dir => chown(mut p, p.fds[a].node, c, d), .PtyS => pty_chown(mut p, p.fds[a].node, c, d), _ => 0 }
+            }
             let path = if n == 260 { at_path(mut p, a, b) } else { load_text(mut p, a) }
             let full_why = 0u64
-            let full = walk(p, path, n == 92, mut full_why)
+            let full = walk(p, path, n == 92 || (n == 260 && e & 0x100 == 0), mut full_why)
             if full_why != 0 { return fault_code(full_why) }
             if pty_named(p, full) != NONE { return pty_chown(mut p, pty_named(p, full), if n == 260 { c } else { b }, if n == 260 { d } else { c }) }
             let .Some(node) = p.disk.index.lookup(full) else { return exists(p, path) }
+            if !may_reach(p, full) { return fault_code(EACCES) }
             chown(mut p, node, if n == 260 { c } else { b }, if n == 260 { d } else { c })
         },
         93 => {

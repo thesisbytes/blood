@@ -39,7 +39,7 @@ struct Task {
     suid: u64
     rgid: u64
     egid: u64
-    /// The further groups it is in (setgroups), 32 at most. Kept by fork and exec.
+    /// The further groups it is in (setgroups), GROUPS_MOST at most. Kept by fork and exec.
     groups: Vec<u64>
     sgid: u64
     root: str
