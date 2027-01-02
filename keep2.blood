@@ -107,17 +107,109 @@ fn k2_move(mut k: Keep, kind: u64, runs: Vec<u64>, mem: u64, bytes: u64) -> bool
 
 /// Clears both roots and writes the superblock of this format. The roots go first and durably: a root left from
 /// an earlier life of the drive must never be found under a fresh superblock.
-/// Reads or writes the first `bytes` bytes of file `n` through its runs on the drive. Two rows of borders are walked
+/// Reads or writes `bytes` bytes of file `n`, from byte `from` on, through these runs on the drive. Two rows of borders are walked
 /// at once: the drive's runs and the file's pieces in memory. Each request ends at whichever comes first.
-fn k2_file(mut k: Keep, kind: u64, runs: Vec<u64>, d: Disk, n: u64, bytes: u64) -> bool needs { Hw, std.Unsafe } {
+fn k2_file(mut k: Keep, kind: u64, runs: Vec<u64>, d: Disk, n: u64, from: u64, bytes: u64) -> bool needs { Hw, std.Unsafe } {
     let done = 0u64
     for r in runs {
         if done >= bytes { break }
         let len = least(run_count(r) * PAGE, bytes - done)
         let in_run = 0u64
         while in_run < len {
-            let step = least(len - in_run, to_border(d, n, done + in_run))
-            if !keep_rw(mut k, kind, block_sector(run_first(r)) + in_run / 512, byte_at(d, n, done + in_run), step) { return false }
+            let step = least(len - in_run, to_border(d, n, from + done + in_run))
+            if !keep_rw(mut k, kind, block_sector(run_first(r)) + in_run / 512, byte_at(d, n, from + done + in_run), step) { return false }
+            in_run += step
+        }
+        done += len
+    }
+    done >= bytes
+}
+
+/// The part of `runs` that holds `count` blocks from block `from` of the file on.
+fn runs_part(runs: Vec<u64>, from: u64, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = 0u64
+    for r in runs {
+        let n = run_count(r)
+        if at + n > from && at < from + count {
+            let a = if from > at { from - at } else { 0 }
+            let b = least(n, from + count - at)
+            out.push(run_of(run_first(r) + a, b - a))
+        }
+        at += n
+        if at >= from + count { break }
+    }
+    out
+}
+
+/// Adds run `r` to a file's runs, as one with the run before it if it begins where that one ends.
+fn runs_join(mut runs: Vec<u64>, r: u64) {
+    if !runs.is_empty() {
+        let last = runs[runs.len() - 1]
+        if run_first(last) + run_count(last) == run_first(r) && run_count(last) + run_count(r) < 0x80000000 {
+            runs[runs.len() - 1] = run_of(run_first(last), run_count(last) + run_count(r))
+            return
+        }
+    }
+    runs.push(r)
+}
+
+/// For a file of `blocks` blocks: which of its pieces the drive does not hold as they are in memory now. A piece is
+/// held if the last save (or the load) put it there with the stamp it still has, and it covers as many blocks as then.
+fn k2_changed(k: Keep, d: Disk, n: u64, blocks: u64) -> Vec<bool> {
+    let pb = d.piece / PAGE
+    let known = n < k.held_runs.len() && n < k.held_ver.len() && k.held_ver[n] != NONE
+    let had = 0u64
+    if known { for r in k.held_runs[n] { had += run_count(r) } }
+    let stamps: Vec<u64> = if known { k.held_pv.lookup(n) ?? [] } else { [] }
+    let out: Vec<bool> = []
+    for i in 0..(blocks + pb - 1) / pb {
+        let now = least(pb, blocks - i * pb)
+        let was = if had > i * pb { least(pb, had - i * pb) } else { 0 }
+        // A file that had one piece at the last save has one stamp, the file's.
+        let held = if !known { NONE } else if i < stamps.len() { stamps[i] } else if i == 0 && stamps.is_empty() { k.held_ver[n] } else { NONE }
+        out.push(!(known && was == now && held == piece_stamp(d, n, i)))
+    }
+    out
+}
+
+/// A file's checksum, as `data_sum` makes it, but beginning at piece `first`: `run` holds the running sum after each
+/// full piece from an earlier time, and is right for the pieces before `first`. It is brought up to date. Only
+/// where a piece is a whole number of the sum's steps; else the whole file is summed.
+fn k2_sum(d: Disk, n: u64, buf: u64, first: u64, mut run: Vec<u64>) -> u64 needs { Hw, std.Unsafe } {
+    let len = page_up(d.nodes[n].size)
+    let even = d.piece % KEEP_CHUNK == 0
+    let begin = if even && first > 0 && run.len() >= first { first } else { 0 }
+    let h = if begin > 0 { run[begin - 1] } else { 0 }
+    let kept: Vec<u64> = []
+    for i in 0..begin { kept.push(run[i]) }
+    run = move kept
+    let done = begin * d.piece
+    while done < len {
+        let step = least(len - done, KEEP_CHUNK)
+        if step <= to_border(d, n, done) {
+            h = Hw.sum(byte_at(d, n, done), step, h)
+        } else {
+            file_get(d, n, done, buf, step)
+            h = Hw.sum(buf, step, h)
+        }
+        done += step
+        if even && done % d.piece == 0 { run.push(h) }
+    }
+    h
+}
+
+/// For the tests: whether the drive holds `bytes` bytes of file `n` from `from` on, in these runs, as memory does.
+fn k2_same(mut k: Keep, runs: Vec<u64>, d: Disk, n: u64, from: u64, bytes: u64) -> bool needs { Hw, std.Unsafe } {
+    let done = 0u64
+    for r in runs {
+        if done >= bytes { break }
+        let len = least(run_count(r) * PAGE, bytes - done)
+        let in_run = 0u64
+        while in_run < len {
+            let step = least(least(len - in_run, to_border(d, n, from + done + in_run)), KEEP_CHUNK)
+            if !keep_rw(mut k, 0, block_sector(run_first(r)) + in_run / 512, k.buf, step) { return false }
+            if Hw.sum(k.buf, step, 0) != Hw.sum(byte_at(d, n, from + done + in_run), step, 0) { return false }
             in_run += step
         }
         done += len
@@ -163,6 +255,8 @@ fn k2_blank(mut k: Keep) {
     k.held_ver = []
     k.held_sum = []
     k.held_runs = []
+    k.held_pv = Map.new()
+    k.held_run = Map.new()
     k.table_runs = []
 }
 
@@ -255,17 +349,35 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     // Which files must be written again, and how many blocks that takes. Nothing is written before it is known to fit.
     let fresh: Vec<u64> = []
     let runs: Vec<Vec<u64>> = []
+    // A file of one piece is written whole if it changed (`again`). A file of more is written piece by piece:
+    // `parts` says for each of its pieces whether it must be written, and is empty for every other file.
     let again: Vec<bool> = []
+    let parts: Vec<Vec<bool>> = []
+    let pb = d.piece / PAGE
     let need = 0u64
     let data_len = 0u64
     for n in order {
         let file = d.nodes[n].mode & 0xF000 == 0x8000
         let blocks = if file { page_up(d.nodes[n].size) / PAGE } else { 0 }
         data_len += blocks * PAGE
+        if blocks > pb {
+            let ch = k2_changed(k, d, n, blocks)
+            let any = false
+            for i in 0..ch.len() {
+                if ch[i] {
+                    need += least(pb, blocks - i * pb)
+                    any = true
+                }
+            }
+            again.push(any)
+            parts.push(move ch)
+            continue
+        }
         let had = 0u64
         if n < k.held_runs.len() { for r in k.held_runs[n] { had += run_count(r) } }
         let same = n < k.held_ver.len() && k.held_ver[n] != NONE && k.held_ver[n] == ver_of(d, n) && had == blocks
         again.push(blocks > 0 && !same)
+        parts.push([])
         if blocks > 0 && !same { need += blocks }
     }
     if need > k.free {
@@ -275,7 +387,21 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     let table_len = 0u64
     for i in 0..order.len() {
         let n = order[i]
-        let mine: Vec<u64> = if again[i] { k2_take(mut k, page_up(d.nodes[n].size) / PAGE, mut fresh) } else if n < k.held_runs.len() && d.nodes[n].mode & 0xF000 == 0x8000 && d.nodes[n].size > 0 { k.held_runs[n].clone() } else { [] }
+        let mine: Vec<u64> = []
+        if !parts[i].is_empty() && again[i] {
+            // Piece by piece: fresh blocks for a piece that is written, the blocks it has for one that is not; and
+            // one run where two lie next to each other on the drive, so that a big file is not always many runs.
+            let blocks = page_up(d.nodes[n].size) / PAGE
+            for j in 0..parts[i].len() {
+                let count = least(pb, blocks - j * pb)
+                let part = if parts[i][j] { k2_take(mut k, count, mut fresh) } else { runs_part(k.held_runs[n], j * pb, count) }
+                for r in part { runs_join(mut mine, r) }
+            }
+        } else if again[i] {
+            mine = k2_take(mut k, page_up(d.nodes[n].size) / PAGE, mut fresh)
+        } else if n < k.held_runs.len() && d.nodes[n].mode & 0xF000 == 0x8000 && d.nodes[n].size > 0 {
+            mine = k.held_runs[n].clone()
+        }
         table_len += REC + d.nodes[under[i]].path.len() + d.nodes[n].link.len() + mine.len() * 8
         runs.push(move mine)
     }
@@ -320,15 +446,32 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     // The files first, and their checksums into the table as they go.
     let ok = true
     let sums: Vec<u64> = []
+    let wrote = table_room
+    let held_run: Map<u64, Vec<u64>> = Map.new()
     let at = table
     for i in 0..order.len() {
         let n = order[i]
         let node = d.nodes[n]
         let file = node.mode & 0xF000 == 0x8000
         let sum = 0u64
-        if again[i] {
+        if !parts[i].is_empty() {
+            let blocks = page_up(node.size) / PAGE
+            let first = NONE
+            for j in 0..parts[i].len() {
+                if !parts[i][j] { continue }
+                if first == NONE { first = j }
+                let count = least(pb, blocks - j * pb)
+                if ok { ok = k2_file(mut k, 1, runs_part(runs[i], j * pb, count), d, n, j * d.piece, count * PAGE) }
+                wrote += count * PAGE
+            }
+            // The running sums at the borders, so that the next change late in the file is summed from there on.
+            let run: Vec<u64> = k.held_run.lookup(n) ?? []
+            sum = if first == NONE { k.held_sum[n] } else { k2_sum(d, n, k.buf, first, mut run) }
+            if !run.is_empty() { held_run.insert(n, run) }
+        } else if again[i] {
             sum = data_sum(d, n, k.buf)
-            if ok { ok = k2_file(mut k, 1, runs[i], d, n, page_up(node.size)) }
+            if ok { ok = k2_file(mut k, 1, runs[i], d, n, 0, page_up(node.size)) }
+            wrote += page_up(node.size)
         } else if file && node.size > 0 {
             sum = k.held_sum[n]
         }
@@ -410,19 +553,38 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
         k.held_sum.push(0)
         k.held_runs.push([])
     }
-    let wrote = table_room
+    let held_pv: Map<u64, Vec<u64>> = Map.new()
     for i in 0..order.len() {
         let n = order[i]
-        if again[i] { wrote += page_up(d.nodes[n].size) }
+        if !parts[i].is_empty() { held_pv.insert(n, stamps_of(d, n)) }
         for r in runs[i] { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = k.map[b] | IN_NOW } }
         k.held_ver[n] = ver_of(d, n)
         k.held_sum[n] = sums[i]
         k.held_runs[n] = runs[i].clone()
     }
+    k.held_pv = move held_pv
+    k.held_run = move held_run
     for r in list_runs { table_runs.push(r) }
     for r in table_runs { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = IN_NOW } }
     k.table_runs = move table_runs
     k2_count(mut k)
+    // For the tests: everything this save did not write must be on the drive as it is in memory. If a change was
+    // ever missed, this is where it shows, and from then on nothing is saved.
+    if k.check {
+        for i in 0..order.len() {
+            let n = order[i]
+            if d.nodes[n].mode & 0xF000 != 0x8000 || d.nodes[n].size == 0 { continue }
+            let blocks = page_up(d.nodes[n].size) / PAGE
+            if parts[i].is_empty() {
+                if !again[i] && !k2_same(mut k, runs[i], d, n, 0, blocks * PAGE) { k.why = "keepcheck: the drive does not hold ${d.nodes[n].path} as memory has it" }
+            } else {
+                for j in 0..parts[i].len() {
+                    let count = least(pb, blocks - j * pb)
+                    if !parts[i][j] && !k2_same(mut k, runs_part(runs[i], j * pb, count), d, n, j * d.piece, count * PAGE) { k.why = "keepcheck: the drive does not hold piece $j of ${d.nodes[n].path} as memory has it" }
+                }
+            }
+        }
+    }
     k.root = which
     k.seq += 1
     k.files = order.len() + name_at.len()
@@ -654,7 +816,7 @@ fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, s
             } else if n >> 63 == 1 || is_dir(d, n) || disk_resize(mut d, n, 0) != 0 || disk_resize(mut d, n, size) != 0 {
                 result = 2
             } else {
-                if size > 0 && !k2_file(mut k, 0, runs, d, n, len) {
+                if size > 0 && !k2_file(mut k, 0, runs, d, n, 0, len) {
                     result = 0
                     break
                 }
@@ -673,6 +835,8 @@ fn k2_pass(mut k: Keep, mut d: Disk, which: u64, what: u64) -> u64 needs { Hw, s
                 k.held_sum[n] = sum
                 for r in runs { for b in run_first(r)..run_first(r) + run_count(r) { k.map[b] = k.map[b] | IN_NOW } }
                 k.held_runs[n] = move runs
+                let stamps = stamps_of(d, n)
+                if !stamps.is_empty() { k.held_pv.insert(n, stamps) }
             }
         }
         if what == 1 {

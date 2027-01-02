@@ -44,15 +44,43 @@ struct Node { path: str, data: u64, size: u64, cap: u64, mode: u64, link: str, r
 /// nodes still waiting for their last user.
 struct Disk { nodes: Vec<Node>, index: Map<str, u64>, free: Vec<u64>, used: u64, limit: u64, made: u64, gone: u64, boot: u64, changes: u64, kids: Vec<Vec<u64>>, heads: Vec<u64>, dead: Vec<u64>, vers: Vec<u64>, moved: Vec<u64>, mapped: bool, boss: bool, load: bool,
               same: Vec<u64>, links: Vec<u64>, names: Vec<Vec<u64>>, alias: Map<str, u64>,
-              piece: u64, row: Map<u64, u64>, rows: Vec<Vec<u64>>, rows_free: Vec<u64> }
+              piece: u64, row: Map<u64, u64>, rows: Vec<Vec<u64>>, rows_free: Vec<u64>, pstamps: Vec<Vec<u64>> }
 
-fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [], vers: [], moved: [], mapped: false, boss: true, load: false, same: [], links: [], names: [], alias: Map.new(), piece: PIECE, row: Map.new(), rows: [], rows_free: [] } }
+fn empty_disk() -> Disk { Disk { nodes: [], index: Map.new(), free: [], used: 0, limit: 0, made: 0, gone: 0, boot: 0, changes: 0, kids: [], heads: [], dead: [], vers: [], moved: [], mapped: false, boss: true, load: false, same: [], links: [], names: [], alias: Map.new(), piece: PIECE, row: Map.new(), rows: [], rows_free: [], pstamps: [] } }
 
 /// Notes that a file's bytes changed: `vers[n]` is the change count at its last change. The keep drive writes a file
 /// again only when this has moved since it was saved.
 fn stamp(mut d: Disk, n: u64) {
     while d.vers.len() <= n { d.vers.push(0) }
     d.vers[n] = d.changes
+    let r = d.row.lookup(n) ?? NONE
+    if r != NONE { for i in 0..d.pstamps[r].len() { d.pstamps[r][i] = d.changes } }
+}
+
+/// The same for the bytes from `from` up to `to` only. A file of more than one piece has a stamp for each
+/// (`pstamps`, beside `rows`), and the keep drive writes again only the pieces whose stamp moved. So every way a
+/// byte of a file can change must end here or in `stamp`; a change that does not is a piece left old on the drive
+/// under a new checksum of the whole file.
+fn stamp_part(mut d: Disk, n: u64, from: u64, to: u64) {
+    while d.vers.len() <= n { d.vers.push(0) }
+    d.vers[n] = d.changes
+    let r = d.row.lookup(n) ?? NONE
+    if r == NONE || to <= from { return }
+    let last = (to - 1) / d.piece
+    for i in from / d.piece..last + 1 { if i < d.pstamps[r].len() { d.pstamps[r][i] = d.changes } }
+}
+
+/// The stamp of piece `i` of file `n`. A file of one piece has only the file's own.
+fn piece_stamp(d: Disk, n: u64, i: u64) -> u64 {
+    let r = d.row.lookup(n) ?? NONE
+    if r == NONE || i >= d.pstamps[r].len() { return if n < d.vers.len() { d.vers[n] } else { 0 } }
+    d.pstamps[r][i]
+}
+
+/// The stamps of all pieces of a file of more than one; none for any other.
+fn stamps_of(d: Disk, n: u64) -> Vec<u64> {
+    let r = d.row.lookup(n) ?? NONE
+    if r == NONE { [] } else { d.pstamps[r].clone() }
 }
 
 /// What a file or folder costs besides its bytes: its name, its entry, its place in the index.
@@ -309,22 +337,34 @@ fn pieces_set(mut d: Disk, n: u64, all: Vec<u64>) {
     if all.len() <= 1 {
         if r != NONE {
             d.rows[r] = []
+            d.pstamps[r] = []
             d.rows_free.push(r)
             let _ = d.row.remove(n)
+            // One piece again: its stamp is the file's, and that must not be one the drive has seen.
+            while d.vers.len() <= n { d.vers.push(0) }
+            d.vers[n] = d.changes
         }
         return
     }
     let rest: Vec<u64> = []
     for i in 1..all.len() { rest.push(all[i]) }
+    // A piece that stays keeps its stamp, also when it moved: its bytes are the same. A new one gets a new stamp.
+    let stamps: Vec<u64> = []
+    for i in 0..all.len() {
+        let old = if r != NONE { if i < d.pstamps[r].len() { d.pstamps[r][i] } else { d.changes } } else if i == 0 && n < d.vers.len() { d.vers[n] } else { d.changes }
+        stamps.push(old)
+    }
     if r == NONE {
         r = d.rows_free.pop() ?? NONE
         if r == NONE {
             r = d.rows.len()
             d.rows.push([])
+            d.pstamps.push([])
         }
         d.row.insert(n, r)
     }
     d.rows[r] = move rest
+    d.pstamps[r] = move stamps
 }
 
 /// Gives back every piece of a file of its own memory. Its room is then none; the caller sets the size.
@@ -437,7 +477,6 @@ fn disk_reserve(mut d: Disk, n: u64, need: u64) -> u64 needs { Hw, std.Unsafe } 
 fn disk_resize(mut d: Disk, n: u64, size: u64) -> u64 needs { Hw, std.Unsafe } {
     if size > MAX_SIZE { return fault_code(EFBIG) }
     d.changes += 1
-    stamp(mut d, n)
     let old = d.nodes[n].size
     if size < old && d.nodes[n].ram {
         if size == 0 {
@@ -472,6 +511,9 @@ fn disk_resize(mut d: Disk, n: u64, size: u64) -> u64 needs { Hw, std.Unsafe } {
         if r != 0 { return r }
         d.nodes[n].size = size
     }
+    // Longer: what lies between the old end and the new one is new on the drive. Shorter: the piece that now ends the
+    // file lost its tail. Pieces before that are as they were.
+    if size > old { stamp_part(mut d, n, old, size) } else if size < old { stamp_part(mut d, n, if size > 0 { size - 1 } else { 0 }, if size > 0 { size } else { 1 }) }
     d.nodes[n].mtime = now_secs(d)
     0
 }
@@ -482,10 +524,10 @@ fn disk_write(mut d: Disk, n: u64, pos: u64, from: u64, len: u64) -> u64 needs {
     if pos > MAX_SIZE || len > MAX_SIZE { return fault_code(EFBIG) }
     let end = pos + len
     d.changes += 1
-    stamp(mut d, n)
     let size = d.nodes[n].size
     let r = disk_reserve(mut d, n, if end > size { end } else { size })
     if r != 0 { return r }
+    stamp_part(mut d, n, if pos < size { pos } else { size }, end)
     file_set(d, n, pos, from, len)
     if end > size { d.nodes[n].size = end }
     d.nodes[n].mtime = now_secs(d)

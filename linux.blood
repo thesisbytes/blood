@@ -711,16 +711,33 @@ fn in_use(p: Proc, n: u64) -> bool {
 fn save_files(mut p: Proc, mut con: Con, must: bool) -> u64 needs { Hw, std.Unsafe } {
     // Asked to save (`must`), also look at mappings when nothing else changed: nothing tells us of writes through them.
     if p.keep.on && (must || p.disk.changes != p.keep.saved) {
+        // Which file, and which stretch of it: the pieces under a writable shared mapping count as changed at every
+        // save for as long as the mapping stands, in this process or any other.
         let mapped: Vec<u64> = []
-        for v in p.vmas { if v.shared && v.prot & 2 != 0 && v.node != NONE { mapped.push(v.node) } }
-        for s in p.spaces { if s.used { for v in s.vmas { if v.shared && v.prot & 2 != 0 && v.node != NONE { mapped.push(v.node) } } } }
+        let from: Vec<u64> = []
+        let to: Vec<u64> = []
+        for v in p.vmas {
+            if v.shared && v.prot & 2 != 0 && v.node != NONE {
+                mapped.push(v.node)
+                from.push(v.off)
+                to.push(v.off + (v.end - v.start))
+            }
+        }
+        for s in p.spaces {
+            if s.used {
+                for v in s.vmas {
+                    if v.shared && v.prot & 2 != 0 && v.node != NONE {
+                        mapped.push(v.node)
+                        from.push(v.off)
+                        to.push(v.off + (v.end - v.start))
+                    }
+                }
+            }
+        }
         // A number nothing else gets, before or after: a file mapped twice, or a save that failed, must not make it
         // look unchanged. Unmapping and exit do the same (`wrote_mapped`).
         if !mapped.is_empty() { p.disk.changes += 2 }
-        for n in mapped {
-            while p.disk.vers.len() <= n { p.disk.vers.push(0) }
-            p.disk.vers[n] = p.disk.changes
-        }
+        for i in 0..mapped.len() { stamp_part(mut p.disk, mapped[i], from[i], to[i]) }
     }
     keep_sync(mut p.keep, p.disk, mut con, must)
 }
@@ -739,7 +756,7 @@ fn reap_gone(mut p: Proc) needs { Hw, std.Unsafe } {
 fn wrote_mapped(mut p: Proc, v: Vma) {
     if !v.shared || v.node == NONE || v.node >= p.disk.nodes.len() || p.disk.nodes[v.node].gone { return }
     p.disk.changes += 1
-    stamp(mut p.disk, v.node)
+    stamp_part(mut p.disk, v.node, v.off, v.off + (v.end - v.start))
 }
 
 /// Clears what one address space has mapped between `from` and `to`, without freeing anything: for pages that
@@ -797,6 +814,7 @@ fn unmap(mut p: Proc, from: u64, to: u64) needs { Hw, std.Unsafe } {
 
 fn protect(mut p: Proc, from: u64, to: u64, prot: u64) needs { Hw, std.Unsafe } {
     let next: Vec<Vma> = []
+    let gone: Vec<Vma> = []
     for v in p.vmas {
         if v.end <= from || v.start >= to {
             next.push(v)
@@ -804,11 +822,15 @@ fn protect(mut p: Proc, from: u64, to: u64, prot: u64) needs { Hw, std.Unsafe } 
         }
         let a = if v.start > from { v.start } else { from }
         let b = least(v.end, to)
+        // A shared mapping that may no longer be written: what was written through it until now counts as changed,
+        // as when it is unmapped. From here on a save does not look at it, and would miss it.
+        if v.shared && v.prot & 2 != 0 && prot & 2 == 0 { gone.push(Vma { start: a, end: b, off: v.off + (a - v.start), ..v }) }
         if v.start < a { next.push(Vma { end: a, ..v }) }
         next.push(Vma { start: a, end: b, prot, off: v.off + (a - v.start), ..v })
         if v.end > b { next.push(Vma { start: b, off: v.off + (b - v.start), ..v }) }
     }
     p.vmas = next
+    for v in gone { wrote_mapped(mut p, v) }
     sweep(from, to, prot)
 }
 

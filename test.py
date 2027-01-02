@@ -6,7 +6,9 @@ PROMPT = b"blood> \x1b[0m"
 PASTE = b"abcDEF0123456789-_" * 12
 # ACCEL=kvm ./test.py runs everything with hardware acceleration instead of plain emulation.
 ACCEL = ["-accel", "kvm", "-cpu", "host"] if os.environ.get("ACCEL") == "kvm" else ["-cpu", "max"]
-PIECES = "pieces=8k" if os.environ.get("PIECES") == "8k" else ""
+# PIECES=8k: files in pieces of 8 KB, not 2 MB. KEEPCHECK=1: every save reads back what it did not write and compares it
+# with memory; if they differ the kernel says "keepcheck:" and saves no more, which fails whatever test it happens in.
+PIECES = " ".join(w for w, on in (("pieces=8k", os.environ.get("PIECES") == "8k"), ("keepcheck", os.environ.get("KEEPCHECK") == "1")) if on)
 # How long one step may take. Plain emulation on a warm laptop needs minutes where KVM needs seconds.
 LONG = int(os.environ.get("LONG", "120" if os.environ.get("ACCEL") == "kvm" else "400"))    # LONG=1500 ./test.py on a busy machine
 
@@ -83,7 +85,7 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep", "pieces")
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep", "pieces", "kp")
 for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
@@ -604,6 +606,38 @@ if len(specs) == len(PROGS):
     m = re.search(rb"lkeep: full at (\d+) files, (\d+) with two names, fsync 0", out); m2 = re.search(rb"lkeep: back (\d+) files, (\d+) with two names", out2)
     step("memory full of long names: saved all the same, and all of it back on the same machine",
          m and m2 and int(m[1]) > 1000 and int(m[2]) > 100 and m.groups() == m2.groups() and b"trap:" not in out + out2 and b"NOT SAVING" not in out2)
+    # ---- A big file is saved piece by piece (docs/pieces.md): only the pieces that changed ----
+    def kib(log, after): m = re.search(rb"wrote (\d+) KiB", log.split(after)[-1]); return int(m[1]) if m else -1
+    big = "pieces=8k" not in PIECES      # what one piece costs depends on its size: 2 MB, or 8 KB under PIECES=8k
+    lo, hi = (2048, 2064) if big else (8, 64)
+    blank(64); out = keep_run(["kp make 20", "sync", "kp append", "keep", "kp poke 5000000", "keep", "kp poke 100", "keep", "kp check"], words="keepcheck"); out2 = keep_run(["kp check", "keep"], words="keepcheck")
+    step("4 KB appended to a file of 20 MB writes a few blocks, a change in its middle one piece, and it is whole after a restart",
+         0 < kib(out, b"appended 4 KB") <= 16 and lo <= kib(out, b"poke 5000000") <= hi and lo <= kib(out, b"poke 100\r") <= hi and out.count(b"kp: whole, 20975616 bytes") == 1
+         and b"kp: whole, 20975616 bytes" in out2 and b"keepcheck:" not in out + out2 and b"trap:" not in out + out2)
+    # Changes of every kind at random places (writes, cuts, shared mappings that go at once, stay over saves, or are a child's),
+    # with the read-back switch on: a change the save did not notice stops it there. With 2 MB pieces and with 8 KB.
+    bad = []
+    for seed, words in ((1, "keepcheck"), (2, "keepcheck pieces=8k"), (3, "keepcheck")):
+        blank(64); out = keep_run(["kp make 5", "kp rand %d 300" % seed, "keep"], words=words); out2 = keep_run(["kp check", "keep"], words=words.replace("keepcheck", ""))
+        if b"kp: rand %d done" % seed not in out or b"kp: whole" not in out2 or b"keepcheck:" in out + out2 or b"trap:" in out + out2 or b"left out" in out2: bad.append((seed, words, out[-300:], out2[-300:]))
+    if bad: print("     pieces on the drive:", bad)
+    step("random changes to a file of many pieces, every save checked against memory: whole after a restart, 3 runs", not bad)
+    # A power cut at every write of a save that writes one piece of a file of four.
+    blank(64); keep_run(["kp make 8", "sync"]); piece_img = kimg + ".piece"; sh2.copy(kimg, piece_img); cuts = 0; n = 1; whole = True
+    while whole and n < 60:
+        sh2.copy(piece_img, kimg); out = keep_run(["kp poke 3000000"], words="keepcut=%d" % n)
+        if b"DID NOT ANSWER" not in out: break
+        back = keep_run(["kp check", "keep"]); whole = b"kp: whole, 8388608 bytes" in back and b"left out" not in back and b"NOT SAVING" not in back and b"the one before" not in back and b"trap:" not in back
+        if not whole: print("     cut at write", n, "of a one-piece save:", back[-400:])
+        cuts += 1; n += 1
+    step("power cut at every write of a save that writes one piece of four, %d places: the file is whole, old or new" % cuts, whole and cuts >= 2)
+    # A save that does not fit: nine pieces changed at once on a drive with room for two. Nothing of it may count as written:
+    # once the file is small enough to fit, what comes back after a restart is the file as it then was.
+    with open(kimg, "wb") as f: f.truncate(26 << 20)
+    out = keep_run(["kp make 20", "sync", "kp spread 9", "kp spread 9", "keep", "kp make 3", "kp spread 1", "keep"], words="keepcheck"); out2 = keep_run(["kp check", "keep"])
+    step("a save of nine pieces that does not fit is refused whole, twice; later saves write what it left, and the file is whole after a restart",
+         out.count(b"kp: spread over 9 pieces, sync says %d" % (28 if big else 0)) == 2 and b"kp: spread over 1 pieces, sync says 0" in out and b"kp: whole, 3145728 bytes" in out2 and b"keepcheck:" not in out and b"trap:" not in out + out2 and b"left out" not in out2)
+    os.remove(piece_img)
     # The model again, where a step may also give a file a second name or take a name away, and some names are under /tmp.
     rounds = 0
     for seed in range(1, 1 + int(os.environ.get("MODELS", "3"))):

@@ -4,8 +4,7 @@ Asked for by Central after hard links: a file's bytes were one run of memory, so
 lay was copied to a bigger run, and for that moment needed room for two of itself.
 
 **Where this stands.** Central took the plan apart (its four answers and six changes are worked in below). Built:
-the memory half, "As built: memory" at the end. Not built: saving piece by piece; every changed file is still
-written to the keep drive whole, exactly as before.
+both halves: "As built: memory" and "As built: the keep drive, piece by piece" at the end.
 
 ## What there was
 
@@ -142,9 +141,29 @@ drive. `grep '\.data'` now shows the lookup (`byte_at`), taking and giving back 
   grown to 90%): the kernel before stops at 82 of 132 MB on a 300 MB machine and 152 of 227 MB on 512 MB; now it
   gets there on both. `pieces rand` (writes, reads, cuts, shared and private mappings around the borders of 8 KB
   and 2 MB) gives Linux's number for seeds 1 to 3, with both piece sizes.
-- The keep drive reads and writes a file through its pieces, but still every changed file whole.
 
-## Still to build: the keep drive, piece by piece
+## As built: the keep drive, piece by piece
 
-As planned under "The keep drive" above: a stamp per piece, untouched pieces keep their runs, runs joined, running
-sums at borders, pieces under a writable shared mapping always written, and the read-back switch.
+- **A stamp per piece** (`pstamps` beside `rows` in `fs.blood`; `stamp_part`): a write stamps the pieces it touches,
+  a resize those between the old end and the new, a writable shared mapping the pieces under it at every save for
+  as long as it stands, and once more when it is unmapped, when its process ends, or when it is made read-only. A
+  piece that only moved keeps its stamp. A file of one piece has the file's stamp, as before.
+- **The save** (`k2_try`): for a file of more than one piece, `k2_changed` says which pieces the drive does not hold
+  (another stamp, or another number of blocks than at the last save or the load). Those get fresh blocks and are
+  written; the others keep their blocks (`runs_part` cuts them out of the old runs). Runs that meet are joined
+  (`runs_join`). Nothing counts as written until the root is on the drive: a save that fails, or does not fit,
+  leaves every stamp as it was.
+- **The sum**: `k2_sum` keeps the running sum after each full piece and starts again at the first changed piece.
+  Only where a piece is a whole number of 256 KB steps; with the 8 KB pieces of the tests the whole file is summed.
+- **No change to the format**: the kernel of `642b04e` reads a drive written this way.
+- **The read-back switch**: `keepcheck` on the command line. After every save, everything the save did *not* write
+  is read from the drive and compared with memory, piece by piece. A difference stops all saving ("keepcheck: the
+  drive does not hold piece 2 of /root/kp/big as memory has it"). Tried with a mistake put in on purpose (a write
+  that stamps only its first piece): caught at the first sync. `KEEPCHECK=1 ./test.py` runs every part with it.
+- **Measured** (plain QEMU, a 200 MB file, 4 KB appended, `fsync`): before 317 ms and 204,812 KB written; now 5 ms
+  and 12 KB. A few bytes changed in the middle: one piece, 2,056 KB with the table.
+- Tests (`programs/kp.c`, KEEP2): the numbers above on 20 MB; random changes of every kind with the switch on, with
+  both piece sizes, whole after a restart; a power cut at every write of a save of one piece of four; nine pieces at
+  once on a drive with room for two, refused whole, and right afterwards.
+- Not done: a save looks at a mapping only by its pieces, so a big writable shared mapping is written whole at
+  every save while it stands (no page says it was written). The first format still writes everything.

@@ -732,6 +732,8 @@ pub fn kmain() {
         if Hw.info(20) != 0 { ask_size(mut sh.p, false) }
         // For the tests: "pieces=8k" makes a file's pieces 8 KB instead of 2 MB, so that small files have borders too.
         if sh.p.words.contains("pieces=8k") { sh.p.disk.piece = 8192 }
+        // Also for the tests: "keepcheck" makes every save read back what it did not write (keep2.blood).
+        if sh.p.words.contains("keepcheck") { sh.p.keep.check = true }
         sh.p.disk.load = true
         keep_load(mut sh.p.keep, mut sh.p.disk)
         sh.p.disk.load = false

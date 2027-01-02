@@ -74,6 +74,12 @@ struct Keep {
     /// features it carries. Bit 0: the table may hold name records (docs/links.md).
     v3: bool
     feats: u64
+    /// Format 2, for files of more than one piece: the stamp of each piece as the drive holds it, and the running
+    /// checksum after each full piece, so that a change late in a big file is summed from there on.
+    held_pv: Map<u64, Vec<u64>>
+    held_run: Map<u64, Vec<u64>>
+    /// For the tests (`keepcheck`): after every save, read back whatever the save did not write and compare it with memory.
+    check: bool
     /// Names of damaged files that were left out with them.
     bad_names: u64
 }
@@ -81,7 +87,7 @@ struct Keep {
 fn empty_keep() -> Keep {
     Keep { on: false, io: 0, ring: 0, size: 0, seen: 0, req: 0, buf: 0, flush: false, sectors: 0, slot: 0, active: NONE, seq: 0,
            why: "", note: "", saved: 0, last: 0, took: 0, files: 0, bytes: 0, told: false, fails: 0, last_fail: "", full: 0, warned: false,
-           fmt: 0, blocks: 0, map: [], free: 0, hint: 0, root: NONE, held_ver: [], held_sum: [], held_runs: [], table_runs: [], wrote: 0, cut: 0, writes: 0, bad: [], partial: false, v3: false, feats: 0, bad_names: 0 }
+           fmt: 0, blocks: 0, map: [], free: 0, hint: 0, root: NONE, held_ver: [], held_sum: [], held_runs: [], table_runs: [], wrote: 0, cut: 0, writes: 0, bad: [], partial: false, v3: false, feats: 0, held_pv: Map.new(), held_run: Map.new(), check: false, bad_names: 0 }
 }
 
 // ---- The drive: legacy virtio-blk over PCI port I/O, polled ----
