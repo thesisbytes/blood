@@ -85,7 +85,7 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep", "pieces", "kp", "kr")
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep", "pieces", "kp", "kr", "who")
 for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
@@ -174,6 +174,17 @@ if len(specs) == len(PROGS):
     # A small machine, where running out bites: a user fills it with files and gives them long names; root can still make one.
     good &= boot("SMALL", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "300", [("cowx deep 40000", b"DEEP root may still make one: yes"), ("hello", b"hello from a Linux program!"),
                                                                                                   ("bash-less", b"") if False else ("df", b"disk: ")])
+    # Users that exist (docs/users.md): real files, and a reader always finds root, sshd and nobody as they must be.
+    good &= boot("USERS", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
+                 [("who sound", b"who: root, sshd and nobody are as they must be, and root is the only user 0 (3 users)"), ("adduser ann", b"adduser: ann is user 1000, with the folder /home/ann"),
+                  ("adduser other", b"adduser: other is user 1001"), ("adduser ann", b"ann is there already"), ("adduser a:b", b"adduser: a name is"), ("adduser root", b"root is there already"),
+                  ("who is ann", b"who: ann is user 1000, group 1000, home /home/ann"), ("who as ann", b"who: ann got nowhere (20 tries), and wrote in its own folder"),
+                  ("deluser root", b"is the system's own and stays"), ("deluser other", b"deluser: other is gone"), ("adduser next", b"adduser: next is user 1002"), ("who count", b"who: 5 users"),
+                  ("who break second0", b"broken (second0): done"), ("who sound", b"and root is the only user 0 (5 users)"), ("who is toor", b"who: no toor"),
+                  ("who break colon", b"broken (colon): done"), ("who sound", b"and root is the only user 0 (6 users)"), ("who is fine", b"who: fine is user 1501"),
+                  ("who break noise", b"broken (noise): done"), ("who sound", b"and root is the only user 0 (3 users)"), ("who break noroot", b"broken (noroot): done"), ("who sound", b"and root is the only user 0 (4 users)"),
+                  ("who break big", b"broken (big): done"), ("who sound", b"who: root, sshd and nobody are as they must be"), ("adduser late", b"adduser: /etc/passwd is full"),
+                  ("who break gone", b"broken (gone): done"), ("who sound", b"and root is the only user 0 (3 users)"), ("adduser late", b"adduser: late is user"), ("who is late", b"who: late is user"), ("who as late", b"who: late got nowhere"), ("trap", b"clotted, and restarted"), ("who sound", b"who: root, sshd and nobody are as they must be"), ("hello", b"hello from a Linux program!")])
     # Files in pieces (docs/pieces.md), with the pieces made 8 KB so that every file of these tests has borders in it. The
     # numbers of `pieces rand` are Linux's.
     good &= boot("PIECES", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img", "-append", "pieces=8k"], "512",
@@ -648,6 +659,17 @@ if len(specs) == len(PROGS):
     step("a save of nine pieces that does not fit is refused whole, twice; later saves write what it left, and the file is whole after a restart",
          out.count(b"kp: spread over 9 pieces, sync says %d" % (28 if big else 0)) == 2 and b"kp: spread over 1 pieces, sync says 0" in out and b"kp: whole, 3145728 bytes" in out2 and b"keepcheck:" not in out and b"trap:" not in out + out2 and b"left out" not in out2)
     os.remove(piece_img)
+    # ---- Users on the keep drive (docs/users.md) ----
+    blank(64); out = keep_run(["adduser ann", "who break second0", "sync"]); out2 = keep_run(["who sound", "who is ann", "who is toor", "who break big", "sync", "keep"]); out3 = keep_run(["who sound", "who mend", "who sound", "keep"])
+    step("a user is there after a restart; a second root and a file of 13 MB on the drive keep nobody out, and nothing traps",
+         b"adduser: ann is user 1000" in out and b"and root is the only user 0 (4 users)" in out2 and b"who: ann is user 1000" in out2 and b"who: no toor" in out2
+         and out3.count(b"who: root, sshd and nobody are as they must be") == 2 and b"who: mended: yes" in out3 and b"NOT SAVING" not in out3 and b"trap:" not in out + out2 + out3)
+    blank(64); keep_run(["adduser ann", "sync"]); bad = []
+    for i in range(3):
+        out = keep_run([], kill=("who churn", b"who: churned 6", .2 + random.random())); back = keep_run(["who sound", "who count", "who is ann"])
+        if b"and root is the only user 0" not in back or re.search(rb"who: (4|5) users", back) is None or b"who: ann is user 1000" not in back or b"trap:" in back or b"left out" in back: bad.append(back[-300:])
+    if bad: print("     users, plug pulled:", bad)
+    step("the plug pulled while /etc/passwd is replaced again and again, 3 times: it is one of the two, and sound", not bad)
     # The model again, where a step may also give a file a second name or take a name away, and some names are under /tmp.
     rounds = 0
     for seed in range(1, 1 + int(os.environ.get("MODELS", "3"))):
@@ -831,5 +853,9 @@ if b"/bin/claude" in head:
                   # A terminal's own answers are not typing, and Ctrl-C throws away what was typed before it.
                   ("bash -c 'sleep 3; :'", b"\nclean\r", b"\x1b[I\x1b[24;80Recho cl\x1b[O\x1b]11;rgb:0/0/0\x07ean\r", b"sleep 3"),
                   ("bash -c 'sleep 4; :'", b"\nright\r", b"echo wrong \x03echo right\r", b"sleep 4"),
+                  # A user made from a shell, known to the tools by name, and kept out of what is root's (docs/users.md).
+                  ("bash -c 'adduser zed | cut -c1-17; id zed | cut -d\" \" -f1 | tr -d 0-9'", b"adduser: zed is u\r\nuid=(zed)"),
+                  ("bash -c 'su zed -c \"whoami; cd; pwd; touch /etc/x || echo kept out\" 2>/dev/null | tr \"\\n\" \" \"; echo and back as $(whoami)'", b"zed /home/zed kept out and back as root"),
+                  ("bash -c 'ls -ld /home/zed | cut -c1-10; deluser zed | cut -c1-20; id zed 2>&1'", b"drwxr-x---\r\ndeluser: zed is gone\r\nid: unknown user zed"),
                   ("claude --version", b"(Claude Code)"), ("claude --help", b"Usage: claude"), ("claude auth status", b'"loggedIn": false')], shots)
 print("ALL PASS" if good else "FAILED"); sys.exit(not good)

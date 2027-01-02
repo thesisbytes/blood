@@ -546,6 +546,8 @@ fn run(mut con: Con, mut keys: Keys, mut sh: Shell, line: str) needs { Hw, std.U
             else if signal_to(mut sh.p, pid, 0, 9, true) != 0 { print(mut con, "no process $pid\n") }
         },
         "services" => print(mut con, services_text(sh.p)),
+        "adduser" => print(mut con, user_add(mut sh.p, rest.trim())),
+        "deluser" => print(mut con, user_del(mut sh.p, rest.trim())),
         "service" => {
             let cut = rest.find(" ") ?? rest.len()
             print(mut con, service_do(mut sh.p, mut con, 0, rest[0..cut].clone(), rest[cut..rest.len()].trim()))

@@ -1330,6 +1330,20 @@ fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Uns
     // /dev/zero reads as zeros for ever (node 2).
     if path == "/dev/zero" { return new_fd(mut p, 0, Fd { kind: .Sink, node: 2, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 }) }
     if path == "/dev/urandom" || path == "/dev/random" { return new_fd(mut p, 0, Fd { kind: .Sink, node: 1, pos: 0, flags: how, text: "", cell: NONE, cloexec: how & 0x80000 != 0 }) }
+    // /etc/passwd and /etc/group, opened to be read: if the file is not as the kernel would show it (its own three
+    // users first, every other line well made), the reader gets that instead of the file. Writers get the file.
+    // Until somebody writes one of them, it is not a file at all and reads as the kernel's own lines (`made_up`): a
+    // machine nobody added a user to keeps nothing about users on its drive. The first opening for writing makes
+    // the file, with those lines in it, and then goes on as for any file.
+    if (path == "/etc/passwd" || path == "/etc/group") && !p.disk.index.contains(path) && !named && (how & 3 != 0 || how & 0x40 != 0) {
+        if euid(p) != 0 { return fault_code(EACCES) }
+        if !users_put(mut p, path, if path == "/etc/passwd" { passwd_head() } else { group_head() }) { return fault_code(ENOSPC) }
+    }
+    if (path == "/etc/passwd" || path == "/etc/group") && how & 3 == 0 && !named && p.disk.index.contains(path) {
+        let sound = false
+        let text = users_text(p, path == "/etc/passwd", mut sound)
+        if !sound { return new_fd(mut p, 0, Fd { kind: .Text, node: 0, pos: 0, flags: how, text, cell: NONE, cloexec: how & 0x80000 != 0 }) }
+    }
     if !p.disk.index.contains(path) && made_up(p, path) is .Some(text) {
         let kind: Kind = if how & 3 == 0 { .Text } else { .Sink }
         return new_fd(mut p, 0, Fd { kind, node: 0, pos: 0, flags: how, text, cell: NONE, cloexec: how & 0x80000 != 0 })
@@ -1484,7 +1498,8 @@ fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, from: u64) ->
             let me = p.task
             let cur = p.cur
             let ctx = p.ctx
-            let said = if line.is_empty() { services_text(p) } else { service_do(mut p, mut con, if me < p.tasks.len() { p.tasks[me].svc } else { 0 }, line[0..cut].clone(), line[cut..line.len()].trim()) }
+            // "+user NAME" and "-user NAME" are the prompt's `adduser` and `deluser` (no service can be called that).
+            let said = if line.starts_with("+user ") { user_add(mut p, line[6..line.len()].trim()) } else if line.starts_with("-user ") { user_del(mut p, line[6..line.len()].trim()) } else if line.is_empty() { services_text(p) } else { service_do(mut p, mut con, if me < p.tasks.len() { p.tasks[me].svc } else { 0 }, line[0..cut].clone(), line[cut..line.len()].trim()) }
             if p.task != me { switch_task(mut p, me) }
             p.cur = cur
             p.ctx = ctx

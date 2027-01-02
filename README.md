@@ -171,6 +171,8 @@ reboot or a kernel trap. With one (next section), they come back.
   limit, and how full the keep drive is. The keep drive warns from four fifths full; what no longer fits on it
   stays in memory only, and it says so.
 - Files from `disk.img` are never changed in place: the first write to one copies it.
+- Users are real: `adduser NAME` and `deluser NAME` for root, `/etc/passwd` and `/etc/group` are files on the keep drive,
+  and a broken one keeps nobody out: root, sshd and nobody are always as the kernel knows them (`docs/users.md`).
 - A big file is kept in pieces of 2 MB, so it can grow to fill the room there is without ever needing room for
   two of itself (`docs/pieces.md`).
 - A deleted file stays readable by whatever still has it open or mapped.

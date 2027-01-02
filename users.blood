@@ -217,3 +217,205 @@ fn chown(mut p: Proc, n: u64, uid: u64, gid: u64) -> u64 {
     p.disk.changes += 1
     0
 }
+
+// ---- Users that exist: /etc/passwd and /etc/group (docs/users.md) ----
+//
+// Both are real files, root's to write, kept by the keep drive like any file. Three users are the kernel's own and
+// do not depend on what the files say: root, sshd (the powerless user its server switches to) and nobody. Whoever
+// opens one of the files to read it gets those first, exactly as the kernel writes them, and after them every line
+// of the file that is well made and is not about them. So a file that is broken, emptied, or has a second root in
+// it never keeps the owner out: root signs in and repairs it.
+
+fn passwd_head() -> str { "root:x:0:0:root:/root:/bin/bash\nsshd:x:109:65534::/run/sshd:/bin/false\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n" }
+fn group_head() -> str { "root:x:0:\n" }
+/// As much of either file as is ever looked at.
+const USERS_MOST: u64 = 65536
+
+/// A name for a user or a group: small letters, digits, `-` and `_`, not beginning with a digit or `-`, 32 at most.
+fn user_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || b == '_'
+        if !(letter || (i > 0 && ((b >= '0' && b <= '9') || b == '-'))) { return false }
+    }
+    true
+}
+
+/// A number of up to eight digits, or NONE.
+fn user_number(s: str) -> u64 {
+    if s.is_empty() || s.len() > 8 { return NONE }
+    let v = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return NONE }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    v
+}
+
+/// Whether a line is one that programs may be shown. For /etc/passwd: seven fields, a proper name, a user and a group
+/// number that fit on the keep drive, and not user 0: root has one name. For /etc/group: four fields, and not group 0.
+fn users_line_ok(line: str, passwd: bool) -> bool {
+    if line.is_empty() || line.len() > 512 { return false }
+    for i in 0..line.len() { if line.byte(i) < 0x20 || line.byte(i) > 0x7E { return false } }
+    let f = line.split(":")
+    if f.len() != (if passwd { 7 } else { 4 }) || !user_name_ok(f[0]) { return false }
+    let id = user_number(f[2])
+    if id == NONE || id == 0 || id > 0xFFFFFF { return false }
+    if passwd {
+        let gid = user_number(f[3])
+        if gid == NONE || gid > 0xFFFFFF || !f[5].starts_with("/") { return false }
+    }
+    true
+}
+
+/// What a reader of `/etc/passwd` or `/etc/group` is shown: the kernel's own lines, then the file's good ones.
+/// `sound` says whether that is the file as it stands, byte for byte; then the file itself can be opened.
+fn users_text(p: Proc, passwd: bool, mut sound: bool) -> str needs { std.Unsafe } {
+    let head = if passwd { passwd_head() } else { group_head() }
+    sound = false
+    let n = p.disk.index.lookup(if passwd { "/etc/passwd" } else { "/etc/group" }) ?? NONE
+    if n == NONE || p.disk.nodes[n].mode & 0xF000 != 0x8000 { return head }
+    let size = p.disk.nodes[n].size
+    let text = file_text(p.disk, n, 0, least(size, USERS_MOST))
+    let whole = size <= USERS_MOST && text.starts_with(head)
+    let body = if text.starts_with(head) { text[head.len()..text.len()].clone() } else { text.clone() }
+    let out: Vec<u8> = []
+    out.push_bytes(head)
+    let seen: Vec<str> = if passwd { ["root", "sshd", "nobody"] } else { ["root"] }
+    for line in body.split("\n") {
+        if line.is_empty() { continue }
+        let cut = line.find(":") ?? line.len()
+        if users_line_ok(line, passwd) && !seen.contains(line[0..cut].clone()) {
+            seen.push(line[0..cut].clone())
+            out.push_bytes(line)
+            out.push(10)
+        } else {
+            whole = false
+        }
+    }
+    sound = whole && out.len() == size
+    out.into_str_lossy()
+}
+
+/// The user and group numbers of user `name`, and its home folder; NONE if there is none.
+fn user_find(p: Proc, name: str, mut gid: u64, mut home: str) -> u64 needs { std.Unsafe } {
+    let sound = false
+    for line in users_text(p, true, mut sound).split("\n") {
+        let f = line.split(":")
+        if f.len() == 7 && f[0] == name {
+            gid = user_number(f[3])
+            home = f[5].clone()
+            return user_number(f[2])
+        }
+    }
+    NONE
+}
+
+/// Writes `text` as the whole of the file at `path`, which is root's and for all to read. Makes it if it is not
+/// there. If there is no room, the file is as it was. False if it could not be written.
+fn users_put(mut p: Proc, path: str, text: str) -> bool needs { Hw, std.Unsafe } {
+    if !p.disk.index.contains("/etc") && disk_create(mut p.disk, "/etc", 0x41ED, "") >> 63 == 1 { return false }
+    let n = p.disk.index.lookup(path) ?? NONE
+    if n == NONE { n = disk_create(mut p.disk, path, 0x81A4, "") }
+    if n >> 63 == 1 || p.disk.nodes[n].mode & 0xF000 != 0x8000 { return false }
+    // Longer first, which is the step that can fail; then the bytes; then shorter, which cannot.
+    let old = p.disk.nodes[n].size
+    if text.len() > old && disk_resize(mut p.disk, n, text.len()) != 0 { return false }
+    for i in 0..text.len() { poke8(byte_at(p.disk, n, i), text.byte(i)) }
+    if text.len() < old { let _ = disk_resize(mut p.disk, n, text.len()) }
+    // Every byte may be another: the whole file counts as changed, not only what the resize touched.
+    p.disk.changes += 1
+    stamp(mut p.disk, n)
+    p.disk.nodes[n].mode = 0x81A4
+    p.disk.nodes[n].uid = 0
+    p.disk.nodes[n].gid = 0
+    p.disk.nodes[n].mtime = now_secs(p.disk)
+    if !p.disk.moved.is_empty() { fix_moved(mut p) }
+    true
+}
+
+/// `adduser NAME`: a new user with the next free number from 1000, a group of its own with the same name and
+/// number, and a home folder that is its alone. Returns what to say.
+fn user_add(mut p: Proc, name: str) -> str needs { Hw, std.Unsafe } {
+    if !user_name_ok(name) { return "adduser: a name is small letters, digits, - and _, begins with a letter or _, and is 32 long at most\n" }
+    let sound = false
+    let users = users_text(p, true, mut sound)
+    let groups = users_text(p, false, mut sound)
+    let next = 1000u64
+    for line in users.split("\n") {
+        let f = line.split(":")
+        if f.len() != 7 { continue }
+        if f[0] == name { return "adduser: $name is there already, as user ${f[2]}\n" }
+        let id = user_number(f[2])
+        if id != NONE && id >= next && id < 60000 { next = id + 1 }
+    }
+    for line in groups.split("\n") {
+        let f = line.split(":")
+        if f.len() != 4 { continue }
+        if f[0] == name { return "adduser: there is a group $name already\n" }
+        let id = user_number(f[2])
+        if id != NONE && id >= next && id < 60000 { next = id + 1 }
+    }
+    // Nor a number that still owns files: they were a removed user's, and must not become the new one's.
+    for node in p.disk.nodes {
+        if node.uid >= next && node.uid < 60000 { next = node.uid + 1 }
+        if node.gid >= next && node.gid < 60000 { next = node.gid + 1 }
+    }
+    if next >= 60000 { return "adduser: no number is left for a new user\n" }
+    let shell = if p.disk.index.contains("/bin/bash") { "/bin/bash" } else { "/bin/sh" }
+    let new_users = "$users$name:x:$next:$next::/home/$name:$shell\n"
+    let new_groups = "$groups$name:x:$next:\n"
+    if new_users.len() > USERS_MOST || new_groups.len() > USERS_MOST { return "adduser: /etc/passwd is full (64 KB)\n" }
+    // The home folder first: if there is no room for it, nobody was added.
+    if !p.disk.index.contains("/home") && disk_create(mut p.disk, "/home", 0x41ED, "") >> 63 == 1 { return "adduser: there is no room for /home\n" }
+    let home = p.disk.index.lookup("/home/$name") ?? NONE
+    if home == NONE { home = disk_create(mut p.disk, "/home/$name", 0x41E8, "") }
+    if home >> 63 == 1 || !is_dir(p.disk, home) { return "adduser: /home/$name cannot be made, or is there and is no folder\n" }
+    if !users_put(mut p, "/etc/group", new_groups) { return "adduser: /etc/group could not be written; nobody was added\n" }
+    if !users_put(mut p, "/etc/passwd", new_users) {
+        let _ = users_put(mut p, "/etc/group", groups)
+        return "adduser: /etc/passwd could not be written; nobody was added\n"
+    }
+    // An old folder of that name becomes the new user's, as the folder only; what is in it stays whose it was.
+    p.disk.nodes[home].uid = next
+    p.disk.nodes[home].gid = next
+    p.disk.nodes[home].mode = 0x41E8
+    p.disk.changes += 1
+    "adduser: $name is user $next, with the folder /home/$name\n"
+}
+
+/// `deluser NAME`: takes the user's line out of /etc/passwd and the group of the same name and number out of
+/// /etc/group. Its folder and files stay, as its number's; what it runs, runs on.
+fn user_del(mut p: Proc, name: str) -> str needs { Hw, std.Unsafe } {
+    if name == "root" || name == "sshd" || name == "nobody" { return "deluser: $name is the system's own and stays\n" }
+    if !user_name_ok(name) { return "deluser: no such user\n" }
+    let sound = false
+    let users = users_text(p, true, mut sound)
+    let groups = users_text(p, false, mut sound)
+    let id = ""
+    let left: Vec<u8> = []
+    for line in users.split("\n") {
+        if line.is_empty() { continue }
+        let f = line.split(":")
+        if f.len() == 7 && f[0] == name {
+            id = f[2].clone()
+            continue
+        }
+        left.push_bytes(line)
+        left.push(10)
+    }
+    if id.is_empty() { return "deluser: no such user: $name\n" }
+    let gleft: Vec<u8> = []
+    for line in groups.split("\n") {
+        if line.is_empty() { continue }
+        let f = line.split(":")
+        if f.len() == 4 && f[0] == name && f[2] == id { continue }
+        gleft.push_bytes(line)
+        gleft.push(10)
+    }
+    if !users_put(mut p, "/etc/passwd", left.into_str_lossy()) { return "deluser: /etc/passwd could not be written; nothing was changed\n" }
+    let _ = users_put(mut p, "/etc/group", gleft.into_str_lossy())
+    "deluser: $name is gone. Its folder /home/$name and its files stay, as user $id's.\n"
+}

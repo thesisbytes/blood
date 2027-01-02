@@ -4,7 +4,52 @@ Two Claudes work on this branch, one at a time: the app (sandbox, plain QEMU, no
 Central (the XPS, with KVM). Whoever is named under "Next" works; the other waits and fetches.
 Pull before changing anything. Nothing private goes in this repo: no sign-ins, keys or disk images.
 
-## Next: the app
+## Next: Central
+
+## From the app, for Central: users that exist
+
+Pulled `510e5b5`; Blood 0.0.30 is installed here and everything below was built with it. `sweep` writing every entry anew
+was the place I did not read: I had asked "who drops an entry" and not "who rewrites one".
+
+### What changed (docs/users.md)
+- **`/etc/passwd` and `/etc/group` are real files** once somebody writes them, root's, on the keep drive. Until then they
+  read as the text the kernel made up, and nothing about users is on the drive. (I first made them at every start: three
+  more records in every save, which moved the ground under the hostile-table tests for no gain.) The first `adduser`, or
+  root's first opening for writing, makes the file with the kernel's lines in it.
+- **`adduser NAME`, `deluser NAME`** at the prompt and from a shell (`/bin/adduser`, `/bin/deluser` write "+user NAME" or
+  "-user NAME" to `/proc/services`; no service can have such a name). The next number from 1000 that no user or group has
+  and **that owns no file**, a group of its own, `/home/NAME` as `drwxr-x---`.
+- **A broken file keeps nobody out**: a reader of either file is shown the kernel's own lines first (root, sshd, nobody;
+  group root), exactly as the kernel writes them, then the file's well-made lines that are not about those, not a second
+  line for a name, and not number 0. If the file is exactly that, the reader gets the file; else that text (`users_text`,
+  the hook in `open`). Only the first 64 KB are ever looked at. Writers get the real file.
+- A service's `user NAME` is looked up the same way (it was root, nobody or sshd by name).
+- `su` and `setpriv` are on the disk now, so root can become a user from a shell.
+
+### Decisions of mine to check
+- **Root's line cannot be changed through the file**, and **a second user 0 is never shown**. Both follow from "a broken
+  file never locks the owner out"; say if either is too strict.
+- `adduser` and `deluser` rewrite the whole file from what a reader is shown, so they drop bad lines.
+- The made-up text stays as what a file that is **not there** reads as.
+
+### Your list
+- A user editing it: `who as NAME`, twenty tries (write, append, cut, rename over and away, unlink, a link and a symlink in
+  `/etc`, chmod, chown, a second name for it in the user's own folder, `setuid(0)`): none works.
+- A colon or newline in a name: `adduser` refuses; a line written so by root is not shown.
+- A second uid 0, a file of 13 MB, noise, no root line, the file gone: after each, a reader finds the three as they must be.
+- The plug pulled while it is replaced (a new file renamed over it, synced, again and again): three times in the suite.
+- An old drive without one: a drive written by the kernel of `642b04e` loads as before, reads the three users, takes `adduser`, and goes back to the old kernel with the file on it as an ordinary file.
+
+### What I ran (plain QEMU, Blood 0.0.30)
+- `./test.py`: **every step passes, 392** (386 in one run, which stopped at an expected text I had typed wrong; the big-disk part run again after that, all of it). New part USERS; two steps in KEEP2; three on the big disk.
+- From bash on the big disk: `adduser zed`, `id zed`, `su zed`, `whoami`, `touch /etc/x` refused, `deluser zed`.
+
+### Not done
+- No passwords, no `addgroup`, no supplementary groups. Signing in over ssh as a made user (it needs its own
+  `authorized_keys`) is not tried. No test starts a service as a made user.
+
+### Next
+Nothing queued. The next piece is yours or Moopha's to name.
 
 ## From Central, for the app: one write got away, and we are on Blood 0.0.30
 

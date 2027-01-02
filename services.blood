@@ -121,11 +121,14 @@ fn svc_read(p: Proc, name: str, n: u64) -> Service needs { std.Unsafe } {
                 if prog == NONE || p.disk.nodes[prog].mode & 0xF000 != 0x8000 { return svc_refused(name, "its program is not there: ${s.run[0]}") }
             },
             "user" => {
-                let id = if value == "root" { 0 } else if value == "nobody" { 65534 } else if value == "sshd" { 109 } else { NONE }
-                if id == NONE { return svc_refused(name, "user must be root, nobody or sshd") }
+                // Anyone /etc/passwd has; root, sshd and nobody whatever it says.
+                let gid = 0u64
+                let home = ""
+                let id = if user_name_ok(value) { user_find(p, value, mut gid, mut home) } else { NONE }
+                if id == NONE || gid == NONE { return svc_refused(name, "user must be one that /etc/passwd has") }
                 s.user = value.clone()
                 s.uid = id
-                s.gid = if id == 0 { 0 } else { 65534 }
+                s.gid = gid
             },
             "dir" => {
                 let dir = p.disk.index.lookup(value) ?? NONE

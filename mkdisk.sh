@@ -17,7 +17,7 @@ if [ -n "$BB" ]; then
            uniq rev tac stat ln chmod readlink realpath mktemp dd hostname whoami nproc rmdir cmp fold paste split tty sync ps pidof pgrep \
            timeout df kill killall free top uptime watch time base64 bc cal clear egrep fgrep expand unexpand truncate unlink strings shuf \
            sha1sum sha512sum xxd unzip bzip2 bunzip2 bzcat xz unxz xzcat zcat chown chgrp getopt groups logname factor dos2unix unix2dos usleep \
-           setsid nc wget renice w who patch cpio ed dc crc32 link ts; do
+           setsid nc wget renice w who patch cpio ed dc crc32 link ts su setpriv; do
     # Only what this machine's busybox really has.
     if "$BB" --list | grep -qx "$a"; then set -- "$@" /bin/$a=@busybox; fi
   done
@@ -81,6 +81,12 @@ printf '%s\n' '#!/bin/bash' 'exec cat /proc/services' > $W/services
 printf '%s\n' '#!/bin/bash' 'if [ $# -ne 2 ]; then echo "usage: service NAME stop, start or restart"; exit 2; fi' \
   'exec 3<>/proc/services || { echo "service: only root may do this"; exit 1; }' 'echo "$1 $2" >&3 || exit 1' 'exec cat <&3' > $W/service
 set -- "$@" /bin/services=$W/services /bin/service=$W/service
+# `adduser NAME` and `deluser NAME` from a shell, for root: the kernel does it, as at its own prompt (docs/users.md).
+for u in adduser:+ deluser:-; do
+  printf '%s\n' '#!/bin/bash' "if [ \$# -ne 1 ]; then echo \"usage: ${u%%:*} NAME\"; exit 2; fi" \
+    "exec 3<>/proc/services || { echo \"${u%%:*}: only root may do this\"; exit 1; }" "echo \"${u##*:}user \$1\" >&3 || exit 1" 'exec cat <&3' > $W/${u%%:*}
+done
+set -- "$@" /bin/adduser=$W/adduser /bin/deluser=$W/deluser
 # Python: the system's interpreter and its standard library, without tests, caches and the graphical parts.
 PY=$(readlink -f /usr/bin/python3 2>/dev/null || true)
 if is_elf "$PY"; then
