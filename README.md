@@ -1,5 +1,7 @@
 # BloodOS
 
+**Moved to https://github.com/thesisbytes/bloodos.** This branch is how it was on 2027-01-02 and does not change any more.
+
 A small x86-64 kernel written in Blood. It boots from USB on BIOS and UEFI PCs, and it runs unmodified
 Linux programs, including the real Claude Code binary, up to its sign-in screen. In QEMU it has a network.
 
