@@ -4,6 +4,8 @@
 //   grp share        the whole story, as root and as each of the three: "grp: N of N right"
 //   grp groups       what groups this process has (used by `share` to see that exec keeps them)
 //   grp in USER GRP  whether /etc/group lists USER in GRP: "grp: USER is in GRP" or "is not in"
+//   grp held         as root: a new user does not get the number of a removed group that a running program is still in
+//   grp long         as root: a group with 900 members is shown, counts, and is still there after the next change
 //   grp keep         as root: a shared folder under /home with a file in it; grp kept: after a restart, whether it is as it was
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -63,6 +65,7 @@ static int bob_shares(void) {
 static int kept_out(void) {      // eve, or ann without her groups
     int ok = 1; struct stat st;
     ok &= open("/tmp/house/a", O_RDONLY) == -1 && errno == EACCES; ok &= stat("/tmp/house/sub", &st) == -1 && errno == EACCES; ok &= open("/tmp/house/x", O_CREAT | O_WRONLY, 0644) == -1;
+    ok &= chown("/tmp/house/a", -1, 1) == -1 && errno == EACCES; ok &= chown("/tmp/house/none", -1, 1) == -1 && errno == EACCES;   // and not told which names are there
     ok &= count_groups() == 0;
     return ok ? 0 : 1;
 }
@@ -76,6 +79,8 @@ static int eve_bit(void) {       // a folder all may write, with the set-group b
     return ok ? 0 : 1;
 }
 static int ann_keeps(void) { int d = open("/home/shared/kept", O_CREAT | O_WRONLY, 0660); if (d < 0) return 1; close(d); return 0; }
+// One of the four commands, as the shell's scripts give it: "+group NAME" and so on.
+static int tell(const char *what) { int f = open("/proc/services", O_RDWR); if (f < 0) return 0; int ok = write(f, what, strlen(what)) == (long)strlen(what); close(f); return ok; }
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     const char *cmd = argc > 1 ? argv[1] : "";
@@ -91,6 +96,19 @@ int main(int argc, char **argv) {
         struct stat a, b; int ok = !stat("/home/shared", &a) && !stat("/home/shared/kept", &b) && a.st_gid == house && (a.st_mode & 07777) == 02770 && b.st_gid == house && b.st_uid == ann;
         printf(ok ? "grp: the shared folder is as it was: its group, its bit, and ann's file of the group\n" : "grp: NOT AS IT WAS: folder %o group %d, file user %d group %d\n", a.st_mode & 07777, (int)a.st_gid, (int)b.st_uid, (int)b.st_gid); return !ok;
     }
+    if (!strcmp(cmd, "held")) {
+        tell("+group gone"); gid_t gone = id_of("/etc/group", "gone"); int go[2], up[2]; if (pipe(go) || pipe(up)) return 1;
+        pid_t k = fork(); if (k == 0) { char c; close(go[1]); if (setgroups(1, &gone) || write(up[1], "x", 1) != 1) _exit(1); _exit(read(go[0], &c, 1) != 0); }
+        char c; int ok = (int)gone > 0 && read(up[0], &c, 1) == 1 && tell("-group gone") && id_of("/etc/group", "gone") == -1 && tell("+user late");
+        long late = id_of("/etc/passwd", "late"); close(go[1]); waitpid(k, 0, 0); tell("-user late");
+        if (ok && late > 0 && late != (long)gone) puts("grp: the number of a removed group stays its program's"); else printf("grp: WRONG: group %d was removed, and the new user is %ld\n", (int)gone, late); return 0;
+    }
+    if (!strcmp(cmd, "long")) {
+        static char line[9000]; int n = sprintf(line, "crowd:x:3000:"); for (int i = 0; i < 900; i++) n += sprintf(line + n, "member%d,", i); n += sprintf(line + n, "ann\n");
+        int f = open("/etc/group", O_WRONLY | O_APPEND); int ok = f >= 0 && write(f, line, n) == n; close(f); line[n - 1] = 0; ok = ok && slurp("/etc/group") > n && strstr(text, line); int before = ok;
+        ok = ok && tell("+group after") && slurp("/etc/group") > n && strstr(text, line) && strstr(text, "after:x:"); tell("-group after"); tell("-group crowd");
+        printf(ok ? "grp: 900 members are shown and stay\n" : "grp: WRONG: the long line is %s\n", before ? "gone after a change" : "not shown"); return 0;
+    }
     if (!strcmp(cmd, "share")) {
         if (house < 0 || ann < 0 || bob < 0 || id_of("/etc/passwd", "eve") < 0) { puts("grp: first adduser ann, bob, eve; addgroup house; adduser ann house; adduser bob house"); return 1; }
         int right = 0, all = 0; struct stat st;
@@ -102,9 +120,9 @@ int main(int argc, char **argv) {
         CHECK("eve, not in the house: kept out", as("eve", 1, kept_out) == 0);
         CHECK("ann without her groups: kept out", as("ann", 0, kept_out) == 0);
         CHECK("eve in a folder all may write: the house's group, never its bit", as("eve", 1, eve_bit) == 0);
-        gid_t many[40]; for (int i = 0; i < 40; i++) many[i] = 2000 + i;
-        CHECK("33 groups are too many, 32 are not", setgroups(33, many) == -1 && errno == EINVAL && setgroups(32, many) == 0 && getgroups(0, 0) == 32 && getgroups(5, many) == -1 && errno == EINVAL && setgroups(0, 0) == 0 && getgroups(0, 0) == 0);
+        static gid_t many[1025]; for (int i = 0; i < 1025; i++) many[i] = 2000 + i;
+        CHECK("1025 groups are too many, 1024 are not", setgroups(1025, many) == -1 && errno == EINVAL && setgroups(1024, many) == 0 && getgroups(0, 0) == 1024 && getgroups(5, many) == -1 && errno == EINVAL && setgroups(0, 0) == 0 && getgroups(0, 0) == 0);
         printf("grp: %d of %d right\n", right, all); return right != all;
     }
-    puts("usage: grp share | groups | in USER GRP | keep | kept"); return 2;
+    puts("usage: grp share | groups | in USER GRP | held | long | keep | kept"); return 2;
 }

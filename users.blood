@@ -26,13 +26,16 @@ fn seen(p: Proc, path: str) -> str {
     "/"
 }
 
-/// Whether the caller may read (4), write (2) or run/search (1) node `n`, by its owner and mode.
+/// The most further groups a process has. `su` refuses a user who is in more, so it is far above what anyone needs.
+const GROUPS_MOST: u64 = 1024
+
 /// Whether the caller is in group `gid`: it is its group, or one of its further groups.
 fn in_group(p: Proc, gid: u64) -> bool {
     if !has_task(p) { return true }
     p.tasks[p.task].egid == gid || p.tasks[p.task].groups.contains(gid)
 }
 
+/// Whether the caller may read (4), write (2) or run/search (1) node `n`, by its owner and mode.
 fn may(p: Proc, n: u64, want: u64) -> bool {
     let me = euid(p)
     if me == 0 { return true }
@@ -80,6 +83,13 @@ fn may_alter(p: Proc, path: str, victim: u64) -> bool {
     true
 }
 
+/// What to answer somebody who may not make `path`: that its folder is not there, if that is the reason and they may know it.
+/// `path` is the whole one, also inside a chroot: it must not be walked again.
+fn no_making(p: Proc, path: str) -> u64 {
+    let up = parent_of(path)
+    if !may_reach(p, path) || p.disk.index.contains(up) || up.starts_with("/dev") || up.starts_with("/proc") { fault_code(EACCES) } else { fault_code(ENOENT) }
+}
+
 /// New files belong to whoever makes them.
 /// In a folder with the set-group bit they get the folder's group instead of their maker's, and a folder made
 /// there gets the bit too: that is what keeps a shared folder shared.
@@ -90,10 +100,7 @@ fn own(mut p: Proc, n: u64) {
     let up = p.disk.index.lookup(parent_of(p.disk.nodes[n].path)) ?? NONE
     if up != NONE && p.disk.nodes[up].mode & 0x400 != 0 {
         p.disk.nodes[n].gid = p.disk.nodes[up].gid
-        if is_dir(p.disk, n) { p.disk.nodes[n].mode = p.disk.nodes[n].mode | 0x400 } else if !in_group(p, p.disk.nodes[up].gid) && euid(p) != 0 {
-            // A file whose group its maker is not in must not carry the set-group bit: it would run as that group.
-            p.disk.nodes[n].mode = p.disk.nodes[n].mode & (0xFFFF - 0x400)
-        }
+        if is_dir(p.disk, n) { p.disk.nodes[n].mode = p.disk.nodes[n].mode | 0x400 }
     }
 }
 
@@ -204,17 +211,17 @@ fn ids_call(mut p: Proc, n: u64, a: u64, b: u64, c: u64) -> u64 needs { Hw, std.
             for i in 0..n { if !store32(mut p, b + i * 4, t.groups[i]) { return fault_code(EFAULT) } }
             n
         },
-        // setgroups(count, list): root only. 32 at most. It replaces the list; nothing else changes it, so a
+        // setgroups(count, list): root only. It replaces the list; nothing else changes it, so a
         // process that gives up being root keeps the list it had, and whoever drops root must set it first.
         116 => {
             if !root { return fault_code(EPERM) }
-            if x > 32 { return fault_code(EINVAL) }
+            if x > GROUPS_MOST { return fault_code(EINVAL) }
             let list: Vec<u64> = []
             for i in 0..x {
                 if !ready(mut p, b + i * 4, 4, false) { return fault_code(EFAULT) }
                 let g = peek32(b + i * 4)
                 if g > 0xFFFFFF { return fault_code(EINVAL) }
-                if !list.contains(g) { list.push(g) }
+                list.push(g)
             }
             p.tasks[k].groups = move list
             0
@@ -248,12 +255,20 @@ fn too_big(id: u64) -> bool { id & 0xFFFFFFFF > 0xFFFFFF && id & 0xFFFFFFFF != 0
 /// A file's owner may give it to a group the owner is in, and nothing else.
 fn chown(mut p: Proc, n: u64, uid: u64, gid: u64) -> u64 {
     if too_big(uid) || too_big(gid) { return fault_code(EINVAL) }
-    if euid(p) != 0 {
+    // Asked to change neither, anyone is told it is done, unless a bit would go: that is the owner's to do.
+    let none = uid & 0xFFFFFFFF == 0xFFFFFFFF && gid & 0xFFFFFFFF == 0xFFFFFFFF
+    if euid(p) != 0 && !none {
         let same_user = uid & 0xFFFFFFFF == 0xFFFFFFFF || uid & 0xFFFFFFFF == p.disk.nodes[n].uid
         if p.disk.nodes[n].uid != euid(p) || !same_user { return fault_code(EPERM) }
-        if gid & 0xFFFFFFFF != 0xFFFFFFFF && !in_group(p, gid & 0xFFFFFFFF) { return fault_code(EPERM) }
-        // What runs as somebody else because of its bits loses them when it changes hands.
-        if !is_dir(p.disk, n) { p.disk.nodes[n].mode = p.disk.nodes[n].mode & (0xFFFF - 0xC00) }
+        if gid & 0xFFFFFFFF != 0xFFFFFFFF && gid & 0xFFFFFFFF != p.disk.nodes[n].gid && !in_group(p, gid & 0xFFFFFFFF) { return fault_code(EPERM) }
+    }
+    // What runs as somebody else because of its bits loses them when it changes hands, whoever does it. The set-group bit
+    // of a file no group may run says nothing about running, and stays for somebody in its group.
+    if !is_dir(p.disk, n) {
+        let mode = p.disk.nodes[n].mode
+        let drop = if mode & 8 != 0 || (euid(p) != 0 && !in_group(p, p.disk.nodes[n].gid)) { 0xC00 } else { 0x800 }
+        if none && mode & drop != 0 && euid(p) != 0 && p.disk.nodes[n].uid != euid(p) { return fault_code(EPERM) }
+        p.disk.nodes[n].mode = mode & (0xFFFF - drop)
     }
     if uid & 0xFFFFFFFF != 0xFFFFFFFF { p.disk.nodes[n].uid = uid & 0xFFFFFFFF }
     if gid & 0xFFFFFFFF != 0xFFFFFFFF { p.disk.nodes[n].gid = gid & 0xFFFFFFFF }
@@ -311,8 +326,8 @@ fn user_number(s: str) -> u64 {
 /// Whether a line is one that programs may be shown. For /etc/passwd: seven fields, a proper name, a user and a group
 /// number that fit on the keep drive, and not user 0: root has one name. For /etc/group: four fields, and not group 0.
 fn users_line_ok(line: str, passwd: bool) -> bool {
-    // A group's line may be long: it lists its members.
-    if line.is_empty() || line.len() > (if passwd { 512 } else { 4096 }) { return false }
+    // A group's line may be as long as the file: it lists its members, and a line not shown is lost at the next change.
+    if line.is_empty() || line.len() > (if passwd { 512 } else { USERS_MOST }) { return false }
     for i in 0..line.len() { if line.byte(i) < 0x20 || line.byte(i) == 0x7F { return false } }
     let f = line.split(":")
     if f.len() != (if passwd { 7 } else { 4 }) || !user_name_shown(f[0]) { return false }
@@ -439,15 +454,8 @@ fn user_add(mut p: Proc, name: str) -> str needs { Hw, std.Unsafe } {
     let next = if was != NONE && is_dir(p.disk, was) { p.disk.nodes[was].uid } else { NONE }
     let back = next >= 1000 && next < 60000 && !named[next - 1000]
     if !back {
-        // Nor a number that still owns files or runs programs: they were a removed user's, and must not become the new one's.
-        for i in 0..p.disk.nodes.len() {
-            if p.disk.nodes[i].gone { continue }
-            user_taken(mut named, p.disk.nodes[i].uid)
-            user_taken(mut named, p.disk.nodes[i].gid)
-        }
-        for t in p.tasks { if t.used { for id in [t.ruid, t.euid, t.suid, t.rgid, t.egid, t.sgid] { user_taken(mut named, id) } } }
-        next = 1000
-        while next < 60000 && named[next - 1000] { next += 1 }
+        // Nor a number that still owns files or runs programs: they were a removed user's or group's, and must not become the new one's.
+        next = users_free(p, users, groups)
     }
     if next >= 60000 { return "adduser: no number is left for a new user\n" }
     let shell = if p.disk.index.contains("/bin/bash") { "/bin/bash" } else { "/bin/sh" }
@@ -503,11 +511,14 @@ fn user_del(mut p: Proc, name: str) -> str needs { Hw, std.Unsafe } {
         gleft.push_bytes(line)
         gleft.push(10)
     }
-    if !users_put(mut p, "/etc/passwd", left.into_str_lossy()) { return "deluser: /etc/passwd could not be written; nothing was changed\n" }
-    // And out of every group it was a member of: a user made again under that name must not find them waiting.
+    // Out of every group it was a member of, and that first: a user made again under that name must not find them waiting.
     let found = false
     let did = false
-    let _ = users_put(mut p, "/etc/group", groups_with(gleft.into_str_lossy(), 3, "", name, mut found, mut did))
+    if !users_put(mut p, "/etc/group", groups_with(gleft.into_str_lossy(), 3, "", name, mut found, mut did)) { return "deluser: /etc/group could not be written; nothing was changed\n" }
+    if !users_put(mut p, "/etc/passwd", left.into_str_lossy()) {
+        let _ = users_put(mut p, "/etc/group", groups)
+        return "deluser: /etc/passwd could not be written; nothing was changed\n"
+    }
     if !p.disk.index.contains("/home/$name") { return "deluser: $name is gone. Files it still has stay, as user $id's.\n" }
     "deluser: $name is gone. Its folder /home/$name and its files stay, as user $id's.\n"
 }
@@ -515,7 +526,7 @@ fn user_del(mut p: Proc, name: str) -> str needs { Hw, std.Unsafe } {
 // ---- Groups that count (docs/users.md) ----
 
 /// The further groups /etc/group puts user `name` in: every group that lists it, other than its first group `first`.
-/// 32 at most. Never group 0: a line for that is not shown, so nobody is put in root's group by the file.
+/// Never group 0: a line for that is not shown, so nobody is put in root's group by the file.
 fn user_groups(p: Proc, name: str, first: u64) -> Vec<u64> needs { std.Unsafe } {
     let out: Vec<u64> = []
     if name.is_empty() || name == "root" { return out }
@@ -527,7 +538,7 @@ fn user_groups(p: Proc, name: str, first: u64) -> Vec<u64> needs { std.Unsafe } 
         if id == NONE || id == 0 || id == first || out.contains(id) { continue }
         for m in f[3].split(",") {
             if m == name {
-                if out.len() < 32 { out.push(id) }
+                if out.len() < GROUPS_MOST { out.push(id) }
                 break
             }
         }
@@ -649,8 +660,6 @@ fn group_do(mut p: Proc, what: str, group: str, user: str) -> str needs { Hw, st
     let text = groups_with(groups, if what == "adduser" { 1 } else { 2 }, group, user, mut found, mut did)
     if !did { return if what == "adduser" { "adduser: $user is in $group already\n" } else { "deluser: $user is not in $group\n" } }
     if text.len() > USERS_MOST { return "adduser: /etc/group is full (64 KB)\n" }
-    // A line longer than readers are shown would take the whole group away from them.
-    for line in text.split("\n") { if line.len() > 4000 && line.starts_with("$group:") { return "adduser: $group has as many members as its line can hold\n" } }
     if !users_put(mut p, "/etc/group", text) { return "$what: /etc/group could not be written; nothing was changed\n" }
     if what == "adduser" { "adduser: $user is in $group now; it counts from its next sign-in\n" } else { "deluser: $user is out of $group; what it runs now keeps the group until it ends\n" }
 }

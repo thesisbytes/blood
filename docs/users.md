@@ -74,7 +74,7 @@ pulled three times while the file is replaced again and again. On the big disk: 
 
 A line `house:x:1100:ann,bob` in `/etc/group` used to be shown by `id` and open nothing: a process had one group.
 
-- **A process has further groups**, 32 at most: `setgroups` (root only) sets them, `getgroups` tells them, `fork`
+- **A process has further groups**, 1,024 at most (`su` refuses a user who is in more than the kernel takes, so the limit is high): `setgroups` (root only) sets them, `getgroups` tells them, `fork`
   and `exec` keep them, `Groups:` in `/proc/PID/status` shows them. They count wherever its own group does: reading,
   writing and entering by a file's group bits, and a terminal's.
 - **Who gets them**: whoever signs a user in sets them from `/etc/group`. `su` and sshd do that themselves (they
@@ -83,18 +83,21 @@ A line `house:x:1100:ann,bob` in `/etc/group` used to be shown by `id` and open 
 - **Nobody gets into a group by their own doing.** `setgroups` is root's. A process that gives up being root keeps
   the list it had, as on Linux, so whoever drops root sets the list first; root itself has none. A line for group 0
   is never shown, so the file puts nobody into root's group.
-- **`chown`**: a file's owner may give it to a group the owner is in, and nothing else. A file that changes hands
-  that way loses its set-user and set-group bits.
+- **`chown`**: a file's owner may give it to a group the owner is in, or to the one it has, and nothing else. A file that
+  changes hands loses its set-user bit, and its set-group bit if its group may run it, whoever does it. In a folder one may
+  not enter the answer is the same for a name that is there and one that is not.
 - **The set-group bit on a folder** (`chmod 2770`) gives the folder's group to what is made in it, and the bit to
-  folders made in it. That is what keeps a shared folder shared. The bit can only be set by somebody who is in
-  the file's group (or root): for anyone else `chmod` leaves it out, silently, as on Linux; and a file made in such a
-  folder by somebody outside the group cannot carry it.
+  folders made in it. That is what keeps a shared folder shared. `mkdir` itself never sets it from the mode it is given, as on Linux. The bit can only be set by somebody who is in
+  the file's group (or root): for anyone else `chmod` leaves it out, silently, as on Linux; and a file a group may run, made in such a
+  folder by somebody outside the group, cannot carry it.
 - **`addgroup NAME`, `delgroup NAME`, `adduser NAME GROUP`, `deluser NAME GROUP`**, at the prompt and from a shell.
   A group gets the first number from 1000 that is nobody's, as a user does. A user's own group stays while the user
   does. `deluser NAME` takes the name out of every group, so a user made again does not find them waiting. A
-  group's line holds about 4,000 characters of members; readers are shown lines up to 4,096.
+  number is somebody's as long as a running program is in that group, also after `delgroup`. A group's line may be as
+  long as the file (64 KB): a line that is not shown would be lost at the next change.
 
-Tests: `programs/grp.c`. `grp share` is the whole story with three users, one of them outside the group; GROUPS in
+Tests: `programs/owners.c` does random chowns, chmods, mkdirs and opens as six users in changing groups, and prints
+Linux's numbers. `programs/grp.c`: `grp share` is the whole story with three users, one of them outside the group; GROUPS in
 the suite runs it with every refusal of the four commands; KEEP2 has the shared folder after a restart; on the big
 disk `su` gives two users their groups and the note one wrote is read by the other only once it is in the group.
 

@@ -85,7 +85,7 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep", "pieces", "kp", "kr", "who", "grp")
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep", "pieces", "kp", "kr", "who", "grp", "owners")
 for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
@@ -203,10 +203,16 @@ if len(specs) == len(PROGS):
                   ("adduser nobody2 house", b"no such user: nobody2"), ("adduser ann root", b"root's group is the system's own"), ("adduser ann nowhere", b"no such group: nowhere"),
                   ("delgroup ann", b"is the group of user ann and stays"), ("delgroup root", b"root's group is the system's own"), ("adduser ann bob eve", b"usage: adduser NAME, or adduser NAME GROUP"),
                   ("grp share", b"grp: 7 of 7 right"), ("grp in bob house", b"grp: bob is in house"),
+                  # A removed group's number is not a new user's while a program is still in it; a long line is shown, and not lost.
+                  ("grp held", b"grp: the number of a removed group stays its program's"), ("grp long", b"grp: 900 members are shown and stay"),
+                  ("grp in bob house", b"grp: bob is in house"),
                   ("deluser bob house", b"deluser: bob is out of house"), ("grp in bob house", b"grp: bob is not in house"), ("deluser bob house", b"bob is not in house"),
                   # Removed and made again, a user does not find its old groups waiting.
                   ("deluser ann", b"deluser: ann is gone"), ("adduser ann", b"adduser: ann is back as user 1000"), ("grp in ann house", b"grp: ann is not in house"),
-                  ("delgroup house", b"delgroup: house is gone"), ("addgroup other", b"addgroup: other is group 1004"), ("trap", b"clotted, and restarted"), ("hello", b"hello from a Linux program!")])
+                  ("delgroup house", b"delgroup: house is gone"), ("addgroup other", b"addgroup: other is group 1004"),
+                  # 3000 random chowns, chmods, mkdirs and opens as six users in changing groups: every answer as on Linux.
+                  ("owners 1 3000", b"owners: seed 1 3000 steps 282548fc3fa7295b"), ("owners 2 3000", b"owners: seed 2 3000 steps 62e8e7bf282810c7"),
+                  ("trap", b"clotted, and restarted"), ("hello", b"hello from a Linux program!")])
     # Files in pieces (docs/pieces.md), with the pieces made 8 KB so that every file of these tests has borders in it. The
     # numbers of `pieces rand` are Linux's.
     good &= boot("PIECES", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img", "-append", "pieces=8k"], "512",
