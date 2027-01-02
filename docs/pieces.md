@@ -157,7 +157,8 @@ drive. `grep '\.data'` now shows the lookup (`byte_at`), taking and giving back 
   Only where a piece is a whole number of 256 KB steps; with the 8 KB pieces of the tests the whole file is summed.
 - **No change to the format**: the kernel of `642b04e` reads a drive written this way.
 - **The read-back switch**: `keepcheck` on the command line. After every save, everything the save did *not* write
-  is read from the drive and compared with memory, piece by piece. A difference stops all saving ("keepcheck: the
+  is read from the drive and compared with memory, piece by piece, and every file's checksum is made again from
+  the whole file and compared with the one the save wrote. A difference stops all saving ("keepcheck: the
   drive does not hold piece 2 of /root/kp/big as memory has it"). Tried with a mistake put in on purpose (a write
   that stamps only its first piece): caught at the first sync. `KEEPCHECK=1 ./test.py` runs every part with it.
 - **Measured** (plain QEMU, a 200 MB file, 4 KB appended, `fsync`): before 317 ms and 204,812 KB written; now 5 ms
@@ -165,5 +166,7 @@ drive. `grep '\.data'` now shows the lookup (`byte_at`), taking and giving back 
 - Tests (`programs/kp.c`, KEEP2): the numbers above on 20 MB; random changes of every kind with the switch on, with
   both piece sizes, whole after a restart; a power cut at every write of a save of one piece of four; nine pieces at
   once on a drive with room for two, refused whole, and right afterwards.
+- `programs/kr.c`: random work on four files at once (renames, removals, copies, mappings of every kind). Every call is
+  a state; after a restart or a pulled plug `kr check` does the work again in memory and says which state is there.
 - Not done: a save looks at a mapping only by its pieces, so a big writable shared mapping is written whole at
   every save while it stands (no page says it was written). The first format still writes everything.

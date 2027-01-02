@@ -575,6 +575,8 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
             let n = order[i]
             if d.nodes[n].mode & 0xF000 != 0x8000 || d.nodes[n].size == 0 { continue }
             let blocks = page_up(d.nodes[n].size) / PAGE
+            // A checksum carried on from a border must be the one the whole file gives, or the file is damaged at the next start.
+            if sums[i] != data_sum(d, n, k.buf) { k.why = "keepcheck: the checksum of ${d.nodes[n].path} is not that of its bytes" }
             if parts[i].is_empty() {
                 if !again[i] && !k2_same(mut k, runs[i], d, n, 0, blocks * PAGE) { k.why = "keepcheck: the drive does not hold ${d.nodes[n].path} as memory has it" }
             } else {

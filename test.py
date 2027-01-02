@@ -85,7 +85,7 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep", "pieces", "kp")
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep", "pieces", "kp", "kr")
 for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
@@ -622,6 +622,16 @@ if len(specs) == len(PROGS):
         if b"kp: rand %d done" % seed not in out or b"kp: whole" not in out2 or b"keepcheck:" in out + out2 or b"trap:" in out + out2 or b"left out" in out2: bad.append((seed, words, out[-300:], out2[-300:]))
     if bad: print("     pieces on the drive:", bad)
     step("random changes to a file of many pieces, every save checked against memory: whole after a restart, 3 runs", not bad)
+    # Four files at once, with renames, removals and copies between them: run to the end, and with the plug pulled at some moment.
+    # What is there afterwards must be one of the states the work went through, and none older than the last sync.
+    bad = []
+    for seed, words, pull in ((1, "keepcheck", 0), (2, "keepcheck pieces=8k", 0), (3, "", 1), (4, "", 1), (5, "pieces=8k", 1)):
+        blank(64); work = "/root/kr %d %d" % (seed, 3000 if pull else 700)
+        out = keep_run([] if pull else ["kr run " + work, "keep"], words=words, kill=("kr run " + work, b"synced ", .5 + random.random() * 3) if pull else None)
+        out2 = keep_run(["kr check " + work, "keep"], words=words.replace("keepcheck", "")); said = re.findall(rb"synced (\d+)\r", out); m = re.search(rb"the files match (-?\d+) to (-?\d+)", out2)
+        if not said or not m or int(m[2]) < int(said[-1]) or int(m[1]) < 0 or not (pull or b"kr: done" in out) or b"trap:" in out + out2 or b"keepcheck:" in out or b"left out" in out2: bad.append((seed, words, pull, out[-300:], out2[-400:]))
+    if bad: print("     four files:", bad)
+    step("random work on four files of many pieces, two runs whole and three with the plug pulled: after a restart they are at one state of it, none older than the last sync", not bad)
     # A power cut at every write of a save that writes one piece of a file of four.
     blank(64); keep_run(["kp make 8", "sync"]); piece_img = kimg + ".piece"; sh2.copy(kimg, piece_img); cuts = 0; n = 1; whole = True
     while whole and n < 60:
