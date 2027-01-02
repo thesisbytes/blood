@@ -14,33 +14,38 @@ numbers, because `/etc/passwd` and `/etc/group` were fixed texts the kernel made
   `/bin/deluser` ask the kernel through `/proc/services`, as `service` does).
   - A name is small letters, digits, `-` and `_`, begins with a letter or `_`, and is 32 long at most. So no colon,
     no newline, nothing a line of the file could be broken with.
-  - The new user gets the next number from 1000 that no user or group has **and that owns no file**: a removed
-    user's files must not become the next user's. A group of the same name and number. A folder `/home/NAME` that
-    is the user's alone (`drwxr-x---`). If a folder of that name is there already it becomes the user's; what is in
-    it stays whose it was.
+  - The new user gets the first number from 1000 that no user or group has, **that owns no file and runs no program**: a
+    removed user's files and programs must not become the next user's. A group of the same name and number. A folder
+    `/home/NAME` that is the user's alone (`drwxr-x---`).
+  - If `/home/NAME` is there already and its owner's number has no name any more, this is that user, removed before: it
+    gets its number back, and the folder stays as it is. If the folder is somebody else's or root's, the folder becomes
+    the user's; what is in it stays whose it was.
   - `deluser` takes the user's line and the group of the same name and number. The folder and the files stay, as the
     number's. What the user runs, runs on. `root`, `sshd` and `nobody` cannot be removed.
   - Both write the whole file anew from what a reader would be shown (below), so they also tidy a file that had bad
-    lines in it. At most 64 KB: after that `adduser` says the file is full.
-- **A service** may run as any user the file has (`user NAME` in `/etc/services`), with that user's group.
+    lines in it. At most 64 KB: a longer file is not touched by either, since what lies behind would be lost.
+  - A file that came with the disk image is copied before it is changed. The image stays as it is.
+- **A service** may run as any user the file has (`user NAME` in `/etc/services`), with that user's group and, for a made user, its home in `HOME`.
 
 ## A broken file keeps nobody out
 
 `root`, `sshd` and `nobody` are the kernel's own. Whoever opens `/etc/passwd` to **read** it is shown:
 1. those three lines, exactly as the kernel writes them, whatever the file says about them;
-2. then every line of the file that is well made (seven fields, a proper name, numbers that fit, a home that
+2. then every line of the file that is well made (seven fields, a proper name: letters, digits, `-`, `_`, `.`, which is more than `adduser` makes, numbers that fit, a home that
    begins with `/`), is not about one of the three, is not a second line for a name, and **is not user 0**.
 
 If the file is exactly that already, the reader gets the file itself. If not (emptied, full of noise, a second
 root, a line for `root` with another shell, a name with a colon in it, 13 MB long), the reader gets that text
 instead, made on the spot from the first 64 KB. `/etc/group` the same, with `root` as the kernel's own line and no
-second group 0. A file that is not there at all reads as the three lines, as before.
+second group 0. A file that is not there at all reads as the three lines, as before, and so
+does a link or a folder in its place, wherever the link leads: a link to nowhere would keep root out.
 
 So sshd always finds its `sshd` user and `root` can always sign in, with `/root` and `/bin/bash`, and put the file
 right. What follows from it, and is meant:
 - root's shell and home cannot be changed through the file.
 - There is one name for user 0. A line `toor:x:0:0:...` is in the file if root writes it, and no program sees it.
-- Writers get the real file: an editor opens what is there, also the bad lines, and saves what it likes.
+- Writers get the real file. But an editor reads before it writes, so it shows what every reader is shown, and saving
+  from it drops the bad lines. `tail -c +1 <> /etc/passwd` shows the file as it is.
 - Inside a folder a process is shut into (chroot) none of this applies: `/etc/passwd` there is an ordinary file.
 
 ## Who may change them
@@ -58,15 +63,15 @@ loads like any drive; what is shown to readers is decided at each open, not at t
 
 ## Tests
 
-`programs/who.c`. In LINUX: add, remove, the number that is not given twice, twenty tries as a user, and six ways
+`programs/who.c`. In LINUX: add, remove, the number that is not given twice, twenty tries as a user, and nine ways
 of breaking the file (a second root, bad names, noise, no root, 13 MB, gone), after each of which a reader finds the
 three as they must be. In KEEP2: a user after a restart, a second root and the 13 MB file on the drive, and the plug
 pulled three times while the file is replaced again and again. On the big disk: `adduser` from bash, `id`, `su`,
-`whoami`, and the new user kept out of `/etc`.
+`whoami`, and the new user kept out of `/etc`; signed in over ssh with a key of its own, and root signed in while
+`/etc/passwd` is a link to nowhere. USERS2: the file from the disk image, and the image as it was after a trap.
 
 ## Not done
 
-- No passwords (`/etc/shadow`): a user is become with `su` by root, or signed in to over ssh with a key, which needs
-  `/home/NAME/.ssh/authorized_keys` and is not tried here.
-- No `addgroup`, and no supplementary groups: a process has one group.
-- A service with `user NAME` for a made user: the line is read through the same lookup, but no test starts one.
+- No passwords (`/etc/shadow`): a user is become with `su` by root, or signed in to over ssh with a key in
+  `/home/NAME/.ssh/authorized_keys` (the folder and the file must be the user's own, or sshd does not take them).
+- No `addgroup`, and no supplementary groups: a process has one group. `setgroups` says 0 and changes nothing.

@@ -181,10 +181,19 @@ if len(specs) == len(PROGS):
                   ("who is ann", b"who: ann is user 1000, group 1000, home /home/ann"), ("who as ann", b"who: ann got nowhere (20 tries), and wrote in its own folder"),
                   ("deluser root", b"is the system's own and stays"), ("deluser other", b"deluser: other is gone"), ("adduser next", b"adduser: next is user 1002"), ("who count", b"who: 5 users"),
                   ("who break second0", b"broken (second0): done"), ("who sound", b"and root is the only user 0 (5 users)"), ("who is toor", b"who: no toor"),
-                  ("who break colon", b"broken (colon): done"), ("who sound", b"and root is the only user 0 (6 users)"), ("who is fine", b"who: fine is user 1501"),
+                  ("who break colon", b"broken (colon): done"), ("who sound", b"and root is the only user 0 (7 users)"), ("who is fine", b"who: fine is user 1501"),
                   ("who break noise", b"broken (noise): done"), ("who sound", b"and root is the only user 0 (3 users)"), ("who break noroot", b"broken (noroot): done"), ("who sound", b"and root is the only user 0 (4 users)"),
-                  ("who break big", b"broken (big): done"), ("who sound", b"who: root, sshd and nobody are as they must be"), ("adduser late", b"adduser: /etc/passwd is full"),
-                  ("who break gone", b"broken (gone): done"), ("who sound", b"and root is the only user 0 (3 users)"), ("adduser late", b"adduser: late is user"), ("who is late", b"who: late is user"), ("who as late", b"who: late got nowhere"), ("trap", b"clotted, and restarted"), ("who sound", b"who: root, sshd and nobody are as they must be"), ("hello", b"hello from a Linux program!")])
+                  ("who break big", b"broken (big): done"), ("who sound", b"who: root, sshd and nobody are as they must be"), ("adduser late", b"is full (64 KB)"),
+                  ("deluser u1", b"is over 64 KB"), ("who break high", b"broken (high): done"), ("who sound", b"and root is the only user 0 (5 users)"), ("who is John.D", b"who: John.D is user 1602"),
+                  ("who break link", b"broken (link): done"), ("who sound", b"and root is the only user 0 (3 users)"), ("who break loop", b"broken (loop): done"), ("who sound", b"and root is the only user 0 (3 users)"),
+                  ("who break folder", b"broken (folder): done"), ("who sound", b"and root is the only user 0 (3 users)"), ("adduser late", b"nobody was added"), ("who break unfolder", b"broken (unfolder): done"),
+                  ("who break gone", b"broken (gone)"), ("who sound", b"and root is the only user 0 (3 users)"), ("who owns 59999", b"user 59999: made"), ("who stays 1003", b"runs something"), ("adduser far", b"adduser: far is user 1004"), ("deluser far", b"far is gone"),
+                  ("who owns 1005", b"user 1005: made"), ("adduser far", b"adduser: far is back as user 1004"), ("adduser late", b"adduser: late is user"), ("who is late", b"who: late is user"), ("who as late", b"who: late got nowhere"), ("trap", b"clotted, and restarted"), ("who sound", b"who: root, sshd and nobody are as they must be"), ("hello", b"hello from a Linux program!")])
+    # /etc/passwd from the disk image: changed in a copy, never in the image, which a restart after a trap goes back to.
+    open("build/t/passwd", "w").write("root:x:0:0:root:/root:/bin/bash\nsshd:x:109:65534::/run/sshd:/bin/false\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\nann:x:1000:1000::/home/ann:/bin/sh\nbob:x:1001:1001::/home/bob:/bin/sh\n")
+    subprocess.run(["./mkimage.py", "build/test-pw.img", "/bin/who=build/t/who", "/etc/passwd=build/t/passwd"], check=True, stdout=subprocess.DEVNULL)
+    good &= boot("USERS2", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-pw.img"], "512",
+                 [("deluser ann", b"deluser: ann is gone"), ("who is ann", b"who: no ann"), ("trap", b"clotted, and restarted"), ("who is ann", b"who: ann is user 1000"), ("adduser cy", b"cy is user 1002"), ("who count", b"who: 6 users")])
     # Files in pieces (docs/pieces.md), with the pieces made 8 KB so that every file of these tests has borders in it. The
     # numbers of `pieces rand` are Linux's.
     good &= boot("PIECES", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img", "-append", "pieces=8k"], "512",
@@ -769,9 +778,9 @@ if b"/bin/claude" in head:
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"build/t/ssh/{k}"], check=True)
         s = so3.socket(); s.bind(("127.0.0.1", 0)); sshp = s.getsockname()[1]; s.close()
         ssh_args = ["-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{sshp}-:22", "-append", "sshkey=" + " ".join(open("build/t/ssh/ok.pub").read().split()[:2])]
-        def ssh(c, key, cmd, feed=None):
+        def ssh(c, key, cmd, feed=None, who="root"):
             a = ["ssh", "-p", str(sshp), "-i", f"build/t/ssh/{key}", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes",
-                 "-o", "BatchMode=yes", "-o", "ConnectTimeout=90", "-o", "LogLevel=ERROR", "root@127.0.0.1", cmd]
+                 "-o", "BatchMode=yes", "-o", "ConnectTimeout=90", "-o", "LogLevel=ERROR", who + "@127.0.0.1", cmd]
             out = {}
             def run():
                 try: r = subprocess.run(a, capture_output=True, timeout=150, input=feed); out["r"] = (r.returncode, r.stdout)
@@ -787,7 +796,15 @@ if b"/bin/claude" in head:
             good = a == (7, b"over-ssh\n0\n") and b[0] == 255 and b[1] == b"" and d == (0, b"100000\n")
             if not good: print("     ssh said:", a, b, d)
             c.sendall(b"ps\r"); return good
-        ssh_steps = [("ps", b"/usr/sbin/sshd"), ("start-sshd", b"/usr/sbin/sshd", over_ssh, b"already running"), ("kill all", b""), ("hello", b"hello from a Linux program"), ("ps", b"nothing is running")]
+        def user_ssh(c):
+            # A made user signs in with a key of its own folder, and is nobody more than that; a link to nowhere for /etc/passwd keeps root in.
+            a = ssh(c, "ok", "mkdir /home/sue/.ssh && cp /root/.ssh/authorized_keys /home/sue/.ssh/ && chown -R sue:sue /home/sue/.ssh && chmod 700 /home/sue/.ssh")
+            b = ssh(c, "ok", "whoami; pwd; adduser eve >/dev/null 2>&1 || echo refused; cat /root/.ssh/authorized_keys 2>/dev/null || echo closed", who="sue")
+            d = ssh(c, "ok", "mv /etc/passwd /etc/kept; ln -s /nowhere /etc/passwd"); e = ssh(c, "ok", "echo still in; rm /etc/passwd; mv /etc/kept /etc/passwd")
+            good = a[0] == 0 and b == (0, b"sue\n/home/sue\nrefused\nclosed\n") and d[0] == 0 and e == (0, b"still in\n")
+            if not good: print("     ssh as sue said:", a, b, d, e)
+            c.sendall(b"ps\r"); return good
+        ssh_steps = [("ps", b"/usr/sbin/sshd"), ("start-sshd", b"/usr/sbin/sshd", over_ssh, b"already running"), ("adduser sue", b"adduser: sue is user"), ("id sue", b"/usr/sbin/sshd", user_ssh, b"(sue)"), ("bash -c 'deluser sue; rm -r /home/sue /etc/passwd /etc/group'", b"sue is gone"), ("kill all", b""), ("hello", b"hello from a Linux program"), ("ps", b"nothing is running")]
     # The everyday tools, when the disk has them: Python, and git cloning over http from a repository made for this
     # run and served from this machine (only on 127.0.0.1, only while the suite runs).
     daily = []

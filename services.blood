@@ -124,7 +124,7 @@ fn svc_read(p: Proc, name: str, n: u64) -> Service needs { std.Unsafe } {
                 // Anyone /etc/passwd has; root, sshd and nobody whatever it says.
                 let gid = 0u64
                 let home = ""
-                let id = if user_name_ok(value) { user_find(p, value, mut gid, mut home) } else { NONE }
+                let id = if user_name_shown(value) { user_find(p, value, mut gid, mut home) } else { NONE }
                 if id == NONE || gid == NONE { return svc_refused(name, "user must be one that /etc/passwd has") }
                 s.user = value.clone()
                 s.uid = id
@@ -364,6 +364,10 @@ fn service_start(mut p: Proc, mut con: Con, i: u64) needs { Hw, std.Unsafe } {
     for _ in 0..2 { let _ = new_fd(mut p, 0, Fd { kind: .File, node: log, pos: 0, flags: 0x401, text: "", cell: NONE, cloexec: false }) }
     p.ctx = ctx
     let home = if uid == 0 { "/root" } else { "/" }
+    if uid >= 1000 && uid < 60000 {
+        let group = 0u64
+        let _ = user_find(p, p.services[i].user, mut group, mut home)
+    }
     let env: Vec<str> = ["HOME=$home", "PATH=/bin", "TERM=dumb", "LANG=C.UTF-8", "TZ=UTC", "USER=${p.services[i].user}"]
     let both = script_args(p, p.services[i].run[0], p.services[i].run)
     let argv: Vec<str> = []

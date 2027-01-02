@@ -109,7 +109,7 @@ if is_elf /usr/sbin/sshd && is_elf "$(readlink -f "$(command -v ssh-keygen || ec
   cat > $W/sshd_config <<'EOF'
 Port 22
 HostKey /etc/ssh/ssh_host_ed25519_key
-AuthorizedKeysFile /root/.ssh/authorized_keys
+AuthorizedKeysFile .ssh/authorized_keys
 PermitRootLogin prohibit-password
 PasswordAuthentication no
 KbdInteractiveAuthentication no

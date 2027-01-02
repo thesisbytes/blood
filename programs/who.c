@@ -3,9 +3,10 @@
 //   who is NAME          the line a reader finds for NAME: "who: NAME is user N, group N, home H" or "who: no NAME"
 //   who count            how many users a reader finds
 //   who sound            whether root, sshd and nobody are as they must be, and no other user has number 0
-//   who break HOW        as root, writes /etc/passwd badly: empty, noise, second0, colon, big, noroot, gone
+//   who break HOW        as root, writes /etc/passwd badly: empty, noise, second0, colon, high, big, noroot, link, loop, folder, gone
 //   who as NAME          becomes NAME and tries to get at the files: "who: NAME got nowhere (N tries)" or what worked
 //   who churn            replaces /etc/passwd for ever, with and without one more user, synced each time
+//   who owns N           as root: makes a file of user N in /tmp;  who stays N: leaves a program of user N running
 //   who mend             as root: writes the file anew from what a reader is shown
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(how, "colon")) { long n = slurp("/etc/passwd"); n += sprintf(text + n, "a:b:x:0:0::/:/bin/sh\nbad\nname:x:0:0::/:/bin/sh\nroot:x:55:55::/tmp:/bin/false\nsshd:x:0:0::/:/bin/sh\nUPPER:x:1500:1500::/home/u:/bin/sh\nfine:x:1501:1501::/home/fine:/bin/sh\n"); r = put("/etc/passwd", text, n); }
         else if (!strcmp(how, "big")) { int f = open("/etc/passwd", O_WRONLY | O_CREAT | O_TRUNC, 0644); static char line[64]; for (long i = 0; i < 300000 && r == 0; i++) { int n = sprintf(line, "u%ld:x:%ld:%ld::/home/u%ld:/bin/sh\n", i, 2000 + i, 2000 + i, i); if (write(f, line, n) != n) r = -1; } close(f); }
         else if (!strcmp(how, "noroot")) r = put("/etc/passwd", "only:x:1700:1700::/home/only:/bin/sh\n", 37);
+        else if (!strcmp(how, "high")) { const char *s = "jo:x:1601:1601:Jos\xc3\xa9:/home/jo:/bin/sh\nJohn.D:x:1602:1602::/home/j:/bin/sh\n-x:x:1603:1603::/:/bin/sh\n"; r = put("/etc/passwd", s, strlen(s)); }
+        else if (!strcmp(how, "link") || !strcmp(how, "loop")) { unlink("/etc/passwd"); r = symlink(how[1] == 'i' ? "/nowhere/passwd" : "/etc/passwd", "/etc/passwd"); }
+        else if (!strcmp(how, "folder")) { unlink("/etc/passwd"); r = mkdir("/etc/passwd", 0755) || put("/etc/passwd/x", "x", 1); }
+        else if (!strcmp(how, "unfolder")) { int d = open("/etc/passwd", O_RDONLY | O_DIRECTORY); r = d < 0 || unlink("/etc/passwd/x") || rmdir("/etc/passwd"); }
         else if (!strcmp(how, "gone")) r = unlink("/etc/passwd");
         else { puts("who: break how?"); return 2; }
         struct stat st; long size = stat("/etc/passwd", &st) ? -1 : (long)st.st_size;
@@ -61,6 +66,12 @@ int main(int argc, char **argv) {
             if (put("/etc/passwd.new", i & 1 ? b : a, i & 1 ? nb : n) || rename("/etc/passwd.new", "/etc/passwd")) { puts("who: churn failed"); return 1; }
             int d = open("/etc", O_RDONLY); fsync(d); close(d); printf("who: churned %ld\n", i); usleep(2000);
         }
+    }
+    if (!strcmp(cmd, "owns") && argc > 2) {     // a file of user N in /tmp
+        snprintf(text, 100, "/tmp/of%s", argv[2]); int r = put(text, "x", 1) || chown(text, atoi(argv[2]), atoi(argv[2])); printf("who: a file of user %s: %s\n", argv[2], r ? "FAILED" : "made"); return 0;
+    }
+    if (!strcmp(cmd, "stays") && argc > 2) {    // a program of user N that runs on
+        if (fork() == 0) { setsid(); if (setgid(atoi(argv[2])) || setuid(atoi(argv[2]))) _exit(1); close(0); close(1); close(2); sleep(300); _exit(0); } usleep(100000); printf("who: user %s runs something\n", argv[2]); return 0;
     }
     if (!strcmp(cmd, "mend")) { long n = slurp("/etc/passwd"); static char copy[200000]; memcpy(copy, text, n); printf("who: mended: %s\n", n > 0 && put("/etc/passwd", copy, n) == 0 ? "yes" : "NO"); return 0; }
     if (!strcmp(cmd, "as") && argc > 2) {
@@ -81,5 +92,5 @@ int main(int argc, char **argv) {
         int how; waitpid(k, &how, 0);
         printf(WEXITSTATUS(how) == 0 ? "who: %s got nowhere (20 tries), and wrote in its own folder\n" : "who: %s: status %d\n", argv[2], WEXITSTATUS(how)); return 0;
     }
-    puts("usage: who is NAME | count | sound | break HOW | as NAME | mend"); return 2;
+    puts("usage: who is NAME | count | sound | break HOW | as NAME | owns N | stays N | mend"); return 2;
 }

@@ -454,12 +454,12 @@ fn made_up(p: Proc, path: str) -> Option<str> needs { Hw, std.Unsafe } {
         "/proc/sys/vm/overcommit_memory" => .Some("0"),
         "/etc/resolv.conf" => .Some("nameserver ${ip_text(p.net.dns)}\n"),
         "/etc/hosts" => .Some("127.0.0.1 localhost\n"),
-        "/etc/passwd" => .Some("root:x:0:0:root:/root:/bin/bash\nsshd:x:109:65534::/run/sshd:/bin/false\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"),
+        "/etc/passwd" => .Some(passwd_head()),
         // What the machine was started with (QEMU's -append): how a public key gets in without being on a disk.
         "/proc/cmdline" => .Some(p.words.clone()),
         // Which network interfaces there are: "lo" always, "eth0" when there is a card.
         "/proc/net/dev" => .Some(if p.net.on { "Inter-|   Receive\n face |bytes\n    lo: 0\n  eth0: 0\n" } else { "Inter-|   Receive\n face |bytes\n    lo: 0\n" }),
-        "/etc/group" => .Some("root:x:0:\n"),
+        "/etc/group" => .Some(group_head()),
         "/etc/os-release" => .Some("NAME=BloodOS\nID=bloodos\nPRETTY_NAME=\"BloodOS\"\n"),
         "/proc/self/stat" => .Some(stat_line(p)),
         "/etc/nsswitch.conf" => .Some("hosts: files dns\n"),
@@ -1269,6 +1269,18 @@ fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Uns
     let how = if named { asked & 0x2B0000 } else { asked }
     let path_why = 0u64
     let path = walk(p, raw, true, mut path_why)
+    // Opened to be read and nothing else: not cut short, not "only if it is new", not "only if it is a folder".
+    let reads = how & 3 == 0 && !named && how & 0x10200 == 0 && how & 0xC0 != 0xC0
+    // A link or a folder where /etc/passwd or /etc/group should be is no list of users: the reader gets the kernel's
+    // own lines, wherever the link leads. Else a link to nowhere would keep root out.
+    if reads && (raw.ends_with("passwd") || raw.ends_with("group")) {
+        let flat = resolve(p, raw, false)
+        if flat == "/etc/passwd" || flat == "/etc/group" {
+            if p.disk.index.lookup(flat) is .Some(n) {
+                if p.disk.nodes[n].mode & 0xF000 != 0x8000 { return new_fd(mut p, 0, Fd { kind: .Text, node: 0, pos: 0, flags: how, text: if flat == "/etc/passwd" { passwd_head() } else { group_head() }, cell: NONE, cloexec: how & 0x80000 != 0 }) }
+            }
+        }
+    }
     if path_why != 0 { return fault_code(path_why) }
     // /proc/services: how a program asks what the prompt's `services` and `service` do. Root's alone. Opened for
     // reading it is the list. Opened for reading and writing, a line "NAME stop" (or start, restart) written to it is
@@ -1339,7 +1351,7 @@ fn open(mut p: Proc, raw: str, asked: u64, mode: u64) -> u64 needs { Hw, std.Uns
         if euid(p) != 0 { return fault_code(EACCES) }
         if !users_put(mut p, path, if path == "/etc/passwd" { passwd_head() } else { group_head() }) { return fault_code(ENOSPC) }
     }
-    if (path == "/etc/passwd" || path == "/etc/group") && how & 3 == 0 && !named && p.disk.index.contains(path) {
+    if (path == "/etc/passwd" || path == "/etc/group") && reads && p.disk.index.contains(path) {
         let sound = false
         let text = users_text(p, path == "/etc/passwd", mut sound)
         if !sound { return new_fd(mut p, 0, Fd { kind: .Text, node: 0, pos: 0, flags: how, text, cell: NONE, cloexec: how & 0x80000 != 0 }) }
