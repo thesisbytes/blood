@@ -183,6 +183,8 @@ in a page's table entry when the page is written through it.
 - **Where an entry is thrown away, the look comes first**: a piece that moved or went (`fix_moved`), memory given
   back with `madvise`, unmapping, mapping over, `mprotect`, and the end of a process (`wrote_mapped`, which now
   looks at the bits of the mapping that goes instead of counting all of it).
+- **`mprotect` writes the entries anew also when the mapping stays writable**, so the look comes first whatever the new
+  rights are. (Before that, a write followed by `mprotect(READ | WRITE)` was lost at the next restart, with `fsync` saying 0.)
 - **`fork`** copies entries, bits included; every table is looked at, so a page counts at worst twice.
 - **A save that fails** has cleared the bits. The stamps were set before it began and are compared with what the
   drive holds, which changes only when a save is on the drive: the pieces still count as changed.
@@ -191,5 +193,8 @@ in a page's table entry when the page is written through it.
 - **Measured** (plain QEMU): a small file synced while 100 MB of another are mapped writable: 146 ms before, 16 ms
   now; 40 ms when one byte was written through the mapping (one piece). The program's end then writes 8 KB, not
   100 MB.
+- **The switch looks when nothing is said to have changed.** A missed write leaves the count of changes as it was, and
+  then there was no save and nothing was compared. With `keepcheck` such a sync now compares every file with the drive
+  (`k2_look`; it writes nothing), and the sync that finds something fails with EIO itself. `kr` now calls `mprotect` and `madvise` on the mapping that stays, after writing.
 - **A mistake put in on purpose** (every second written page not noted): `kp rand` with `keepcheck` stops at a
   sync with "the drive does not hold piece 0 of /root/kp/big as memory has it", with both piece sizes.

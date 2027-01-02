@@ -50,7 +50,7 @@ int main(int c,char**v){setvbuf(stdout,0,_IONBF,0);if(c<5)return 2;D=v[2];mkdir(
    set(f,a+o,tmp,k);st();}
   else if(w<22){ // a mapping that stays
    if(!hm&&hf<0){if(sz[f]<65536)continue;hl=4096*(1+pat%15);ha=(a%sz[f])&~4095l;if(ha+hl>sz[f])ha=(sz[f]&~4095l)-hl;hf=f;if(real){hm=mmap(0,hl,3,MAP_SHARED,fd[f],ha);if(hm==MAP_FAILED)die("mmap");}}
-   else{long o=pat%(hl-64),k=1+(pat>>20)%64;for(long i=0;i<k;i++)tmp[i]=(pat>>32)^i;if(real)memcpy(hm+o,tmp,k);if(hf>=0&&hf<4){set(hf,ha+o,tmp,k);st();}if(!((pat>>50)%4)){if(real)munmap(hm,hl);hm=0;hf=-1;}}}
+   else{long o=pat%(hl-64),k=1+(pat>>20)%64;for(long i=0;i<k;i++)tmp[i]=(pat>>32)^i;if(real){memcpy(hm+o,tmp,k); /* what forgets a page's entry while the mapping stays */ int t=(pat>>53)%5;if(t==0)mprotect(hm,hl,3);else if(t==1){mprotect(hm,hl,1);mprotect(hm,hl,3);}else if(t==2)madvise(hm,hl,MADV_DONTNEED);}if(hf>=0&&hf<4){set(hf,ha+o,tmp,k);st();}if(!((pat>>50)%4)){if(real)munmap(hm,hl);hm=0;hf=-1;}}}
   else if(w==22){if(pat%2)continue; /* f takes g's place; f is new and empty */
    if(real){close(fd[g]);if(rename(nm(f),nm(g)))die("rename");}
    if(hf==g)hf=9;else if(hf==f)hf=g;cut(g,0);set(g,0,m[f],sz[f]);cut(f,0);st();if(real){fd[g]=fd[f];op(f);}}

@@ -633,7 +633,11 @@ fn keep_sync(mut k: Keep, d: Disk, mut con: Con, must: bool) -> u64 needs { Hw, 
     // but refused or broken is different: whoever asked for a sync must hear that nothing is being saved.
     if !k.on && k.why.is_empty() { return 0 }
     if !k.on || !k.why.is_empty() { return if must { fault_code(EIO) } else { 0 } }
-    if d.changes == k.saved { return 0 }
+    if d.changes == k.saved {
+        // With the tests' switch a sync looks even when nothing is said to have changed: that is when a change was missed.
+        if k.check && must && k.fmt == 2 { k2_look(mut k, d) }
+        return if k.why.is_empty() { 0 } else { fault_code(EIO) }
+    }
     if !must && Hw.info(12) < k.last + 1000 + k.took * 10 { return 0 }
     // A blank drive gets the second format with its first save.
     let r = if k.fmt == 1 { keep_save(mut k, d) } else { k2_save(mut k, d) }

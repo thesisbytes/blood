@@ -292,6 +292,16 @@ fn put_text(at: u64, text: str) -> u64 needs { std.Unsafe } {
     text.len()
 }
 
+/// For the tests (`keepcheck`), when nothing is said to have changed since the last save: compares every file with what
+/// the drive holds. Writes nothing. A file that differs was changed without anybody noting it.
+fn k2_look(mut k: Keep, d: Disk) needs { Hw, std.Unsafe } {
+    for n in 0..d.nodes.len() {
+        if n >= k.held_runs.len() || !kept(d, n) || d.nodes[n].mode & 0xF000 != 0x8000 || d.nodes[n].size == 0 || k.held_runs[n].is_empty() { continue }
+        let runs = k.held_runs[n].clone()
+        if !k2_same(mut k, runs, d, n, 0, page_up(d.nodes[n].size)) { k.why = "keepcheck: ${d.nodes[n].path} changed and nothing noted it" }
+    }
+}
+
 /// Saves what changed. Returns 0, or ENOSPC, EIO or ENOMEM; then the drive still holds the last save whole, every
 /// block this save took is free again, and every file still counts as changed.
 fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
@@ -595,7 +605,8 @@ fn k2_try(mut k: Keep, d: Disk) -> u64 needs { Hw, std.Unsafe } {
     k.saved = d.changes
     k.last = Hw.info(12)
     k.took = k.last - began
-    0
+    // Only `keepcheck` can have found something by now: whoever asked for this save hears of it, not the next one.
+    if k.why.is_empty() { 0 } else { fault_code(EIO) }
 }
 
 /// Counts free blocks and the blocks of the current save.

@@ -865,9 +865,9 @@ fn protect(mut p: Proc, from: u64, to: u64, prot: u64) needs { Hw, std.Unsafe } 
         }
         let a = if v.start > from { v.start } else { from }
         let b = least(v.end, to)
-        // A shared mapping that may no longer be written: what was written through it until now counts as changed,
-        // as when it is unmapped. From here on a save does not look at it, and would miss it.
-        if v.shared && v.prot & 2 != 0 && prot & 2 == 0 { gone.push(Vma { start: a, end: b, off: v.off + (a - v.start), ..v }) }
+        // `sweep` writes every entry anew, without the bit that says the page was written, also when the mapping stays
+        // writable: what was written through a shared mapping until now is noted first, as when it is unmapped.
+        if v.shared { gone.push(Vma { start: a, end: b, off: v.off + (a - v.start), ..v }) }
         if v.start < a { next.push(Vma { end: a, ..v }) }
         next.push(Vma { start: a, end: b, prot, off: v.off + (a - v.start), ..v })
         if v.end > b { next.push(Vma { start: b, off: v.off + (b - v.start), ..v }) }
