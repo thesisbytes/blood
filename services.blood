@@ -344,7 +344,7 @@ fn service_start(mut p: Proc, mut con: Con, i: u64) needs { Hw, std.Unsafe } {
     let uid = p.services[i].uid
     let gid = p.services[i].gid
     let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: p.services[i].dir.clone(), mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0,
-                       ruid: uid, euid: uid, suid: uid, rgid: gid, egid: gid, sgid: gid, root: "", nofile: 20000, nofile_max: 20000, cmd: "", cpu: 0, born: now, port: p.services[i].port, svc: i + 1 }
+                       ruid: uid, euid: uid, suid: uid, rgid: gid, egid: gid, groups: user_groups(p, p.services[i].user, gid), sgid: gid, root: "", nofile: 20000, nofile_max: 20000, cmd: "", cpu: 0, born: now, port: p.services[i].port, svc: i + 1 }
     let k = NONE
     for j in 0..p.tasks.len() { if !p.tasks[j].used && j != p.task && k == NONE { k = j } }
     if k == NONE {

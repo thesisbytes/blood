@@ -39,6 +39,8 @@ struct Task {
     suid: u64
     rgid: u64
     egid: u64
+    /// The further groups it is in (setgroups), 32 at most. Kept by fork and exec.
+    groups: Vec<u64>
     sgid: u64
     root: str
     /// The most open files it may have: the limit now, and how far it may raise it.
@@ -252,7 +254,7 @@ fn fork(mut p: Proc, how: u64, stack: u64, parent_tid: u64, child_tid: u64, tls:
     for a in p.acts { acts.push(a) }
     let child = Task {
         used: true, pid, ppid: p.tasks[me].pid, pgid: p.tasks[me].pgid, sid: p.tasks[me].sid, space: s, fds: move fds,
-        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0, ctty: p.tasks[me].ctty, ruid: p.tasks[me].ruid, euid: p.tasks[me].euid, suid: p.tasks[me].suid, rgid: p.tasks[me].rgid, egid: p.tasks[me].egid, sgid: p.tasks[me].sgid, root: p.tasks[me].root.clone(), nofile: p.tasks[me].nofile, nofile_max: p.tasks[me].nofile_max, cmd: p.tasks[me].cmd.clone(), cpu: 0, born: Hw.info(12), port: p.tasks[me].port, svc: p.tasks[me].svc,
+        exe: p.exe.clone(), cwd: p.cwd.clone(), mask: p.mask, acts: move acts, zombie: false, status: 0, waker: if wait { p.cur } else { NONE }, alarm: 0, every: 0, ctty: p.tasks[me].ctty, ruid: p.tasks[me].ruid, euid: p.tasks[me].euid, suid: p.tasks[me].suid, rgid: p.tasks[me].rgid, egid: p.tasks[me].egid, groups: p.tasks[me].groups.clone(), sgid: p.tasks[me].sgid, root: p.tasks[me].root.clone(), nofile: p.tasks[me].nofile, nofile_max: p.tasks[me].nofile_max, cmd: p.tasks[me].cmd.clone(), cpu: 0, born: Hw.info(12), port: p.tasks[me].port, svc: p.tasks[me].svc,
     }
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && k == NONE { k = i } }

@@ -81,12 +81,14 @@ printf '%s\n' '#!/bin/bash' 'exec cat /proc/services' > $W/services
 printf '%s\n' '#!/bin/bash' 'if [ $# -ne 2 ]; then echo "usage: service NAME stop, start or restart"; exit 2; fi' \
   'exec 3<>/proc/services || { echo "service: only root may do this"; exit 1; }' 'echo "$1 $2" >&3 || exit 1' 'exec cat <&3' > $W/service
 set -- "$@" /bin/services=$W/services /bin/service=$W/service
-# `adduser NAME` and `deluser NAME` from a shell, for root: the kernel does it, as at its own prompt (docs/users.md).
-for u in adduser:+ deluser:-; do
-  printf '%s\n' '#!/bin/bash' "if [ \$# -ne 1 ]; then echo \"usage: ${u%%:*} NAME\"; exit 2; fi" \
-    "exec 3<>/proc/services || { echo \"${u%%:*}: only root may do this\"; exit 1; }" "echo \"${u##*:}user \$1\" >&3 || exit 1" 'exec cat <&3' > $W/${u%%:*}
+# `adduser NAME [GROUP]`, `deluser NAME [GROUP]`, `addgroup NAME` and `delgroup NAME` from a shell, for root: the kernel
+# does it, as at its own prompt (docs/users.md).
+for u in adduser:+user:2 deluser:-user:2 addgroup:+group:1 delgroup:-group:1; do
+  cmd=${u%%:*}; rest=${u#*:}; word=${rest%%:*}; most=${rest##*:}
+  printf '%s\n' '#!/bin/bash' "if [ \$# -lt 1 ] || [ \$# -gt $most ]; then echo \"usage: $cmd NAME$([ $most = 2 ] && echo ' [GROUP]')\"; exit 2; fi" \
+    "exec 3<>/proc/services || { echo \"$cmd: only root may do this\"; exit 1; }" "echo \"$word \$*\" >&3 || exit 1" 'exec cat <&3' > $W/$cmd
+  set -- "$@" /bin/$cmd=$W/$cmd
 done
-set -- "$@" /bin/adduser=$W/adduser /bin/deluser=$W/deluser
 # Python: the system's interpreter and its standard library, without tests, caches and the graphical parts.
 PY=$(readlink -f /usr/bin/python3 2>/dev/null || true)
 if is_elf "$PY"; then

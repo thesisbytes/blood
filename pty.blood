@@ -466,7 +466,7 @@ fn pty_bits(p: Proc, i: u64) -> u64 {
     let me = euid(p)
     if me == 0 { return 7 }
     let t = p.ptys[i]
-    if t.uid == me { (t.mode >> 6) & 7 } else if t.gid == egid(p) { (t.mode >> 3) & 7 } else { t.mode & 7 }
+    if t.uid == me { (t.mode >> 6) & 7 } else if in_group(p, t.gid) { (t.mode >> 3) & 7 } else { t.mode & 7 }
 }
 
 /// Whether the caller may open it, for reading and writing as `how` asks.

@@ -70,6 +70,34 @@ pulled three times while the file is replaced again and again. On the big disk: 
 `whoami`, and the new user kept out of `/etc`; signed in over ssh with a key of its own, and root signed in while
 `/etc/passwd` is a link to nowhere. USERS2: the file from the disk image, and the image as it was after a trap.
 
+## Groups that count
+
+A line `house:x:1100:ann,bob` in `/etc/group` used to be shown by `id` and open nothing: a process had one group.
+
+- **A process has further groups**, 32 at most: `setgroups` (root only) sets them, `getgroups` tells them, `fork`
+  and `exec` keep them, `Groups:` in `/proc/PID/status` shows them. They count wherever its own group does: reading,
+  writing and entering by a file's group bits, and a terminal's.
+- **Who gets them**: whoever signs a user in sets them from `/etc/group`. `su` and sshd do that themselves (they
+  call `setgroups`); a service with `user NAME` gets them from the kernel at its start. A running program keeps what
+  it has: being put into a group, or taken out, counts from the next sign-in.
+- **Nobody gets into a group by their own doing.** `setgroups` is root's. A process that gives up being root keeps
+  the list it had, as on Linux, so whoever drops root sets the list first; root itself has none. A line for group 0
+  is never shown, so the file puts nobody into root's group.
+- **`chown`**: a file's owner may give it to a group the owner is in, and nothing else. A file that changes hands
+  that way loses its set-user and set-group bits.
+- **The set-group bit on a folder** (`chmod 2770`) gives the folder's group to what is made in it, and the bit to
+  folders made in it. That is what keeps a shared folder shared. The bit can only be set by somebody who is in
+  the file's group (or root): for anyone else `chmod` leaves it out, silently, as on Linux; and a file made in such a
+  folder by somebody outside the group cannot carry it.
+- **`addgroup NAME`, `delgroup NAME`, `adduser NAME GROUP`, `deluser NAME GROUP`**, at the prompt and from a shell.
+  A group gets the first number from 1000 that is nobody's, as a user does. A user's own group stays while the user
+  does. `deluser NAME` takes the name out of every group, so a user made again does not find them waiting. A
+  group's line holds about 4,000 characters of members; readers are shown lines up to 4,096.
+
+Tests: `programs/grp.c`. `grp share` is the whole story with three users, one of them outside the group; GROUPS in
+the suite runs it with every refusal of the four commands; KEEP2 has the shared folder after a restart; on the big
+disk `su` gives two users their groups and the note one wrote is read by the other only once it is in the group.
+
 ## Not done
 
 - No passwords (`/etc/shadow`): a user is become with `su` by root, or signed in to over ssh with a key in

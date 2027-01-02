@@ -439,7 +439,9 @@ fn proc_file(p: Proc, path: str) -> Option<str> needs { Hw, std.Unsafe } {
             let ticks = t.cpu / 10000
             if rest == "/statm" { return .Some("${span / PAGE} $held 0 0 0 $held 0\n") }
             if rest == "/status" {
-                return .Some("Name:\t$comm\nState:\t$state\nTgid:\t${t.pid}\nPid:\t${t.pid}\nPPid:\t${t.ppid}\nUid:\t${t.ruid}\t${t.euid}\t${t.suid}\t${t.euid}\nGid:\t${t.rgid}\t${t.egid}\t${t.sgid}\t${t.egid}\nVmSize:\t${span / 1024} kB\nVmRSS:\t${held * 4} kB\nThreads:\t1\n")
+                let groups = ""
+                for g in t.groups { groups = "$groups$g " }
+                return .Some("Name:\t$comm\nState:\t$state\nTgid:\t${t.pid}\nPid:\t${t.pid}\nPPid:\t${t.ppid}\nUid:\t${t.ruid}\t${t.euid}\t${t.suid}\t${t.euid}\nGid:\t${t.rgid}\t${t.egid}\t${t.sgid}\t${t.egid}\nGroups:\t$groups\nVmSize:\t${span / 1024} kB\nVmRSS:\t${held * 4} kB\nThreads:\t1\n")
             }
             .Some("${t.pid} ($comm) $state ${t.ppid} ${t.pgid} ${t.sid} 0 -1 0 0 0 0 0 $ticks 0 0 0 20 0 1 0 ${t.born / 10} $span $held 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
         },
@@ -1511,7 +1513,7 @@ fn write_fd(mut p: Proc, mut con: Con, fd: u64, at: u64, len: u64, from: u64) ->
             let cur = p.cur
             let ctx = p.ctx
             // "+user NAME" and "-user NAME" are the prompt's `adduser` and `deluser` (no service can be called that).
-            let said = if line.starts_with("+user ") { user_add(mut p, line[6..line.len()].trim()) } else if line.starts_with("-user ") { user_del(mut p, line[6..line.len()].trim()) } else if line.is_empty() { services_text(p) } else { service_do(mut p, mut con, if me < p.tasks.len() { p.tasks[me].svc } else { 0 }, line[0..cut].clone(), line[cut..line.len()].trim()) }
+            let said = if line.starts_with("+user ") { users_do(mut p, "adduser", line[6..line.len()]) } else if line.starts_with("-user ") { users_do(mut p, "deluser", line[6..line.len()]) } else if line.starts_with("+group ") { users_do(mut p, "addgroup", line[7..line.len()]) } else if line.starts_with("-group ") { users_do(mut p, "delgroup", line[7..line.len()]) } else if line.is_empty() { services_text(p) } else { service_do(mut p, mut con, if me < p.tasks.len() { p.tasks[me].svc } else { 0 }, line[0..cut].clone(), line[cut..line.len()].trim()) }
             if p.task != me { switch_task(mut p, me) }
             p.cur = cur
             p.ctx = ctx
@@ -2687,6 +2689,8 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             if !may_reach(p, full) { return fault_code(EACCES) }
             // Only the owner, or root, changes a file's mode.
             if euid(p) != 0 && p.disk.nodes[node].uid != euid(p) { return fault_code(EPERM) }
+            // The set-group bit is only for a group one is in.
+            let bits = if euid(p) != 0 && !in_group(p, p.disk.nodes[node].gid) { bits & (0xFFF - 0x400) } else { bits }
             p.disk.nodes[node].mode = (p.disk.nodes[node].mode & 0xF000) | (bits & 0xFFF)
             p.disk.changes += 1
             0
@@ -2697,6 +2701,7 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
             let file = match p.fds[a].kind { .File | .Dir => true, _ => false }
             if file && euid(p) != 0 && p.disk.nodes[p.fds[a].node].uid != euid(p) { return fault_code(EPERM) }
             if file {
+                let b = if euid(p) != 0 && !in_group(p, p.disk.nodes[p.fds[a].node].gid) { b & (0xFFF - 0x400) } else { b }
                 p.disk.nodes[p.fds[a].node].mode = (p.disk.nodes[p.fds[a].node].mode & 0xF000) | (b & 0xFFF)
                 p.disk.changes += 1
             }
@@ -3315,7 +3320,7 @@ fn spawn(mut p: Proc, mut con: Con, first: str, args: Vec<str>, env: Vec<str>) n
     }
     let pid = p.next_tid
     p.next_tid += 1
-    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, root: "", nofile: 20000, nofile_max: 20000, cmd: "", cpu: 0, born: Hw.info(12), port: 0, svc: 0 }
+    let fresh = Task { used: true, pid, ppid: 1, pgid: pid, sid: pid, space: s, fds: [], exe: "", cwd: "/root", mask: 0x12, acts: [], zombie: false, status: 0, waker: NONE, alarm: 0, every: 0, ctty: 0, ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, groups: [], sgid: 0, root: "", nofile: 20000, nofile_max: 20000, cmd: "", cpu: 0, born: Hw.info(12), port: 0, svc: 0 }
     // Any free place but the one whose things are loaded right now: switching away must put those back there.
     let k = NONE
     for i in 0..p.tasks.len() { if !p.tasks[i].used && i != p.task && k == NONE { k = i } }

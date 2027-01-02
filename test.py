@@ -85,7 +85,7 @@ good &= boot("UEFI", ["-cdrom", "build/bloodos.iso", "-drive", "if=pflash,format
 
 # Linux programs: two small ones built here, then whatever mkdisk.sh put on disk.img.
 os.makedirs("build/t", exist_ok=True); specs = []
-PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep", "pieces", "kp", "kr", "who")
+PROGS = ("hello", "threads", "hostile", "files", "flood", "events", "fetch", "rawkeys", "signals", "procs", "procs2", "keeps", "ptys", "serve", "users", "model", "maps", "locks", "svc", "cow", "cowx", "links", "churn", "lockrand", "lkeep", "pieces", "kp", "kr", "who", "grp")
 for prog in PROGS:
     for flags in (["-static"], []):
         if subprocess.run(["cc", "-O2", *flags, f"programs/{prog}.c", "-o", f"build/t/{prog}", "-lpthread", "-lm"], capture_output=True).returncode == 0:
@@ -194,6 +194,19 @@ if len(specs) == len(PROGS):
     subprocess.run(["./mkimage.py", "build/test-pw.img", "/bin/who=build/t/who", "/etc/passwd=build/t/passwd"], check=True, stdout=subprocess.DEVNULL)
     good &= boot("USERS2", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-pw.img"], "512",
                  [("deluser ann", b"deluser: ann is gone"), ("who is ann", b"who: no ann"), ("trap", b"clotted, and restarted"), ("who is ann", b"who: ann is user 1000"), ("adduser cy", b"cy is user 1002"), ("who count", b"who: 6 users")])
+    # Groups that count (docs/users.md): a user is in the groups /etc/group lists it in, a folder with the set-group bit stays
+    # shared, and nobody gets into a group by their own doing.
+    good &= boot("GROUPS", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img"], "512",
+                 [("adduser ann", b"adduser: ann is user 1000"), ("adduser bob", b"adduser: bob is user 1001"), ("adduser eve", b"adduser: eve is user 1002"),
+                  ("addgroup house", b"addgroup: house is group 1003"), ("addgroup house", b"house is there already, as group 1003"), ("addgroup a:b", b"addgroup: a name is"),
+                  ("adduser ann house", b"adduser: ann is in house now"), ("adduser bob house", b"adduser: bob is in house now"), ("adduser ann house", b"ann is in house already"),
+                  ("adduser nobody2 house", b"no such user: nobody2"), ("adduser ann root", b"root's group is the system's own"), ("adduser ann nowhere", b"no such group: nowhere"),
+                  ("delgroup ann", b"is the group of user ann and stays"), ("delgroup root", b"root's group is the system's own"), ("adduser ann bob eve", b"usage: adduser NAME, or adduser NAME GROUP"),
+                  ("grp share", b"grp: 7 of 7 right"), ("grp in bob house", b"grp: bob is in house"),
+                  ("deluser bob house", b"deluser: bob is out of house"), ("grp in bob house", b"grp: bob is not in house"), ("deluser bob house", b"bob is not in house"),
+                  # Removed and made again, a user does not find its old groups waiting.
+                  ("deluser ann", b"deluser: ann is gone"), ("adduser ann", b"adduser: ann is back as user 1000"), ("grp in ann house", b"grp: ann is not in house"),
+                  ("delgroup house", b"delgroup: house is gone"), ("addgroup other", b"addgroup: other is group 1004"), ("trap", b"clotted, and restarted"), ("hello", b"hello from a Linux program!")])
     # Files in pieces (docs/pieces.md), with the pieces made 8 KB so that every file of these tests has borders in it. The
     # numbers of `pieces rand` are Linux's.
     good &= boot("PIECES", ["-kernel", "build/bloodos.bin", "-initrd", "build/test-disk.img", "-append", "pieces=8k"], "512",
@@ -668,6 +681,9 @@ if len(specs) == len(PROGS):
     step("a save of nine pieces that does not fit is refused whole, twice; later saves write what it left, and the file is whole after a restart",
          out.count(b"kp: spread over 9 pieces, sync says %d" % (28 if big else 0)) == 2 and b"kp: spread over 1 pieces, sync says 0" in out and b"kp: whole, 3145728 bytes" in out2 and b"keepcheck:" not in out and b"trap:" not in out + out2 and b"left out" not in out2)
     os.remove(piece_img)
+    blank(64); out = keep_run(["adduser ann", "adduser bob", "adduser eve", "addgroup house", "adduser ann house", "adduser bob house", "grp keep"], words="keepcheck"); out2 = keep_run(["grp kept", "grp in ann house", "grp share", "keep"], words="keepcheck")
+    step("a shared folder, its group, its set-group bit and who is in the group are there after a restart",
+         b"grp: shared folder made and synced" in out and b"grp: the shared folder is as it was" in out2 and b"grp: ann is in house" in out2 and b"grp: 7 of 7 right" in out2 and b"keepcheck:" not in out + out2 and b"trap:" not in out + out2)
     # ---- Users on the keep drive (docs/users.md) ----
     blank(64); out = keep_run(["adduser ann", "who break second0", "sync"]); out2 = keep_run(["who sound", "who is ann", "who is toor", "who break big", "sync", "keep"]); out3 = keep_run(["who sound", "who mend", "who sound", "keep"])
     step("a user is there after a restart; a second root and a file of 13 MB on the drive keep nobody out, and nothing traps",
@@ -874,5 +890,7 @@ if b"/bin/claude" in head:
                   ("bash -c 'adduser zed | cut -c1-17; id zed | cut -d\" \" -f1 | tr -d 0-9'", b"adduser: zed is u\r\nuid=(zed)"),
                   ("bash -c 'su zed -c \"whoami; cd; pwd; touch /etc/x || echo kept out\" 2>/dev/null | tr \"\\n\" \" \"; echo and back as $(whoami)'", b"zed /home/zed kept out and back as root"),
                   ("bash -c 'ls -ld /home/zed | cut -c1-10; deluser zed | cut -c1-20; id zed 2>&1'", b"drwxr-x---\r\ndeluser: zed is gone\r\nid: unknown user zed"),
+                  # Groups from a shell: su gives a user the groups the file lists, and a shared folder is shared by them only.
+                  ("bash -c 'adduser pat >/dev/null; adduser sam >/dev/null; addgroup crew | cut -c1-17; adduser pat crew >/dev/null; mkdir /home/crew; chgrp crew /home/crew; chmod 2770 /home/crew; su pat -c \"id -Gn; echo hi > /home/crew/note\"; su sam -c \"cat /home/crew/note\" 2>&1 | cut -c1-9; adduser sam crew >/dev/null; su sam -c \"cat /home/crew/note\"; ls -l /home/crew/note | cut -d\" \" -f1'", b"addgroup: crew is\r\npat crew\r\ncat: can'\r\nhi\r\n-rw-r--r--"),
                   ("claude --version", b"(Claude Code)"), ("claude --help", b"Usage: claude"), ("claude auth status", b'"loggedIn": false')], shots)
 print("ALL PASS" if good else "FAILED"); sys.exit(not good)
