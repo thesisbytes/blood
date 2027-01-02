@@ -711,33 +711,8 @@ fn in_use(p: Proc, n: u64) -> bool {
 fn save_files(mut p: Proc, mut con: Con, must: bool) -> u64 needs { Hw, std.Unsafe } {
     // Asked to save (`must`), also look at mappings when nothing else changed: nothing tells us of writes through them.
     if p.keep.on && (must || p.disk.changes != p.keep.saved) {
-        // Which file, and which stretch of it: the pieces under a writable shared mapping count as changed at every
-        // save for as long as the mapping stands, in this process or any other.
-        let mapped: Vec<u64> = []
-        let from: Vec<u64> = []
-        let to: Vec<u64> = []
-        for v in p.vmas {
-            if v.shared && v.prot & 2 != 0 && v.node != NONE {
-                mapped.push(v.node)
-                from.push(v.off)
-                to.push(v.off + (v.end - v.start))
-            }
-        }
-        for s in p.spaces {
-            if s.used {
-                for v in s.vmas {
-                    if v.shared && v.prot & 2 != 0 && v.node != NONE {
-                        mapped.push(v.node)
-                        from.push(v.off)
-                        to.push(v.off + (v.end - v.start))
-                    }
-                }
-            }
-        }
-        // A number nothing else gets, before or after: a file mapped twice, or a save that failed, must not make it
-        // look unchanged. Unmapping and exit do the same (`wrote_mapped`).
-        if !mapped.is_empty() { p.disk.changes += 2 }
-        for i in 0..mapped.len() { stamp_part(mut p.disk, mapped[i], from[i], to[i]) }
+        // What was written through shared mappings since the last look, in this process or any other.
+        scan_mapped(mut p, [])
     }
     keep_sync(mut p.keep, p.disk, mut con, must)
 }
@@ -752,11 +727,77 @@ fn reap_gone(mut p: Proc) needs { Hw, std.Unsafe } {
     }
 }
 
-/// A file that was mapped shared may have been written through the mapping: it counts as changed when the mapping goes.
-fn wrote_mapped(mut p: Proc, v: Vma) {
+/// Looks through the page table under `root` at the pages of shared mapping `v`. The processor sets a bit in a
+/// page's entry (bit 6) when the page is written through it. Each page that has it is noted (its file in `nodes`,
+/// its place in the file in `places`) and the bit is cleared, so that the next look finds only what is written
+/// after this one. The caller must flush the processor's memory of the tables before any program runs again: as
+/// long as that remembers the bit as set, a write sets nothing.
+fn written_pages(root: u64, v: Vma, mut nodes: Vec<u64>, mut places: Vec<u64>) needs { Hw, std.Unsafe } {
+    let va = v.start
+    while va < v.end {
+        let table = root
+        let skip = 0u64
+        for level in 0..3 {
+            let shift = 39 - level * 9
+            let e = peek64(table + ((va >> shift) & 511) * 8)
+            if e & 1 == 0 {
+                skip = 1 << shift
+                break
+            }
+            table = KBASE + (e & FRAME)
+        }
+        if skip != 0 {
+            va = (va / skip + 1) * skip
+            continue
+        }
+        let at = table + ((va >> 12) & 511) * 8
+        let e = peek64(at)
+        if e & 1 != 0 && e & 0x40 != 0 {
+            poke64(at, e - 0x40)
+            nodes.push(v.node)
+            places.push(v.off + (va - v.start))
+        }
+        va += PAGE
+    }
+}
+
+/// Stamps every piece that was written through a shared mapping since the last time, in any process: those and no
+/// others, so a program that maps a big file and writes a little of it costs a save what it wrote. `only`: look
+/// just at mappings of these files (none: at all). Must run before any entry of such a mapping is thrown away
+/// while the mapping stays (a piece that moved, memory given back with madvise): the bit goes with the entry.
+/// When a mapping itself goes, or may no longer be written, `wrote_mapped` counts all of it, as before.
+fn scan_mapped(mut p: Proc, only: Vec<u64>) needs { Hw, std.Unsafe } {
+    let nodes: Vec<u64> = []
+    let places: Vec<u64> = []
+    let here: Vec<Vma> = []
+    for v in p.vmas { if v.shared && v.node != NONE && (only.is_empty() || only.contains(v.node)) { here.push(v) } }
+    for v in here { written_pages(Hw.info(19), v, mut nodes, mut places) }
+    for i in 0..p.spaces.len() {
+        if !p.spaces[i].used { continue }
+        let there: Vec<Vma> = []
+        for v in p.spaces[i].vmas { if v.shared && v.node != NONE && (only.is_empty() || only.contains(v.node)) { there.push(v) } }
+        for v in there { written_pages(p.spaces[i].table, v, mut nodes, mut places) }
+    }
+    if nodes.is_empty() { return }
+    // The bits are cleared in the tables; now also in the processor's memory of them.
+    Hw.flush(0)
+    // A number nothing else gets, before or after: a save that failed must not make a piece look unchanged.
+    p.disk.changes += 2
+    for i in 0..nodes.len() { if nodes[i] < p.disk.nodes.len() && !p.disk.nodes[nodes[i]].gone { stamp_part(mut p.disk, nodes[i], places[i], places[i] + PAGE) } }
+}
+
+/// A shared mapping of the running process goes, or may no longer be written. What was written through it is in
+/// the written bits of its pages, which go with it: so they are looked at now, while they are there. (Before the
+/// bits were used, the whole stretch of the file under the mapping counted as changed here.)
+fn wrote_mapped(mut p: Proc, v: Vma) needs { Hw, std.Unsafe } {
     if !v.shared || v.node == NONE || v.node >= p.disk.nodes.len() || p.disk.nodes[v.node].gone { return }
-    p.disk.changes += 1
-    stamp_part(mut p.disk, v.node, v.off, v.off + (v.end - v.start))
+    let nodes: Vec<u64> = []
+    let places: Vec<u64> = []
+    written_pages(Hw.info(19), v, mut nodes, mut places)
+    if nodes.is_empty() { return }
+    Hw.flush(0)
+    p.disk.changes += 2
+    for i in 0..nodes.len() { stamp_part(mut p.disk, nodes[i], places[i], places[i] + PAGE) }
 }
 
 /// Clears what one address space has mapped between `from` and `to`, without freeing anything: for pages that
@@ -789,6 +830,8 @@ fn forget_pages(root: u64, from: u64, to: u64) needs { Hw, std.Unsafe } {
 /// forgets where the pages were, and finds them again at the next touch.
 fn fix_moved(mut p: Proc) needs { Hw, std.Unsafe } {
     let moved = std.mem.replace(mut p.disk.moved, [])
+    // The entries go, and with them the bits that say which pages were written: look first.
+    scan_mapped(mut p, moved.clone())
     for v in p.vmas { if v.shared && moved.contains(v.node) { forget_pages(Hw.info(19), v.start, v.end) } }
     for s in p.spaces { if s.used { for v in s.vmas { if v.shared && moved.contains(v.node) { forget_pages(s.table, v.start, v.end) } } } }
     Hw.flush(0)
@@ -2393,7 +2436,11 @@ fn syscall(mut p: Proc, mut con: Con, n: u64, a: u64, b: u64, c: u64, d: u64, e:
         },
         28 => {
             if a >= KBASE || b > KBASE - a { return fault_code(EINVAL) }
-            if c == 4 { sweep(a, page_up(a + b), NONE) }
+            if c == 4 {
+                // Entries of shared mappings may go here while the mappings stay: what was written through them first.
+                scan_mapped(mut p, [])
+                sweep(a, page_up(a + b), NONE)
+            }
             0
         },
         32 | 33 | 292 => {
@@ -3482,7 +3529,9 @@ fn settle_front(mut p: Proc, mut con: Con) needs { Hw, std.Unsafe } {
     // Processes whose parent is gone and that have finished are nobody's to collect.
     for k in 0..p.tasks.len() { if p.tasks[k].used && p.tasks[k].zombie && p.tasks[k].ppid == 1 { p.tasks[k].used = false } }
     if tasks_left(p) == 0 {
-        // Nothing is left running: every page, table and open thing goes back.
+        // Nothing is left running: every page, table and open thing goes back. Whatever is still mapped anywhere is
+        // looked at once more first, for pages written through it.
+        scan_mapped(mut p, [])
         reset_programs()
         for i in 0..p.spaces.len() {
             if !p.spaces[i].used { continue }

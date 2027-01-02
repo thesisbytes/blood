@@ -168,5 +168,28 @@ drive. `grep '\.data'` now shows the lookup (`byte_at`), taking and giving back 
   once on a drive with room for two, refused whole, and right afterwards.
 - `programs/kr.c`: random work on four files at once (renames, removals, copies, mappings of every kind). Every call is
   a state; after a restart or a pulled plug `kr check` does the work again in memory and says which state is there.
-- Not done: a save looks at a mapping only by its pieces, so a big writable shared mapping is written whole at
-  every save while it stands (no page says it was written). The first format still writes everything.
+- The first format still writes everything.
+
+## As built: which pages of a mapping were written
+
+A save used to count every piece under a writable shared mapping as changed, because nothing said which pages had
+been written: a program with 100 MB mapped paid 100 MB at every save. The processor does say: it sets a bit (bit 6)
+in a page's table entry when the page is written through it.
+
+- **At a save**, and only then or when entries are about to go, `scan_mapped` looks at the entries of every shared
+  file mapping in every process (`written_pages`), notes the pages with the bit, clears it, flushes the processor's
+  memory of the tables (all of it, once, also when the mapping is another process's), and stamps the pieces those
+  pages are in. Nothing else under the mapping is stamped.
+- **Where an entry is thrown away, the look comes first**: a piece that moved or went (`fix_moved`), memory given
+  back with `madvise`, unmapping, mapping over, `mprotect`, and the end of a process (`wrote_mapped`, which now
+  looks at the bits of the mapping that goes instead of counting all of it).
+- **`fork`** copies entries, bits included; every table is looked at, so a page counts at worst twice.
+- **A save that fails** has cleared the bits. The stamps were set before it began and are compared with what the
+  drive holds, which changes only when a save is on the drive: the pieces still count as changed.
+- **The kernel's own writes into a mapping** (`read` into a mapped buffer) go through the program's addresses, so
+  the processor sets the bit for them too.
+- **Measured** (plain QEMU): a small file synced while 100 MB of another are mapped writable: 146 ms before, 16 ms
+  now; 40 ms when one byte was written through the mapping (one piece). The program's end then writes 8 KB, not
+  100 MB.
+- **A mistake put in on purpose** (every second written page not noted): `kp rand` with `keepcheck` stops at a
+  sync with "the drive does not hold piece 0 of /root/kp/big as memory has it", with both piece sizes.

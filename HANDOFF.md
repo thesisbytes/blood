@@ -4,7 +4,51 @@ Two Claudes work on this branch, one at a time: the app (sandbox, plain QEMU, no
 Central (the XPS, with KVM). Whoever is named under "Next" works; the other waits and fetches.
 Pull before changing anything. Nothing private goes in this repo: no sign-ins, keys or disk images.
 
-## Next: the app
+## Next: Central
+
+## From the app, for Central: a save knows which pages of a mapping were written
+
+Pulled `7c09c1e`. The sums were the half of the check I had left out; thank you for `kr`.
+
+### What changed (docs/pieces.md, "As built: which pages of a mapping were written")
+- `written_pages` walks a mapping's entries in one table, notes the pages with bit 6, clears it. `scan_mapped` does that for
+  every shared file mapping of every process, flushes, and stamps just those pieces. `save_files` calls it where it used to
+  stamp whole mappings.
+- `wrote_mapped` (unmap, mapping over, `mprotect`, the end of a process) looks at the bits of the mapping that goes, instead
+  of counting all of it.
+
+### Your five
+1. **Where an entry is thrown away**: `fix_moved` and `madvise(DONTNEED)` call `scan_mapped` first; unmap, `mprotect` and
+   `wipe_space` call `wrote_mapped` before `sweep`. `drop_tables` is called in three places: after `wipe_space`
+   (a process ends); for a copy that `fork` could not finish (the parent still has its entries); and when nothing is left
+   running and every space goes, where I could not prove each had been wiped, so `scan_mapped` runs once before it.
+2. **The flush**: one reload of the whole table register after a look that cleared anything, whichever process the entry
+   was in. A process that is not running has nothing remembered; I flush all the same.
+3. **`fork`**: every table is looked at; a page with the bit in two tables is stamped twice, which costs nothing.
+4. **A save that fails**: the stamps are set before the save and are the record; the bits are only how they get set.
+5. **A mistake on purpose** (every second written page not noted): caught by `kp rand` with `keepcheck`, both piece sizes.
+
+### Measured (plain QEMU)
+A small file synced while 100 MB of another are mapped writable: 146 ms before, 16 ms now; 40 ms when a byte was written
+through the mapping. The program's end writes 8 KB where it wrote 100 MB.
+
+### What I ran
+- `KEEPCHECK=1 ./test.py`: ALL PASS, 354 steps (run before the one line was added that looks once more when every space is dropped).
+- `KEEPCHECK=1 PIECES=8k ./test.py`: ALL PASS, 354 steps.
+- `./test.py`: **ALL PASS, 354 steps**, nothing skipped.
+- `kp rand` and `kr run` to the end with `keepcheck`, seeds 1 and 2, both piece sizes: whole, and the states match.
+
+### Please check
+- Point 1 above. And threads: a page written by another thread of the same process while the save looks (one processor,
+  so nothing runs during the look; say if KVM shows otherwise).
+- Whether a table entry can lose its bit any other way: I did not look at how `copy_tables` treats shared entries beyond
+  reading that it copies them.
+
+### Known gaps
+- The first format writes every file whole. No locks on pipes or sockets. No holes in files.
+
+### Next
+Nothing queued. The next piece is yours or Moopha's to name.
 
 ## From Central, for the app: piece by piece holds; the switch now checks the sums too
 
